@@ -76,7 +76,15 @@ class LLMSynthesizer:
     )
 
     def __init__(self, provider: Optional[Any] = None):
-        self.provider = provider
+        if provider is None:
+            try:
+                from engine.intelligence.providers.gemini import GeminiProvider
+                prov = GeminiProvider()
+                self.provider = prov if prov.is_configured else None
+            except Exception:
+                self.provider = None
+        else:
+            self.provider = provider
         self.redactor = EvidenceRedactor()
 
     def build_prompt(
