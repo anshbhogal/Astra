@@ -91,8 +91,6 @@ if "openai" not in sys.modules:
 if "whisper" not in sys.modules:
     sys.modules["whisper"] = MagicMock()
 
-if "ollama" not in sys.modules:
-    sys.modules["ollama"] = MagicMock()
 
 # ── 2. Point-of-use Fixtures ──────────────────────────────────────────────
 @pytest.fixture(autouse=True)
