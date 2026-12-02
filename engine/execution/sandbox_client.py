@@ -5,7 +5,7 @@ to execute repository code in isolated, ephemeral sandbox containers.
 """
 
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 import httpx
 from pydantic import BaseModel
 
@@ -128,3 +128,105 @@ class SandboxClient:
                 timed_out=False,
                 oom_killed=False
             )
+
+    def start_mock_server(
+        self,
+        project_id: str,
+        server_code: str,
+        port: int,
+        project_name: str = "Project",
+        mode: str = "HYBRID",
+        timeout_seconds: int = 1800,
+        memory_limit_mb: int = 512,
+        pids_limit: int = 64,
+        cpu_quota: float = 1.0,
+    ) -> Dict[str, Any]:
+        """Dispatches an ephemeral mock server container launch request to the sandbox runner."""
+        headers = {
+            "X-Sandbox-Token": self.service_token,
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "project_id": str(project_id),
+            "server_code": server_code,
+            "port": port,
+            "project_name": project_name,
+            "mode": mode,
+            "timeout_seconds": timeout_seconds,
+            "memory_limit_mb": memory_limit_mb,
+            "pids_limit": pids_limit,
+            "cpu_quota": cpu_quota
+        }
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(f"{self.runner_url}/server/start", json=payload, headers=headers)
+            if resp.status_code == 200:
+                return resp.json()
+            error_detail = resp.text
+            try:
+                error_detail = resp.json().get("detail", error_detail)
+            except Exception:
+                pass
+            raise RuntimeError(f"Sandbox runner failed to start mock server: {error_detail}")
+
+    def get_mock_server_status(self, project_id: str) -> Dict[str, Any]:
+        """Queries the sandbox runner for the live status of a project's mock server container."""
+        headers = {
+            "X-Sandbox-Token": self.service_token,
+        }
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(f"{self.runner_url}/server/{project_id}/status", headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        return {
+            "project_id": str(project_id),
+            "status": "STOPPED",
+            "port": None,
+            "base_url": None,
+            "mode": None,
+            "uptime_seconds": 0
+        }
+
+    def stop_mock_server(self, project_id: str) -> Dict[str, Any]:
+        """Instructs the sandbox runner to terminate and destroy a project's mock server container."""
+        headers = {
+            "X-Sandbox-Token": self.service_token,
+        }
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.post(f"{self.runner_url}/server/{project_id}/stop", headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        return {"status": "STOPPED", "message": "Sandbox server shut down."}
+
+    def cleanup_expired_servers(self) -> Dict[str, Any]:
+        """Instructs the sandbox runner to purge any orphaned or expired mock server containers."""
+        headers = {
+            "X-Sandbox-Token": self.service_token,
+        }
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.post(f"{self.runner_url}/server/cleanup", headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        return {"status": "ok", "cleaned_containers": 0}
+
+    def get_allocated_ports(self) -> List[int]:
+        """Queries the sandbox runner for ports currently allocated to active mock servers."""
+        headers = {
+            "X-Sandbox-Token": self.service_token,
+        }
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(f"{self.runner_url}/server/allocated-ports", headers=headers)
+                if resp.status_code == 200:
+                    return resp.json().get("allocated_ports", [])
+        except Exception:
+            pass
+        return []
