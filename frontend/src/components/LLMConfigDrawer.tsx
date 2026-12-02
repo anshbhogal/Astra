@@ -62,8 +62,7 @@ export const LLMConfigDrawer: React.FC<LLMConfigDrawerProps> = ({
             <label className="block text-xs font-bold text-slate-400 uppercase mb-2">Active LLM Provider</label>
             <div className="grid grid-cols-2 gap-2">
               {[
-                { id: 'gemini', name: 'Google Gemini', desc: 'Cloud Production' },
-                { id: 'ollama', name: 'Ollama (Local)', desc: 'Zero Cost / Private' },
+                { id: 'gemini', name: 'Google Gemini', desc: 'Cloud Production API' },
               ].map((p) => (
                 <button
                   key={p.id}
