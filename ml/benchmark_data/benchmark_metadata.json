@@ -1,0 +1,300 @@
+{
+  "benchmark_dataset_type": "SIMULATED_REPRESENTATIVE_BENCHMARK_HISTORY",
+  "seed": 42,
+  "total_cycles": 50,
+  "total_records": 5000,
+  "total_test_cases": 100,
+  "total_ground_truth_bugs": 50,
+  "test_to_fault_coverage": {
+    "tc_probe_bug_auth_001": [
+      "BUG-AUTH-001"
+    ],
+    "tc_probe_bug_auth_002": [
+      "BUG-AUTH-002"
+    ],
+    "tc_probe_bug_auth_003": [
+      "BUG-AUTH-003"
+    ],
+    "tc_probe_bug_auth_004": [
+      "BUG-AUTH-004"
+    ],
+    "tc_probe_bug_auth_005": [
+      "BUG-AUTH-005"
+    ],
+    "tc_probe_bug_auth_006": [
+      "BUG-AUTH-006"
+    ],
+    "tc_probe_bug_auth_007": [
+      "BUG-AUTH-007"
+    ],
+    "tc_probe_bug_auth_008": [
+      "BUG-AUTH-008"
+    ],
+    "tc_probe_bug_auth_009": [
+      "BUG-AUTH-009"
+    ],
+    "tc_probe_bug_auth_010": [
+      "BUG-AUTH-010"
+    ],
+    "tc_probe_bug_ecom_001": [
+      "BUG-ECOM-001"
+    ],
+    "tc_probe_bug_ecom_002": [
+      "BUG-ECOM-002"
+    ],
+    "tc_probe_bug_ecom_003": [
+      "BUG-ECOM-003"
+    ],
+    "tc_probe_bug_ecom_004": [
+      "BUG-ECOM-004"
+    ],
+    "tc_probe_bug_ecom_005": [
+      "BUG-ECOM-005"
+    ],
+    "tc_probe_bug_ecom_006": [
+      "BUG-ECOM-006"
+    ],
+    "tc_probe_bug_ecom_007": [
+      "BUG-ECOM-007"
+    ],
+    "tc_probe_bug_ecom_008": [
+      "BUG-ECOM-008"
+    ],
+    "tc_probe_bug_ecom_009": [
+      "BUG-ECOM-009"
+    ],
+    "tc_probe_bug_ecom_010": [
+      "BUG-ECOM-010"
+    ],
+    "tc_probe_bug_ecom_011": [
+      "BUG-ECOM-011"
+    ],
+    "tc_probe_bug_ecom_012": [
+      "BUG-ECOM-012"
+    ],
+    "tc_probe_bug_ecom_013": [
+      "BUG-ECOM-013"
+    ],
+    "tc_probe_bug_ecom_014": [
+      "BUG-ECOM-014"
+    ],
+    "tc_probe_bug_ecom_015": [
+      "BUG-ECOM-015"
+    ],
+    "tc_probe_bug_stud_001": [
+      "BUG-STUD-001"
+    ],
+    "tc_probe_bug_stud_002": [
+      "BUG-STUD-002"
+    ],
+    "tc_probe_bug_stud_003": [
+      "BUG-STUD-003"
+    ],
+    "tc_probe_bug_stud_004": [
+      "BUG-STUD-004"
+    ],
+    "tc_probe_bug_stud_005": [
+      "BUG-STUD-005"
+    ],
+    "tc_probe_bug_stud_006": [
+      "BUG-STUD-006"
+    ],
+    "tc_probe_bug_stud_007": [
+      "BUG-STUD-007"
+    ],
+    "tc_probe_bug_stud_008": [
+      "BUG-STUD-008"
+    ],
+    "tc_probe_bug_stud_009": [
+      "BUG-STUD-009"
+    ],
+    "tc_probe_bug_stud_010": [
+      "BUG-STUD-010"
+    ],
+    "tc_probe_bug_stud_011": [
+      "BUG-STUD-011"
+    ],
+    "tc_probe_bug_stud_012": [
+      "BUG-STUD-012"
+    ],
+    "tc_probe_bug_bank_001": [
+      "BUG-BANK-001"
+    ],
+    "tc_probe_bug_bank_002": [
+      "BUG-BANK-002"
+    ],
+    "tc_probe_bug_bank_003": [
+      "BUG-BANK-003"
+    ],
+    "tc_probe_bug_bank_004": [
+      "BUG-BANK-004"
+    ],
+    "tc_probe_bug_bank_005": [
+      "BUG-BANK-005"
+    ],
+    "tc_probe_bug_bank_006": [
+      "BUG-BANK-006"
+    ],
+    "tc_probe_bug_bank_007": [
+      "BUG-BANK-007"
+    ],
+    "tc_probe_bug_bank_008": [
+      "BUG-BANK-008"
+    ],
+    "tc_probe_bug_bank_009": [
+      "BUG-BANK-009"
+    ],
+    "tc_probe_bug_bank_010": [
+      "BUG-BANK-010"
+    ],
+    "tc_probe_bug_bank_011": [
+      "BUG-BANK-011"
+    ],
+    "tc_probe_bug_bank_012": [
+      "BUG-BANK-012"
+    ],
+    "tc_probe_bug_bank_013": [
+      "BUG-BANK-013"
+    ],
+    "tc_compound_auth_flow_1": [
+      "BUG-AUTH-001",
+      "BUG-AUTH-002"
+    ],
+    "tc_compound_auth_flow_2": [
+      "BUG-AUTH-003",
+      "BUG-AUTH-004"
+    ],
+    "tc_compound_banking_flow_1": [
+      "BUG-BANK-001",
+      "BUG-BANK-002"
+    ],
+    "tc_compound_banking_flow_2": [
+      "BUG-BANK-003",
+      "BUG-BANK-004"
+    ],
+    "tc_compound_ecommerce_flow_1": [
+      "BUG-ECOM-001",
+      "BUG-ECOM-002"
+    ],
+    "tc_compound_ecommerce_flow_2": [
+      "BUG-ECOM-003",
+      "BUG-ECOM-004"
+    ],
+    "tc_compound_student_flow_1": [
+      "BUG-STUD-001",
+      "BUG-STUD-002"
+    ],
+    "tc_compound_student_flow_2": [
+      "BUG-STUD-003",
+      "BUG-STUD-004"
+    ],
+    "tc_control_auth_ctrl_auth_001": [],
+    "tc_control_auth_ctrl_auth_002": [],
+    "tc_control_auth_ctrl_auth_003": [],
+    "tc_control_auth_ctrl_auth_004": [],
+    "tc_control_auth_ctrl_auth_005": [],
+    "tc_control_auth_ctrl_auth_006": [],
+    "tc_control_auth_ctrl_auth_007": [],
+    "tc_control_auth_ctrl_auth_008": [],
+    "tc_control_auth_ctrl_auth_009": [],
+    "tc_control_auth_ctrl_auth_010": [],
+    "tc_control_auth_ctrl_auth_011": [],
+    "tc_control_auth_ctrl_auth_012": [],
+    "tc_control_auth_ctrl_auth_013": [],
+    "tc_control_auth_ctrl_auth_014": [],
+    "tc_control_auth_ctrl_auth_015": [],
+    "tc_control_auth_ctrl_auth_016": [],
+    "tc_control_auth_ctrl_auth_017": [],
+    "tc_control_auth_ctrl_auth_018": [],
+    "tc_control_auth_ctrl_auth_019": [],
+    "tc_control_auth_ctrl_auth_020": [],
+    "tc_control_auth_ctrl_auth_021": [],
+    "tc_control_auth_ctrl_auth_022": [],
+    "tc_control_auth_ctrl_auth_023": [],
+    "tc_control_auth_ctrl_auth_024": [],
+    "tc_control_auth_ctrl_auth_025": [],
+    "tc_control_ecommerce_ctrl_ecom_001": [],
+    "tc_control_ecommerce_ctrl_ecom_002": [],
+    "tc_control_ecommerce_ctrl_ecom_003": [],
+    "tc_control_ecommerce_ctrl_ecom_004": [],
+    "tc_control_ecommerce_ctrl_ecom_005": [],
+    "tc_control_ecommerce_ctrl_ecom_006": [],
+    "tc_control_ecommerce_ctrl_ecom_007": [],
+    "tc_control_ecommerce_ctrl_ecom_008": [],
+    "tc_control_ecommerce_ctrl_ecom_009": [],
+    "tc_control_ecommerce_ctrl_ecom_010": [],
+    "tc_control_ecommerce_ctrl_ecom_011": [],
+    "tc_control_ecommerce_ctrl_ecom_012": [],
+    "tc_control_ecommerce_ctrl_ecom_013": [],
+    "tc_control_ecommerce_ctrl_ecom_014": [],
+    "tc_control_ecommerce_ctrl_ecom_015": [],
+    "tc_control_ecommerce_ctrl_ecom_016": [],
+    "tc_control_ecommerce_ctrl_ecom_017": []
+  },
+  "temporal_split": {
+    "training_cycles": [
+      1,
+      30
+    ],
+    "validation_cycles": [
+      31,
+      40
+    ],
+    "testing_cycles": [
+      41,
+      50
+    ]
+  },
+  "cycle_active_fault_counts": {
+    "1": 1,
+    "2": 2,
+    "3": 4,
+    "4": 5,
+    "5": 4,
+    "6": 8,
+    "7": 9,
+    "8": 11,
+    "9": 10,
+    "10": 12,
+    "11": 12,
+    "12": 10,
+    "13": 8,
+    "14": 6,
+    "15": 8,
+    "16": 8,
+    "17": 9,
+    "18": 9,
+    "19": 9,
+    "20": 9,
+    "21": 8,
+    "22": 9,
+    "23": 7,
+    "24": 6,
+    "25": 5,
+    "26": 5,
+    "27": 5,
+    "28": 5,
+    "29": 6,
+    "30": 8,
+    "31": 7,
+    "32": 5,
+    "33": 5,
+    "34": 4,
+    "35": 5,
+    "36": 6,
+    "37": 6,
+    "38": 6,
+    "39": 8,
+    "40": 6,
+    "41": 8,
+    "42": 6,
+    "43": 7,
+    "44": 6,
+    "45": 5,
+    "46": 5,
+    "47": 5,
+    "48": 4,
+    "49": 4,
+    "50": 4
+  }
+}
