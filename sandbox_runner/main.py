@@ -1,23 +1,26 @@
 """
 ASTRA Sandbox Runner Service.
-Provides isolated, ephemeral containerized execution of untrusted user/repository code.
+Provides isolated, ephemeral containerized execution of untrusted user/repository code
+and manages isolated mock-server containers for project API testing.
 Runs on an internal isolated Docker network; communicates with Docker daemon via mounted socket.
 """
 
 import hmac
 import os
 import time
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 import docker
 from docker.errors import DockerException, NotFound, APIError
 from fastapi import FastAPI, Header, HTTPException, status, Depends
 from pydantic import BaseModel, Field
+import httpx
 
 
 app = FastAPI(
     title="ASTRA Sandbox Runner",
-    version="1.0.0",
-    description="Internal isolated execution service for untrusted test and repository execution"
+    version="2.0.0",
+    description="Internal isolated execution service for untrusted test, repository, and mock server execution"
 )
 
 SERVICE_TOKEN = os.environ.get("SANDBOX_SERVICE_TOKEN", "astra_sandbox_runner_internal_token_2026")
@@ -49,6 +52,33 @@ class SandboxExecutionResponse(BaseModel):
     duration_ms: float
     timed_out: bool
     oom_killed: bool
+
+
+# Mock Server Lifecycle Models
+class MockServerStartRequest(BaseModel):
+    project_id: str
+    server_code: str
+    port: int
+    project_name: Optional[str] = "Project"
+    mode: str = "HYBRID"
+    timeout_seconds: int = Field(1800, ge=1, le=7200, description="Maximum lifespan before automated cleanup")
+    memory_limit_mb: int = Field(512, ge=64, le=1024)
+    pids_limit: int = Field(64, ge=16, le=128)
+    cpu_quota: float = Field(1.0, ge=0.1, le=2.0)
+
+
+class MockServerStatusResponse(BaseModel):
+    project_id: str
+    status: str  # "RUNNING", "STOPPED", "FAILED"
+    port: Optional[int] = None
+    container_id: Optional[str] = None
+    container_name: Optional[str] = None
+    base_url: Optional[str] = None
+    internal_url: Optional[str] = None
+    mode: Optional[str] = None
+    started_at: Optional[str] = None
+    uptime_seconds: float = 0.0
+    error: Optional[str] = None
 
 
 @app.get("/health")
@@ -99,8 +129,8 @@ def execute_sandbox(payload: SandboxExecutionRequest):
             memswap_limit=f"{payload.memory_limit_mb}m",
             nano_cpus=int(payload.cpu_quota * 1_000_000_000),
             pids_limit=payload.pids_limit,
-            user="1000:1000",  # Non-root user
-            read_only=True,    # Read-only root filesystem
+            user="10001:10001",  # Non-root unprivileged execution
+            read_only=True,     # Read-only root filesystem
             security_opt=["no-new-privileges:true"],
             cap_drop=["ALL"],
             tmpfs={
@@ -166,3 +196,281 @@ def execute_sandbox(payload: SandboxExecutionRequest):
                 container.remove(force=True)
             except Exception:
                 pass
+
+
+# ==============================================================================
+# Containerized Mock Server Lifecycle Endpoints (P0.5)
+# ==============================================================================
+
+@app.post("/server/start", response_model=MockServerStatusResponse, dependencies=[Depends(verify_service_token)])
+def start_mock_server(payload: MockServerStartRequest):
+    """
+    Spawns an isolated, non-root, resource-constrained container running the generated mock server.
+    Ensures zero host-side execution.
+    """
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Docker daemon connection failed: {exc}"
+        )
+
+    clean_pid = payload.project_id.replace("-", "_")
+    container_name = f"astra_mock_{clean_pid}"
+
+    # 1. Terminate & remove prior container if any
+    try:
+        old_container = client.containers.get(container_name)
+        old_container.stop(timeout=2)
+        old_container.remove(force=True)
+    except NotFound:
+        pass
+    except Exception:
+        pass
+
+    # 2. Spawn isolated mock server container
+    container = None
+    try:
+        container = client.containers.create(
+            image="astra-sandbox_runner:latest",
+            command=["python", "-c", payload.server_code, str(payload.port)],
+            name=container_name,
+            user="10001:10001",  # Strict non-root execution
+            read_only=True,      # Read-only root filesystem
+            security_opt=["no-new-privileges:true"],
+            cap_drop=["ALL"],    # Drop all kernel capabilities
+            tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
+            mem_limit=f"{payload.memory_limit_mb}m",
+            memswap_limit=f"{payload.memory_limit_mb}m",
+            pids_limit=payload.pids_limit,
+            nano_cpus=int(payload.cpu_quota * 1_000_000_000),
+            ports={f"{payload.port}/tcp": ("0.0.0.0", payload.port)},
+            network="astra_default",
+            labels={
+                "astra.service": "mock_server",
+                "astra.project_id": payload.project_id,
+                "astra.port": str(payload.port),
+                "astra.mode": payload.mode,
+                "astra.created_at": str(time.time()),
+                "astra.timeout_seconds": str(payload.timeout_seconds),
+            },
+            detach=True
+        )
+        container.start()
+
+    except Exception as exc:
+        if container:
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to spawn mock server container: {exc}"
+        )
+
+    # 3. Wait for readiness probe via container internal network
+    ready = False
+    start_wait = time.time()
+    health_url = f"http://{container_name}:{payload.port}/health"
+
+    while (time.time() - start_wait) < 5.0:
+        container.reload()
+        if container.status != "running":
+            logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+            container.remove(force=True)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Mock server crashed on startup: {logs[:500]}"
+            )
+        try:
+            with httpx.Client(timeout=0.3) as http_client:
+                r = http_client.get(health_url)
+                if r.status_code in [200, 204, 301, 302]:
+                    ready = True
+                    break
+        except Exception:
+            pass
+        time.sleep(0.15)
+
+    if not ready:
+        logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+        container.remove(force=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Mock server health check timed out. Logs: {logs[:500]}"
+        )
+
+    return MockServerStatusResponse(
+        project_id=payload.project_id,
+        status="RUNNING",
+        port=payload.port,
+        container_id=container.id[:12],
+        container_name=container_name,
+        base_url=f"http://localhost:{payload.port}",
+        internal_url=f"http://{container_name}:{payload.port}",
+        mode=payload.mode,
+        started_at=datetime.now(timezone.utc).isoformat(),
+        uptime_seconds=round(time.time() - start_wait, 1)
+    )
+
+
+@app.get("/server/{project_id}/status", response_model=MockServerStatusResponse, dependencies=[Depends(verify_service_token)])
+def get_mock_server_status(project_id: str):
+    """Inspects running status and health of a project's mock server container."""
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Docker daemon connection failed: {exc}"
+        )
+
+    clean_pid = project_id.replace("-", "_")
+    container_name = f"astra_mock_{clean_pid}"
+
+    try:
+        container = client.containers.get(container_name)
+    except NotFound:
+        return MockServerStatusResponse(
+            project_id=project_id,
+            status="STOPPED",
+            port=None,
+            base_url=None,
+            mode=None,
+            uptime_seconds=0.0
+        )
+
+    container.reload()
+    if container.status != "running":
+        container.remove(force=True)
+        return MockServerStatusResponse(
+            project_id=project_id,
+            status="STOPPED",
+            port=None,
+            base_url=None,
+            mode=None,
+            uptime_seconds=0.0
+        )
+
+    labels = container.labels or {}
+    created_at = float(labels.get("astra.created_at", time.time()))
+    timeout_s = float(labels.get("astra.timeout_seconds", 1800))
+    port = int(labels.get("astra.port", 0)) or None
+    mode = labels.get("astra.mode", "HYBRID")
+
+    # Check timeout expiration
+    if (time.time() - created_at) > timeout_s:
+        container.stop(timeout=1)
+        container.remove(force=True)
+        return MockServerStatusResponse(
+            project_id=project_id,
+            status="STOPPED",
+            port=None,
+            base_url=None,
+            mode=None,
+            uptime_seconds=0.0
+        )
+
+    uptime = round(time.time() - created_at, 1)
+    started_at_str = datetime.fromtimestamp(created_at, timezone.utc).isoformat()
+
+    return MockServerStatusResponse(
+        project_id=project_id,
+        status="RUNNING",
+        port=port,
+        container_id=container.id[:12],
+        container_name=container_name,
+        base_url=f"http://localhost:{port}" if port else None,
+        internal_url=f"http://{container_name}:{port}" if port else None,
+        mode=mode,
+        started_at=started_at_str,
+        uptime_seconds=uptime
+    )
+
+
+@app.post("/server/{project_id}/stop", dependencies=[Depends(verify_service_token)])
+def stop_mock_server(project_id: str):
+    """Terminates and forcefully destroys the project's mock server container."""
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Docker daemon connection failed: {exc}"
+        )
+
+    clean_pid = project_id.replace("-", "_")
+    container_name = f"astra_mock_{clean_pid}"
+    port = None
+
+    try:
+        container = client.containers.get(container_name)
+        labels = container.labels or {}
+        port = labels.get("astra.port")
+        container.stop(timeout=2)
+        container.remove(force=True)
+    except NotFound:
+        return {"status": "STOPPED", "message": "No active sandbox server was running."}
+    except Exception as exc:
+        return {"status": "STOPPED", "message": f"Error stopping container: {exc}"}
+
+    if port:
+        return {"status": "STOPPED", "message": f"Sandbox server on port {port} shut down."}
+    return {"status": "STOPPED", "message": "Sandbox server shut down."}
+
+
+@app.post("/server/cleanup", dependencies=[Depends(verify_service_token)])
+def cleanup_mock_servers():
+    """Scans for and cleans up dead or expired mock server containers."""
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Docker daemon connection failed: {exc}"
+        )
+
+    containers = client.containers.list(all=True, filters={"label": "astra.service=mock_server"})
+    cleaned = 0
+    now = time.time()
+
+    for c in containers:
+        try:
+            labels = c.labels or {}
+            created_at = float(labels.get("astra.created_at", now))
+            timeout_s = float(labels.get("astra.timeout_seconds", 1800))
+            is_expired = (now - created_at) > timeout_s
+            is_dead = c.status != "running"
+
+            if is_expired or is_dead:
+                c.stop(timeout=1)
+                c.remove(force=True)
+                cleaned += 1
+        except Exception:
+            pass
+
+    return {"status": "ok", "cleaned_containers": cleaned}
+
+
+@app.get("/server/allocated-ports", dependencies=[Depends(verify_service_token)])
+def get_allocated_ports():
+    """Returns a list of host ports currently allocated to running mock server containers."""
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Docker daemon connection failed: {exc}"
+        )
+
+    containers = client.containers.list(filters={"label": "astra.service=mock_server"})
+    allocated = set()
+    for c in containers:
+        labels = c.labels or {}
+        p = labels.get("astra.port")
+        if p and p.isdigit():
+            allocated.add(int(p))
+
+    return {"allocated_ports": sorted(list(allocated))}
