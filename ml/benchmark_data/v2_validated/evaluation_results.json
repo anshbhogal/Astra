@@ -1,0 +1,227 @@
+{
+  "experiment_version": "v2.0-validated-audit",
+  "dataset_nature": "SIMULATED_REPRESENTATIVE_BENCHMARK_HISTORY",
+  "execution_times_nature": "SIMULATED_EXECUTION_LATENCIES",
+  "ndcg_relevance_nature": "BINARY_FAILED_TEST_RELEVANCE",
+  "metric_variant": "penalized_distinct_faults_apfd",
+  "evaluation_period": "Cycles 41 to 50",
+  "evaluated_cycles_count": 10,
+  "training_samples_count": 3000,
+  "model_algorithm": "XGBClassifier",
+  "selected_model_config": {
+    "config_id": "cfg_shallow",
+    "description": "Shallow depth (max_depth=3, n_estimators=60, all features)",
+    "mean_validation_apfd": 0.8902,
+    "std_validation_apfd": 0.1005,
+    "hyperparameters": {
+      "max_depth": 3,
+      "learning_rate": 0.08,
+      "n_estimators": 60,
+      "subsample": 0.8
+    },
+    "feature_columns": "all_7_features"
+  },
+  "model_feature_importances": {
+    "historical_failure_rate_prev": 0.041600000113248825,
+    "recent_failure_rate_5runs": 0.8087000250816345,
+    "transition_entropy_prev": 0.05530000105500221,
+    "avg_latency_prev_ms": 0.03319999948143959,
+    "latency_std_prev_ms": 0.03660000115633011,
+    "category_severity_weight": 0.0,
+    "code_churn_score": 0.024700000882148743
+  },
+  "validation_selection_summary": [
+    {
+      "config_id": "cfg_shallow",
+      "description": "Shallow depth (max_depth=3, n_estimators=60, all features)",
+      "mean_validation_apfd": 0.8902,
+      "std_validation_apfd": 0.1005,
+      "hyperparameters": {
+        "max_depth": 3,
+        "learning_rate": 0.08,
+        "n_estimators": 60,
+        "subsample": 0.8
+      },
+      "feature_columns": "all_7_features"
+    },
+    {
+      "config_id": "cfg_standard",
+      "description": "Standard configuration (max_depth=4, n_estimators=100, all features)",
+      "mean_validation_apfd": 0.8851,
+      "std_validation_apfd": 0.0997,
+      "hyperparameters": {
+        "max_depth": 4,
+        "learning_rate": 0.05,
+        "n_estimators": 100,
+        "subsample": 0.8
+      },
+      "feature_columns": "all_7_features"
+    },
+    {
+      "config_id": "cfg_regularized",
+      "description": "Deeper regularized (max_depth=5, n_estimators=120, subsample=0.7, all features)",
+      "mean_validation_apfd": 0.886,
+      "std_validation_apfd": 0.0945,
+      "hyperparameters": {
+        "max_depth": 5,
+        "learning_rate": 0.03,
+        "n_estimators": 120,
+        "subsample": 0.7
+      },
+      "feature_columns": "all_7_features"
+    },
+    {
+      "config_id": "ablation_history_only",
+      "description": "Feature Ablation: Failure & Transition History Only (3 features)",
+      "mean_validation_apfd": 0.8676,
+      "std_validation_apfd": 0.0962,
+      "hyperparameters": {
+        "max_depth": 4,
+        "learning_rate": 0.05,
+        "n_estimators": 100,
+        "subsample": 0.8
+      },
+      "feature_columns": [
+        "recent_failure_rate_5runs",
+        "historical_failure_rate_prev",
+        "transition_entropy_prev"
+      ]
+    },
+    {
+      "config_id": "ablation_recent_only",
+      "description": "Feature Ablation: Recent 5-Run Failure Rate Only (1 feature)",
+      "mean_validation_apfd": 0.8514,
+      "std_validation_apfd": 0.1172,
+      "hyperparameters": {
+        "max_depth": 3,
+        "learning_rate": 0.05,
+        "n_estimators": 80,
+        "subsample": 0.8
+      },
+      "feature_columns": [
+        "recent_failure_rate_5runs"
+      ]
+    }
+  ],
+  "apfd_xgboost_mean": 0.9071,
+  "apfd_xgboost_std": 0.0738,
+  "apfd_heuristic_mean": 0.8395,
+  "apfd_heuristic_std": 0.1475,
+  "apfd_random_mean": 0.4969,
+  "apfd_random_std": 0.042,
+  "apfd_gain_over_heuristic": 0.0676,
+  "apfd_gain_over_random": 0.4102,
+  "statistical_significance_tests": {
+    "xgboost_vs_heuristic": {
+      "sample_size_cycles": 10,
+      "mean_apfd_difference": 0.0676,
+      "paired_t_statistic": 2.4524,
+      "paired_t_p_value": 0.0366,
+      "wilcoxon_statistic": 3.0,
+      "wilcoxon_p_value": 0.0391,
+      "cohens_d_effect_size": 0.7755,
+      "statistically_significant_alpha_005": true
+    },
+    "xgboost_vs_random": {
+      "sample_size_cycles": 10,
+      "mean_apfd_difference": 0.4102,
+      "paired_t_statistic": 21.5445,
+      "paired_t_p_value": 0.0,
+      "wilcoxon_statistic": 0.0,
+      "wilcoxon_p_value": 0.001953,
+      "cohens_d_effect_size": 6.813,
+      "statistically_significant_alpha_005": true
+    }
+  },
+  "ndcg10_xgboost_mean": 0.6492,
+  "ndcg10_xgboost_std": 0.1611,
+  "ndcg10_heuristic_mean": 0.5705,
+  "ndcg10_heuristic_std": 0.2807,
+  "cost_ms_to_all_faults_xgboost": 1150.8,
+  "cost_ms_to_all_faults_heuristic": 1706.2,
+  "cost_ms_to_all_faults_random": 3213.4,
+  "time_saved_vs_random_pct": 64.2,
+  "time_saved_vs_heuristic_pct": 32.5,
+  "faults_detected_at_25pct_budget": {
+    "xgboost": 87.2,
+    "heuristic": 85.5,
+    "random": 26.2
+  },
+  "faults_detected_at_50pct_budget": {
+    "xgboost": 91.3,
+    "heuristic": 88.0,
+    "random": 51.2
+  },
+  "fault_detection_curve": {
+    "suite_percent_points": [
+      10,
+      20,
+      30,
+      40,
+      50,
+      60,
+      70,
+      80,
+      90,
+      100
+    ],
+    "xgboost": [
+      85.5,
+      87.2,
+      91.3,
+      93.8,
+      95.8,
+      97.5,
+      100.0,
+      100.0,
+      100.0,
+      100.0
+    ],
+    "heuristic": [
+      73.2,
+      85.5,
+      85.5,
+      88.0,
+      89.7,
+      89.7,
+      89.7,
+      89.7,
+      89.7,
+      100.0
+    ],
+    "random": [
+      9.4,
+      18.9,
+      34.2,
+      45.9,
+      50.5,
+      59.4,
+      66.2,
+      75.9,
+      88.0,
+      100.0
+    ]
+  },
+  "per_service_apfd": {
+    "auth": {
+      "xgboost_mean": 0.94,
+      "heuristic_mean": 0.8784,
+      "random_mean": 0.5981
+    },
+    "banking": {
+      "xgboost_mean": 0.8667,
+      "heuristic_mean": 0.8334,
+      "random_mean": 0.4911
+    },
+    "ecommerce": {
+      "xgboost_mean": 0.8897,
+      "heuristic_mean": 0.7721,
+      "random_mean": 0.5304
+    },
+    "student": {
+      "xgboost_mean": 0.8691,
+      "heuristic_mean": 0.9048,
+      "random_mean": 0.4238
+    }
+  }
+}
