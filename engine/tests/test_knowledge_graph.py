@@ -49,3 +49,32 @@ def test_knowledge_graph_construction():
     assert "MODULE" in node_types
     assert "FUNCTION" in node_types
     assert "ENDPOINT" in node_types
+
+
+def test_knowledge_graph_links_absolute_parser_paths_to_relative_module_nodes(tmp_path):
+    from engine.analyzer.file_scanner import FileScanner
+    from engine.analyzer.parsers.python_ast import PythonASTParser
+    from engine.analyzer.endpoint_extractor import EndpointExtractor
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "__init__.py").write_text("", encoding="utf-8")
+    (app_dir / "helper.py").write_text("def helper_fn(x: int) -> int:\n    return x\n", encoding="utf-8")
+    (app_dir / "main.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from app.helper import helper_fn\n"
+        "app = FastAPI()\n"
+        "@app.get('/ping')\n"
+        "def ping():\n"
+        "    return helper_fn(1)\n",
+        encoding="utf-8",
+    )
+
+    scanned = FileScanner().scan(tmp_path)
+    parser = PythonASTParser()
+    functions = [fn for sf in scanned for fn in parser.parse(sf)]
+    endpoints = EndpointExtractor().extract(functions, framework="PYTHON_FASTAPI", source_files=scanned)
+    graph = ProjectKnowledgeGraph("sample").build_graph("sample", scanned, functions, endpoints)
+
+    rels = {e["relationship"] for e in graph["edges"]}
+    assert {"CONTAINS", "DEFINES", "CALLS", "DEPENDS_ON", "EXPOSES", "HANDLED_BY"}.issubset(rels)
