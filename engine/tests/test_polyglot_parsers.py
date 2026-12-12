@@ -132,3 +132,145 @@ def test_parser_registry_polyglot_dispatch():
     ts_parser = registry.get_parser("TypeScript")
     assert isinstance(ts_parser, TypeScriptParser)
     assert len(ts_parser.parse_file("index.ts", SAMPLE_TS_CODE)) >= 4
+
+
+def test_ts_parser_comment_handling_preserves_decorators_and_ignores_commented_routes():
+    code = """
+@Controller('orders')
+export class OrdersController { // { brace inside comment must not break depth
+    /**
+     * @param {string} id {@link Order
+     */
+    // @Get('/deprecated')
+    // oldHandler() {}
+
+    @Get('/:id')
+    // comment between decorator and method must preserve @Get
+    async getOrder(@Param('id') id: string): Promise<OrderDto> {
+        return this.svc.get(id);
+    }
+}
+"""
+    funcs = TypeScriptParser().parse_file("orders.controller.ts", code)
+    assert all(f.name != "oldHandler" for f in funcs)
+    get_order = next(f for f in funcs if f.name == "getOrder")
+    assert "@Controller('orders')" in get_order.decorators
+    assert "@Get('/:id')" in get_order.decorators
+
+
+def test_ts_parser_depth_gates_class_methods_and_supports_allman_braces():
+    code = """
+@Controller('items')
+export class ItemsController
+{
+    async findOne(id: string): Promise<Item> {
+        if (id) {
+            for (const ch of id) {
+                switch (ch) {
+                    default: break;
+                }
+            }
+        }
+        return this.svc.find(id);
+    }
+}
+
+export function standaloneHelper(x: number): number {
+    return x + 1;
+}
+"""
+    funcs = TypeScriptParser().parse_file("items.controller.ts", code)
+    names = [f.name for f in funcs]
+    assert "if" not in names and "for" not in names and "switch" not in names
+    find_one = next(f for f in funcs if f.name == "findOne")
+    assert find_one.qualified_name == "ItemsController.findOne"
+    helper = next(f for f in funcs if f.name == "standaloneHelper")
+    assert helper.qualified_name == "standaloneHelper"
+
+
+def test_ts_parser_multiline_signature_with_nested_brace_parameter_decorator():
+    code = """
+@Controller('orders')
+export class OrdersController {
+    @Post('/update')
+    async updateOrder(
+        @Param('id') id: string, // inline comment with ) inside signature
+        @Body(new ValidationPipe({ whitelist: true })) dto: UpdateOrderDto,
+        label: string = '('
+    ): Promise<OrderDto> {
+        return this.svc.update(id, dto);
+    }
+}
+"""
+    funcs = TypeScriptParser().parse_file("orders.controller.ts", code)
+    upd = next(f for f in funcs if f.name == "updateOrder")
+    assert [p["name"] for p in upd.parameters] == ["id", "dto", "label"]
+    assert upd.parameters[0]["type"] == "string"
+    assert upd.parameters[1]["type"] == "UpdateOrderDto"
+    assert upd.parameters[2]["default"] == "'('"
+
+
+def test_js_parser_resyncs_brace_depth_after_regex_literal_and_exempts_callbacks():
+    code = """
+function brokenByRegex() {
+    const re = /{/g;
+    return re;
+}
+
+describe('suite', () => {
+    it('does not swallow next function', () => {});
+});
+
+app.listen(3000, () => {
+    console.log('ready');
+});
+
+export const x = withAuth(async (req) => {
+    return true;
+});
+
+function recovered(a, b) {
+    return a + b;
+}
+"""
+    funcs = JavaScriptParser().parse_file("app.js", code)
+    names = [f.name for f in funcs]
+    assert "brokenByRegex" in names
+    assert "recovered" in names
+    assert "console" not in names
+
+
+def test_js_parser_iife_resync_documented_limitation():
+    """Column-0 } resets depth even inside IIFE wrappers (explicit documented trade-off)."""
+    code = """
+(function() {
+    class Inner {
+        helper() { return 1; }
+    }
+}());
+
+function afterIife() {
+    return 2;
+}
+"""
+    funcs = JavaScriptParser().parse_file("iife.js", code)
+    after = next(f for f in funcs if f.name == "afterIife")
+    assert after.qualified_name == "afterIife"
+
+
+def test_parser_registry_returns_none_for_unsupported_and_pins_counts(tmp_path):
+    from engine.analyzer.file_scanner import FileScanner
+
+    (tmp_path / "Main.java").write_text("public class Main {}", encoding="utf-8")
+    (tmp_path / "Helper.html").write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+
+    scanned = FileScanner().scan(tmp_path)
+    registry = ParserRegistry()
+    assert registry.get_parser("Java") is None
+    assert registry.get_parser("C++") is None
+    assert registry.get_parser("HTML") is None
+
+    parsed_files = sum(1 for sf in scanned if (p := registry.get_parser(sf.language)) and p.parse(sf))
+    assert len(scanned) == 3
+    assert parsed_files == 1
