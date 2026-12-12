@@ -11,7 +11,7 @@ class BaseASTParser(ABC):
         """Convenience method accepting a SourceFile model."""
         try:
             file_path = getattr(source_file, "path", str(source_file))
-            content = Path(file_path).read_text(encoding="utf-8", errors="ignore")
+            content = Path(file_path).read_text(encoding="utf-8-sig", errors="replace")
             return self.parse_file(file_path, content)
         except Exception:
             return []
