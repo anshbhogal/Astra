@@ -1,4 +1,4 @@
-from typing import Dict
+from typing import Dict, List, Optional
 from engine.analyzer.parsers.base import BaseASTParser
 from engine.analyzer.parsers.python_ast import PythonASTParser
 from engine.analyzer.parsers.javascript import JavaScriptParser
@@ -15,8 +15,11 @@ class ParserRegistry:
             "TypeScript": TypeScriptParser(),
         }
 
-    def get_parser(self, language: str) -> BaseASTParser:
-        return self._parsers.get(language, PythonASTParser())
+    def get_parser(self, language: str) -> Optional[BaseASTParser]:
+        return self._parsers.get(language)
+
+    def supported_languages(self) -> List[str]:
+        return list(self._parsers.keys())
 
 
 __all__ = ["BaseASTParser", "PythonASTParser", "JavaScriptParser", "TypeScriptParser", "ParserRegistry"]
