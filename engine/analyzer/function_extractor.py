@@ -29,6 +29,7 @@ class ParameterSchema:
     type_annotation: str = "Any"
     has_default: bool = False
     default_value: Optional[str] = None
+    kind: str = "positional"
 
 
 @dataclass(frozen=True)
@@ -81,11 +82,15 @@ class FunctionASTVisitor(ast.NodeVisitor):
         self.source_code = source_code
         self.contracts: list[FunctionContract] = []
         self.current_class: Optional[str] = None
+        self._in_direct_class_scope: bool = False
 
     def visit_ClassDef(self, node: ast.ClassDef):
         prev = self.current_class
+        prev_direct = self._in_direct_class_scope
         self.current_class = node.name
+        self._in_direct_class_scope = True
         self.generic_visit(node)
+        self._in_direct_class_scope = prev_direct
         self.current_class = prev
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
@@ -95,14 +100,22 @@ class FunctionASTVisitor(ast.NodeVisitor):
         self._process(node, is_async=True)
 
     def _process(self, node: ast.FunctionDef | ast.AsyncFunctionDef, is_async: bool):
-        func_name = node.name
+        from engine.analyzer.parsers.python_ast import extract_python_parameters
 
-        # Skip private dunder helpers (except __init__)
-        if func_name.startswith("__") and func_name.endswith("__") and func_name != "__init__":
-            self.generic_visit(node)
+        func_name = node.name
+        is_method = self._in_direct_class_scope
+
+        # Skip private dunder helpers (except __init__ and __new__)
+        if func_name.startswith("__") and func_name.endswith("__") and func_name not in ("__init__", "__new__"):
+            prev_direct = self._in_direct_class_scope
+            self._in_direct_class_scope = False
+            try:
+                self.generic_visit(node)
+            finally:
+                self._in_direct_class_scope = prev_direct
             return
 
-        qualified = f"{self.current_class}.{func_name}" if self.current_class else func_name
+        qualified = f"{self.current_class}.{func_name}" if (is_method and self.current_class) else func_name
 
         # Function segment source hash
         try:
@@ -111,38 +124,31 @@ class FunctionASTVisitor(ast.NodeVisitor):
             node_source = ast.unparse(node)
         src_hash = hashlib.sha256(node_source.encode("utf-8")).hexdigest()[:16]
 
-        # Extract parameters
-        parameters: list[ParameterSchema] = []
-        defaults = list(node.args.defaults)
-        num_args = len(node.args.args)
-        num_defaults = len(defaults)
-        offset = num_args - num_defaults
+        is_staticmethod = False
+        for dec in node.decorator_list:
+            try:
+                dec_str = ast.unparse(dec)
+                if dec_str == "staticmethod" or dec_str.endswith(".staticmethod"):
+                    is_staticmethod = True
+                    break
+            except Exception:
+                pass
 
-        for idx, arg in enumerate(node.args.args):
-            if arg.arg in ("self", "cls"):
-                continue
-            p_type = "Any"
-            if arg.annotation:
-                try:
-                    p_type = ast.unparse(arg.annotation)
-                except Exception:
-                    pass
-
-            has_def = False
-            def_val = None
-            if idx >= offset:
-                has_def = True
-                try:
-                    def_val = ast.unparse(defaults[idx - offset])
-                except Exception:
-                    def_val = "..."
-
-            parameters.append(ParameterSchema(
-                name=arg.arg,
-                type_annotation=p_type,
-                has_default=has_def,
-                default_value=def_val
-            ))
+        raw_params = extract_python_parameters(
+            node.args,
+            is_method=is_method,
+            is_staticmethod=is_staticmethod,
+        )
+        parameters: list[ParameterSchema] = [
+            ParameterSchema(
+                name=p["name"],
+                type_annotation=p["type"],
+                has_default=not p["required"],
+                default_value=p["default"],
+                kind=p.get("kind", "positional"),
+            )
+            for p in raw_params
+        ]
 
         # Return schema
         return_schema = "Any"
@@ -176,7 +182,12 @@ class FunctionASTVisitor(ast.NodeVisitor):
             is_async=is_async,
         ))
 
-        self.generic_visit(node)
+        prev_direct = self._in_direct_class_scope
+        self._in_direct_class_scope = False
+        try:
+            self.generic_visit(node)
+        finally:
+            self._in_direct_class_scope = prev_direct
 
     def _profile_body(self, node: ast.AST) -> tuple[set[str], list[str], int]:
         side_effects: set[str] = set()
@@ -224,30 +235,29 @@ class FunctionExtractor:
             return []
 
         try:
-            content = p.read_text(encoding="utf-8", errors="ignore")
+            content = p.read_text(encoding="utf-8-sig", errors="replace").lstrip("\ufeff")
             tree = ast.parse(content, filename=str(p))
             rel_path = str(p.relative_to(Path(repo_root))).replace("\\", "/")
             visitor = FunctionASTVisitor(file_path=rel_path, source_code=content)
             visitor.visit(tree)
             return visitor.contracts
+        except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+            return []
         except Exception:
             return []
 
     @classmethod
     def extract_from_directory(cls, repo_root: str) -> list[FunctionContract]:
-        root = Path(repo_root)
+        from engine.analyzer.file_scanner import FileScanner, DEFAULT_IGNORE_DIRS
+
         all_contracts: list[FunctionContract] = []
-
-        ignore_dirs = {
-            ".git", ".github", ".venv", "venv", "env", "__pycache__",
-            "node_modules", "dist", "build", "tests", "test", ".pytest_cache",
-            "docs", "doc", "examples", "example", "samples"
+        ignore_dirs = DEFAULT_IGNORE_DIRS | {
+            ".github", "tests", "test", "docs", "doc", "examples", "example", "samples"
         }
-
-        for p in root.rglob("*.py"):
-            if any(part in ignore_dirs for part in p.parts):
-                continue
-            all_contracts.extend(cls.extract_from_file(str(p), repo_root))
+        scanner = FileScanner(max_file_size_mb=1, ignore_dirs=ignore_dirs)
+        for sf in scanner.scan(Path(repo_root)):
+            if sf.language == "Python":
+                all_contracts.extend(cls.extract_from_file(sf.path, repo_root))
 
         # Sort: public pure functions first, then by complexity descending
         all_contracts.sort(
