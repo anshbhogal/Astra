@@ -5,6 +5,79 @@ from engine.analyzer.parsers.base import BaseASTParser
 from engine.analyzer.models.function import FunctionInfo
 
 
+def _safe_unparse(node: ast.AST, fallback: str = "Any") -> str:
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return fallback
+
+
+def extract_python_parameters(
+    args: ast.arguments,
+    is_method: bool = False,
+    is_staticmethod: bool = False,
+) -> List[Dict[str, Any]]:
+    """Extract positional-only, regular, vararg, keyword-only, and kwarg parameters."""
+    params: List[Dict[str, Any]] = []
+
+    positional = list(args.posonlyargs) + list(args.args)
+    posonly_count = len(args.posonlyargs)
+    defaults = list(args.defaults)
+    default_offset = len(positional) - len(defaults)
+
+    for idx, arg in enumerate(positional):
+        default_val = None
+        if idx >= default_offset:
+            default_val = _safe_unparse(defaults[idx - default_offset], "...")
+
+        # Skip index-0 receiver (self, cls, mcs, etc.) only on direct non-@staticmethod methods
+        if is_method and not is_staticmethod and idx == 0:
+            continue
+
+        param_type = _safe_unparse(arg.annotation, "Any") if arg.annotation else "Any"
+        kind = "posonly" if idx < posonly_count else "positional"
+        params.append({
+            "name": arg.arg,
+            "type": param_type,
+            "required": default_val is None,
+            "default": default_val,
+            "kind": kind,
+        })
+
+    if args.vararg:
+        var_type = _safe_unparse(args.vararg.annotation, "Any") if args.vararg.annotation else "Any"
+        params.append({
+            "name": f"*{args.vararg.arg}",
+            "type": var_type,
+            "required": False,
+            "default": None,
+            "kind": "var_positional",
+        })
+
+    for kw_arg, kw_def in zip(args.kwonlyargs, args.kw_defaults):
+        kw_type = _safe_unparse(kw_arg.annotation, "Any") if kw_arg.annotation else "Any"
+        default_val = _safe_unparse(kw_def, "...") if kw_def is not None else None
+        params.append({
+            "name": kw_arg.arg,
+            "type": kw_type,
+            "required": kw_def is None,
+            "default": default_val,
+            "kind": "kwonly",
+        })
+
+    if args.kwarg:
+        kwarg_type = _safe_unparse(args.kwarg.annotation, "Any") if args.kwarg.annotation else "Any"
+        params.append({
+            "name": f"**{args.kwarg.arg}",
+            "type": kwarg_type,
+            "required": False,
+            "default": None,
+            "kind": "var_keyword",
+        })
+
+    return params
+
+
 class FunctionVisitor(ast.NodeVisitor):
     """AST NodeVisitor traversing Python modules to extract function metadata and route decorators."""
 
@@ -12,11 +85,15 @@ class FunctionVisitor(ast.NodeVisitor):
         self.file_path = file_path
         self.functions: List[FunctionInfo] = []
         self.current_class: Optional[str] = None
+        self._in_direct_class_scope: bool = False
 
     def visit_ClassDef(self, node: ast.ClassDef):
         prev_class = self.current_class
+        prev_direct = self._in_direct_class_scope
         self.current_class = node.name
+        self._in_direct_class_scope = True
         self.generic_visit(node)
+        self._in_direct_class_scope = prev_direct
         self.current_class = prev_class
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
@@ -28,17 +105,21 @@ class FunctionVisitor(ast.NodeVisitor):
     def _process_function(self, node: ast.AST, is_async: bool):
         func_node = node  # type: ignore
         func_name = func_node.name
+        is_method = self._in_direct_class_scope
 
-        if self.current_class:
+        if is_method and self.current_class:
             qualified_name = f"{self.current_class}.{func_name}"
         else:
             qualified_name = func_name
 
         # Extract Decorators
         decorators: List[str] = []
+        is_staticmethod = False
         for dec in func_node.decorator_list:
             try:
                 dec_str = ast.unparse(dec)
+                if dec_str == "staticmethod" or dec_str.endswith(".staticmethod"):
+                    is_staticmethod = True
                 if not dec_str.startswith("@"):
                     dec_str = f"@{dec_str}"
                 decorators.append(dec_str)
@@ -46,15 +127,16 @@ class FunctionVisitor(ast.NodeVisitor):
                 pass
 
         # Extract Parameters
-        parameters = self._extract_parameters(func_node.args)
+        parameters = extract_python_parameters(
+            func_node.args,
+            is_method=is_method,
+            is_staticmethod=is_staticmethod,
+        )
 
         # Return Annotation
         return_type = "Any"
         if func_node.returns:
-            try:
-                return_type = ast.unparse(func_node.returns)
-            except Exception:
-                return_type = "Any"
+            return_type = _safe_unparse(func_node.returns, "Any")
 
         # Docstring
         docstring = ast.get_docstring(func_node)
@@ -77,42 +159,12 @@ class FunctionVisitor(ast.NodeVisitor):
             )
         )
 
-        self.generic_visit(node)
-
-    def _extract_parameters(self, args: ast.arguments) -> List[Dict[str, Any]]:
-        params = []
-        # Calculate defaults offset
-        defaults = list(args.defaults)
-        num_args = len(args.args)
-        num_defaults = len(defaults)
-        default_offset = num_args - num_defaults
-
-        for idx, arg in enumerate(args.args):
-            if arg.arg in ["self", "cls"]:
-                continue
-
-            param_type = "Any"
-            if arg.annotation:
-                try:
-                    param_type = ast.unparse(arg.annotation)
-                except Exception:
-                    param_type = "Any"
-
-            default_val = None
-            if idx >= default_offset:
-                def_node = defaults[idx - default_offset]
-                try:
-                    default_val = ast.unparse(def_node)
-                except Exception:
-                    default_val = "..."
-
-            params.append({
-                "name": arg.arg,
-                "type": param_type,
-                "required": default_val is None,
-                "default": default_val,
-            })
-        return params
+        prev_direct = self._in_direct_class_scope
+        self._in_direct_class_scope = False
+        try:
+            self.generic_visit(node)
+        finally:
+            self._in_direct_class_scope = prev_direct
 
     def _extract_called_functions(self, func_node: ast.AST) -> List[str]:
         calls = []
@@ -138,22 +190,15 @@ class FunctionVisitor(ast.NodeVisitor):
 class PythonASTParser(BaseASTParser):
     """Deterministic Python AST Parser using built-in ast module."""
 
-    def parse(self, source_file: Any) -> List[FunctionInfo]:
-        """Convenience method accepting a SourceFile model."""
-        try:
-            content = Path(source_file.path).read_text(encoding="utf-8", errors="ignore")
-            return self.parse_file(source_file.path, content)
-        except Exception:
-            return []
-
     def parse_file(self, file_path: str, file_content: str) -> List[FunctionInfo]:
         try:
-            tree = ast.parse(file_content, filename=file_path)
+            clean_content = file_content.lstrip("\ufeff")
+            tree = ast.parse(clean_content, filename=file_path)
             visitor = FunctionVisitor(file_path=file_path)
             visitor.visit(tree)
             return visitor.functions
-        except SyntaxError:
-            # Gracefully handle syntax errors in untrusted repos
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # Gracefully handle syntax errors, null bytes, or pathological nesting in untrusted repos
             return []
         except Exception:
             return []
