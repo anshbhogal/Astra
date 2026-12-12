@@ -125,8 +125,15 @@ class UnitTestSynthesizer:
     def _synthesize_param_args(cls, parameters: List[ParameterSchema], boundary: bool = False) -> List[str]:
         args: List[str] = []
         for p in parameters:
+            kind = getattr(p, "kind", "positional")
+            if kind in ("var_positional", "var_keyword") or p.name.startswith("*"):
+                continue
             type_str = (p.type_annotation or "Any").strip()
-            args.append(cls._synthesize_single_value(type_str, p.name, boundary=boundary))
+            val = cls._synthesize_single_value(type_str, p.name, boundary=boundary)
+            if kind == "kwonly":
+                args.append(f"{p.name}={val}")
+            else:
+                args.append(val)
         return args
 
     @classmethod
