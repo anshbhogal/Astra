@@ -42,3 +42,82 @@ def test_python_ast_parser_extraction():
     assert user_func.parameters[2]["name"] == "active"
     assert user_func.parameters[2]["default"] == "True"
     assert "validate_item" in user_func.called_functions
+
+
+def test_python_ast_parser_posonly_kwonly_varargs_nested_and_receivers():
+    code = (
+        "\ufeff"
+        "def standalone(self: str, a: int = 1, /, b: str = 'x', *args: str, flag: bool, limit: int = 10, **kwargs: int) -> None:\n"
+        "    pass\n\n"
+        "class Svc:\n"
+        "    def __new__(cls, token: str):\n"
+        "        pass\n"
+        "    async def inst(self, x: int = 2):\n"
+        "        async def inner_async(self, y: int):\n"
+        "            return y\n"
+        "        return await inner_async('s', x)\n"
+        "    def custom_recv(_self, z: int):\n"
+        "        def nested(mcs, w: int):\n"
+        "            return w\n"
+        "        return nested(1, z)\n"
+        "    @staticmethod\n"
+        "    def stat(cls: type, y: int):\n"
+        "        pass\n"
+    )
+    funcs = PythonASTParser().parse_file("bom_mod.py", code)
+
+    st = next(f for f in funcs if f.name == "standalone")
+    by_name = {p["name"]: p for p in st.parameters}
+    assert "self" in by_name
+    assert by_name["a"] == {"name": "a", "type": "int", "required": False, "default": "1", "kind": "posonly"}
+    assert by_name["b"] == {"name": "b", "type": "str", "required": False, "default": "'x'", "kind": "positional"}
+    assert by_name["*args"]["kind"] == "var_positional" and by_name["*args"]["required"] is False
+    assert by_name["flag"]["kind"] == "kwonly" and by_name["flag"]["required"] is True
+    assert by_name["limit"]["kind"] == "kwonly" and by_name["limit"]["default"] == "10"
+    assert by_name["**kwargs"]["kind"] == "var_keyword" and by_name["**kwargs"]["required"] is False
+
+    new_fn = next(f for f in funcs if f.qualified_name == "Svc.__new__")
+    assert [p["name"] for p in new_fn.parameters] == ["token"]
+
+    inst = next(f for f in funcs if f.qualified_name == "Svc.inst")
+    assert [p["name"] for p in inst.parameters] == ["x"]
+
+    inner_async = next(f for f in funcs if f.name == "inner_async")
+    assert [p["name"] for p in inner_async.parameters] == ["self", "y"]
+
+    custom_recv = next(f for f in funcs if f.qualified_name == "Svc.custom_recv")
+    assert [p["name"] for p in custom_recv.parameters] == ["z"]
+
+    nested = next(f for f in funcs if f.name == "nested")
+    assert [p["name"] for p in nested.parameters] == ["mcs", "w"]
+
+    stat = next(f for f in funcs if f.qualified_name == "Svc.stat")
+    assert [p["name"] for p in stat.parameters] == ["cls", "y"]
+
+
+def test_python_ast_parser_reads_utf8_bom_and_handles_null_bytes(tmp_path):
+    from engine.analyzer.models.source_file import SourceFile
+
+    bom_file = tmp_path / "bom_disk.py"
+    bom_file.write_bytes(b"\xef\xbb\xbfdef hello(x: int) -> int:\n    return x\n")
+    sf_bom = SourceFile(
+        path=str(bom_file),
+        relative_path="bom_disk.py",
+        language="Python",
+        size_bytes=bom_file.stat().st_size,
+        line_count=2,
+    )
+    funcs = PythonASTParser().parse(sf_bom)
+    assert len(funcs) == 1 and funcs[0].name == "hello"
+
+    null_file = tmp_path / "null_bytes.py"
+    null_file.write_bytes(b"def bad():\n\x00    return 1\n")
+    sf_null = SourceFile(
+        path=str(null_file),
+        relative_path="null_bytes.py",
+        language="Python",
+        size_bytes=null_file.stat().st_size,
+        line_count=2,
+    )
+    assert PythonASTParser().parse(sf_null) == []
+
