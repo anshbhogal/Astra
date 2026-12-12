@@ -115,3 +115,31 @@ def test_generator_has_no_hardcoded_lecture_rag_references():
     assert "lecture_rag" not in source, "Found hardcoded 'lecture_rag' reference in UnitTestSynthesizer source!"
     assert "_format_timestamp" not in source, "Found hardcoded '_format_timestamp' in UnitTestSynthesizer source!"
     assert "dataset_stats" not in source, "Found hardcoded 'dataset_stats' in UnitTestSynthesizer source!"
+
+
+def test_generator_formats_kwonly_and_skips_variadics():
+    """Keyword-only params must be emitted as key=val and variadics excluded from generated calls."""
+    from engine.analyzer.function_extractor import FunctionExtractor
+
+    source = (
+        "def compute(a: int, /, b: str = 'ok', *args: int, flag: bool, **kwargs: str) -> bool:\n"
+        "    return flag\n"
+    )
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "calc.py"
+        p.write_text(source, encoding="utf-8")
+        contracts = FunctionExtractor.extract_from_file(str(p), tmp)
+
+    assert len(contracts) == 1
+    code = UnitTestSynthesizer.synthesize_suite_for_contracts(
+        contracts=contracts,
+        module_name="calc",
+        repo_root="/workspace/repo",
+    )
+    ast.parse(code)
+    assert "compute(1, 'sample_input', flag=True)" in code
+    assert "*args" not in code
+    assert "**kwargs" not in code
