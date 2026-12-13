@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.celery_app import celery_app
 from app.core.security import get_current_user, is_redis_available
 from app.db.session import get_db
 from app.models.canonical import G2Defect, G2RepairCandidate, G2RepairJob
@@ -20,9 +21,8 @@ from app.models.domain import (
 )
 
 _TASK_OWNERS_FALLBACK: "OrderedDict[str, dict]" = OrderedDict()
-_BENCHMARK_OWNERS_FALLBACK: "OrderedDict[str, str]" = OrderedDict()
 _OWNER_CACHE_MAX = 10000
-_OWNER_TTL_SECONDS = 86400
+_OWNER_TTL_SECONDS = int(celery_app.conf.result_expires or 3600)
 
 
 def _effective_role_satisfies_min_role(effective_role: UserRole, min_role: UserRole) -> bool:
@@ -352,42 +352,3 @@ async def verify_task_access(
 
     if meta.get("owner_id") != str(current_user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
-
-
-async def record_benchmark_run_owner(run_id: uuid.UUID, owner_id: uuid.UUID) -> None:
-    """Record creator ownership for a BenchmarkRunModel (Redis + bounded in-process fallback)."""
-    import app.core.security as security_mod
-
-    key = str(run_id)
-    val = str(owner_id)
-    _remember_lru(_BENCHMARK_OWNERS_FALLBACK, key, val)
-
-    redis = await security_mod.get_redis_client()
-    if redis is not None:
-        try:
-            await redis.set(f"benchmark_run_owner:{key}", val, ex=_OWNER_TTL_SECONDS)
-        except Exception:
-            security_mod._redis_client = None
-
-
-async def verify_benchmark_run_access(run_id: uuid.UUID, current_user: User) -> None:
-    """Restrict BenchmarkRunModel details to creator or global ADMIN (404 otherwise)."""
-    if current_user.role == UserRole.ADMIN:
-        return
-
-    import app.core.security as security_mod
-
-    key = str(run_id)
-    owner_id = None
-    redis = await security_mod.get_redis_client()
-    if redis is not None:
-        try:
-            owner_id = await redis.get(f"benchmark_run_owner:{key}")
-        except Exception:
-            security_mod._redis_client = None
-
-    if owner_id is None:
-        owner_id = _BENCHMARK_OWNERS_FALLBACK.get(key)
-
-    if owner_id != str(current_user.id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Benchmark run not found.")

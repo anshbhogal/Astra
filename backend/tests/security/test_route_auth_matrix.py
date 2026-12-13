@@ -396,15 +396,12 @@ async def _seed_two_tenants(db_session: AsyncSession):
     db_session.add(rcand_a)
     await db_session.flush()
 
-    # Record ownership for Redis/memory-scoped task & benchmark runs
+    # Record ownership for Redis/memory-scoped Celery tasks
     record_task_owner = getattr(permissions_mod, "record_task_owner", None)
-    record_benchmark_run_owner = getattr(permissions_mod, "record_benchmark_run_owner", None)
 
     task_a_id = f"task-a-{uuid.uuid4().hex}"
     if record_task_owner is not None:
         await record_task_owner(task_a_id, owner_id=user_a.id, project_id=proj_a.id)
-    if record_benchmark_run_owner is not None:
-        await record_benchmark_run_owner(bench_a.id, owner_id=user_a.id)
 
     await db_session.commit()
 
@@ -489,6 +486,12 @@ async def test_cross_tenant_matrix_blocks_every_path_param_route(
 
                 resp = await client.request(method, resolved, headers=headers_b)
                 tested += 1
+                # Benchmark evaluation runs are non-tenant platform data readable by any authenticated user.
+                if route.path.startswith("/api/v1/benchmarks/"):
+                    if resp.status_code not in (200, 404):
+                        breaches.append((method, route.path, resolved, resp.status_code, resp.text[:140]))
+                    continue
+
                 if resp.status_code not in (401, 403, 404):
                     breaches.append((method, route.path, resolved, resp.status_code, resp.text[:140]))
 
@@ -630,3 +633,300 @@ async def test_task_status_and_analytics_overview_scoped_by_tenant(
     r_ov_admin = await client.get("/api/v1/analytics/overview", headers={"Authorization": f"Bearer {tok_admin}"})
     assert r_ov_admin.status_code == 200
     assert r_ov_admin.json()["total_projects"] >= 2
+
+
+def test_meta_unauthenticated_dummy_route_causes_matrix_failure():
+    """Meta-test: registering an unauthenticated route on app causes test_all_routes_require_auth_unless_allowlisted to fail."""
+    async def _unauth_dummy():
+        return {"ok": True}
+
+    dummy_route = APIRoute(
+        path="/api/v1/__audit_unauth_dummy",
+        endpoint=_unauth_dummy,
+        methods=["GET"],
+    )
+    app.router.routes.append(dummy_route)
+    try:
+        with pytest.raises(AssertionError) as exc_info:
+            test_all_routes_require_auth_unless_allowlisted()
+        assert "/api/v1/__audit_unauth_dummy" in str(exc_info.value)
+    finally:
+        app.router.routes.remove(dummy_route)
+
+
+@pytest.mark.asyncio
+async def test_benchmarks_platform_data_access_policy(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """WS2b item 1: Benchmark reads are open to any authenticated user; POST /benchmarks/run(s) stay role-gated."""
+    data = await _seed_two_tenants(db_session)
+    gv = User(
+        email=f"bench_gv_{uuid.uuid4().hex[:6]}@astra.local",
+        hashed_password=get_password_hash("Pass123!"),
+        full_name="Bench Viewer",
+        role=UserRole.VIEWER,
+        is_active=True,
+        is_approved=True,
+    )
+    db_session.add(gv)
+    await db_session.commit()
+
+    tok_b = create_access_token(subject=data["user_b"].id, token_version=data["user_b"].token_version)
+    tok_gv = create_access_token(subject=gv.id, token_version=gv.token_version)
+
+    # Unauthenticated rejected with 401
+    assert (await client.get(f"/api/v1/benchmarks/runs/{data['bench_a'].id}")).status_code == 401
+    assert (await client.post("/api/v1/benchmarks/runs", json={"mode": "MODE_D_HYBRID"})).status_code == 401
+
+    # Any authenticated user (including VIEWER and unrelated User B) can read platform benchmark runs & traces
+    r_run_b = await client.get(
+        f"/api/v1/benchmarks/runs/{data['bench_a'].id}",
+        headers={"Authorization": f"Bearer {tok_b}"},
+    )
+    assert r_run_b.status_code == 200, r_run_b.text
+    r_run_gv = await client.get(
+        f"/api/v1/benchmarks/runs/{data['bench_a'].id}",
+        headers={"Authorization": f"Bearer {tok_gv}"},
+    )
+    assert r_run_gv.status_code == 200, r_run_gv.text
+    from benchmark_apps.catalog import BenchmarkBugCatalog
+
+    sample_bug_id = BenchmarkBugCatalog.get_all_bugs()[0].bug_id
+    r_trace = await client.get(
+        f"/api/v1/benchmarks/bugs/{sample_bug_id}/trace",
+        headers={"Authorization": f"Bearer {tok_gv}"},
+    )
+    assert r_trace.status_code == 200, r_trace.text
+    assert (
+        await client.get(
+            f"/api/v1/benchmarks/runs/{uuid.uuid4()}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+    ).status_code == 404
+
+    # Global VIEWER blocked from triggering benchmarks (403)
+    for ep in ("/api/v1/benchmarks/run", "/api/v1/benchmarks/runs"):
+        r_post = await client.post(
+            ep,
+            json={"mode": "MODE_D_HYBRID"},
+            headers={"Authorization": f"Bearer {tok_gv}"},
+        )
+        assert r_post.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_task_status_redis_down_fallback_and_ttl_aligned(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """WS2b item 2: Task owner TTL matches Celery result_expires and Redis-down path falls back cleanly."""
+    from app.core.celery_app import celery_app
+
+    assert getattr(permissions_mod, "_OWNER_TTL_SECONDS", None) == int(celery_app.conf.result_expires or 3600)
+
+    data = await _seed_two_tenants(db_session)
+    tok_a = create_access_token(subject=data["user_a"].id, token_version=data["user_a"].token_version)
+    tok_b = create_access_token(subject=data["user_b"].id, token_version=data["user_b"].token_version)
+    offline_task_id = f"redis-down-task-{uuid.uuid4().hex}"
+
+    with patch("app.core.security.get_redis_client", return_value=None):
+        await permissions_mod.record_task_owner(
+            offline_task_id, owner_id=data["user_a"].id, project_id=data["proj_a"].id
+        )
+        r_owner = await client.get(
+            f"/api/v1/tasks/{offline_task_id}",
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert r_owner.status_code == 200
+        r_other = await client.get(
+            f"/api/v1/tasks/{offline_task_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        assert r_other.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_project_developer_elevated_from_global_viewer_allowed_on_project_mutations(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """WS2b item 3 (Decision 1): global VIEWER with ProjectMember(DEVELOPER) is allowed on project mutations; global routes remain global-gated."""
+    data = await _seed_two_tenants(db_session)
+    elevated = User(
+        email=f"gview_pdev_{uuid.uuid4().hex[:6]}@astra.local",
+        hashed_password=get_password_hash("Pass123!"),
+        full_name="Global Viewer Project Dev",
+        role=UserRole.VIEWER,
+        is_active=True,
+        is_approved=True,
+    )
+    elevated_tester = User(
+        email=f"gview_ptester_{uuid.uuid4().hex[:6]}@astra.local",
+        hashed_password=get_password_hash("Pass123!"),
+        full_name="Global Viewer Project Tester",
+        role=UserRole.VIEWER,
+        is_active=True,
+        is_approved=True,
+    )
+    db_session.add_all([elevated, elevated_tester])
+    await db_session.flush()
+    db_session.add_all([
+        ProjectMember(project_id=data["proj_a"].id, user_id=elevated.id, role=UserRole.DEVELOPER),
+        ProjectMember(project_id=data["proj_a"].id, user_id=elevated_tester.id, role=UserRole.TESTER),
+    ])
+    await db_session.commit()
+
+    tok_dev = create_access_token(subject=elevated.id, token_version=elevated.token_version)
+    tok_tester = create_access_token(subject=elevated_tester.id, token_version=elevated_tester.token_version)
+    h_dev = {"Authorization": f"Bearer {tok_dev}"}
+    h_tester = {"Authorization": f"Bearer {tok_tester}"}
+
+    prev_enabled = limiter.enabled
+    limiter.enabled = False
+    try:
+        # Project-level DEVELOPER must NOT get 403/401 on project-scoped mutations
+        for method, url, payload in [
+            ("POST", f"/api/v1/projects/{data['proj_a'].id}/test-suites/generate", {"name": "Elevated Suite"}),
+            ("POST", f"/api/v1/projects/{data['proj_a'].id}/test-suites/generate-advanced", {"preset": "BALANCED"}),
+            ("POST", f"/api/v1/projects/{data['proj_a'].id}/test-runs", {"suite_id": str(data["suite_a"].id)}),
+            ("POST", f"/api/v1/projects/{data['proj_a'].id}/analyze", {}),
+            ("POST", f"/api/v1/generation-jobs/{data['gen_job_a'].id}/cancel", None),
+            ("POST", f"/api/v1/test-runs/{data['run_a'].id}/cancel", None),
+            ("POST", f"/api/v1/projects/{data['proj_a'].id}/defects/{data['defect_a'].id}/comments", {"message": "looks good"}),
+        ]:
+            resp = await client.request(method, url, json=payload, headers=h_dev)
+            assert resp.status_code not in (401, 403), f"{method} {url} rejected project DEVELOPER: {resp.status_code} {resp.text}"
+
+        # Project-level TESTER allowed on unit-tests/run (allowed_roles=[ADMIN, TESTER])
+        from unittest.mock import AsyncMock
+
+        with patch(
+            "app.services.analyzer_service.run_project_unit_tests",
+            new=AsyncMock(return_value={
+                "total_tests": 1,
+                "passed_tests": 1,
+                "failed_tests": 0,
+                "skipped_tests": 0,
+                "coverage_percent": 100.0,
+                "duration_ms": 1.0,
+                "raw_stdout": "1 passed",
+                "exit_code": 0,
+            }),
+        ):
+            r_ut = await client.post(
+                f"/api/v1/projects/{data['proj_a'].id}/unit-tests/run",
+                headers=h_tester,
+            )
+            assert r_ut.status_code == 200, f"unit-tests/run rejected project TESTER: {r_ut.status_code} {r_ut.text}"
+
+        with patch(
+            "app.services.sandbox_server_service.SandboxServerService.stop_server",
+            new=AsyncMock(return_value={"status": "STOPPED"}),
+        ):
+            r_stop = await client.post(
+                f"/api/v1/projects/{data['proj_a'].id}/sandbox/stop",
+                headers=h_dev,
+            )
+            assert r_stop.status_code == 200, f"sandbox/stop rejected project DEVELOPER: {r_stop.status_code} {r_stop.text}"
+
+        # Non-project global routes still reject global VIEWER with 403
+        assert (
+            await client.post(
+                "/api/v1/projects/",
+                json={
+                    "name": "No",
+                    "repository_url": "https://github.com/example/no",
+                    "language_framework": "PYTHON_FASTAPI",
+                },
+                headers=h_dev,
+            )
+        ).status_code == 403
+        assert (
+            await client.post("/api/v1/benchmarks/runs", json={"mode": "MODE_D_HYBRID"}, headers=h_dev)
+        ).status_code == 403
+        assert (
+            await client.post("/api/v1/tasks/test", json={}, headers=h_dev)
+        ).status_code == 403
+    finally:
+        limiter.enabled = prev_enabled
+
+
+@pytest.mark.asyncio
+async def test_redis_dead_host_admin_returns_503_quickly(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """WS2b item 8: Dead Redis host fails closed with 503 quickly using short connect/socket timeouts."""
+    import time
+    from app.core.config import settings
+    from app.core import security as security_mod
+
+    data = await _seed_two_tenants(db_session)
+    tok_admin = create_access_token(subject=data["admin"].id, token_version=data["admin"].token_version)
+    h_admin = {"Authorization": f"Bearer {tok_admin}"}
+
+    prev_url = settings.REDIS_URL
+    prev_client = security_mod._redis_client
+    settings.REDIS_URL = "redis://192.0.2.1:6379/0"
+    security_mod._redis_client = None
+    try:
+        t0 = time.monotonic()
+        r_admin = await client.get("/api/v1/admin/users", headers=h_admin)
+        elapsed_1 = time.monotonic() - t0
+        assert r_admin.status_code == 503
+        assert elapsed_1 < 2.5, f"Admin Redis outage took too long: {elapsed_1:.2f}s"
+
+        t1 = time.monotonic()
+        r_notif = await client.post(
+            f"/api/v1/projects/{data['proj_a'].id}/notifications",
+            json={
+                "channel_type": "SLACK",
+                "name": "Outage Hook",
+                "target_url": "https://hooks.slack.com/services/T1/B1/SECRET",
+            },
+            headers=h_admin,
+        )
+        elapsed_2 = time.monotonic() - t1
+        assert r_notif.status_code == 503
+        assert elapsed_2 < 2.5, f"Project admin Redis outage took too long: {elapsed_2:.2f}s"
+    finally:
+        settings.REDIS_URL = prev_url
+        security_mod._redis_client = prev_client
+
+
+@pytest.mark.asyncio
+async def test_notification_channels_mask_target_url_for_non_admin(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """WS2b item 9: Notification channel responses never leak target_url and strictly redact targets for non-ADMIN callers."""
+    data = await _seed_two_tenants(db_session)
+    secret_ch = NotificationChannelModel(
+        project_id=data["proj_a"].id,
+        channel_type="WEBHOOK",
+        name="Secret Internal Hook",
+        encrypted_target_url="enc_v1:https://internal.corp.local/hooks/secret-token-xyz",
+    )
+    db_session.add(secret_ch)
+    await db_session.commit()
+
+    tok_dev = create_access_token(subject=data["user_a"].id, token_version=data["user_a"].token_version)
+    tok_admin = create_access_token(subject=data["admin"].id, token_version=data["admin"].token_version)
+
+    r_dev = await client.get(
+        f"/api/v1/projects/{data['proj_a'].id}/notifications",
+        headers={"Authorization": f"Bearer {tok_dev}"},
+    )
+    assert r_dev.status_code == 200
+    for ch in r_dev.json()["channels"]:
+        assert "target_url" not in ch
+        assert "encrypted_target_url" not in ch
+        assert "secret-token-xyz" not in ch["masked_target"]
+        assert "internal.corp.local" not in ch["masked_target"]
+        assert ch["masked_target"] == "*****"
+
+    r_admin = await client.get(
+        f"/api/v1/projects/{data['proj_a'].id}/notifications",
+        headers={"Authorization": f"Bearer {tok_admin}"},
+    )
+    assert r_admin.status_code == 200
+    for ch in r_admin.json()["channels"]:
+        assert "target_url" not in ch
+        assert "secret-token-xyz" not in ch["masked_target"]
+        assert "*****" in ch["masked_target"]

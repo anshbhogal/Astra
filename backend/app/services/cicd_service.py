@@ -6,6 +6,7 @@ GitHub Checks & PR comment updates, and Multi-Channel Notification dispatches.
 import uuid
 import logging
 from typing import List, Dict, Any, Optional
+from urllib.parse import urlparse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -173,7 +174,9 @@ class CICDService:
         await self.db.refresh(channel)
         return channel
 
-    async def list_notification_channels(self, project_id: uuid.UUID) -> List[Dict[str, Any]]:
+    async def list_notification_channels(
+        self, project_id: uuid.UUID, mask_fully: bool = True
+    ) -> List[Dict[str, Any]]:
         stmt = select(NotificationChannelModel).where(NotificationChannelModel.project_id == project_id)
         res = await self.db.execute(stmt)
         channels = list(res.scalars().all())
@@ -183,7 +186,7 @@ class CICDService:
                 "id": str(c.id),
                 "channel_type": c.channel_type,
                 "name": c.name,
-                "masked_target": self._mask_target_url(c.encrypted_target_url),
+                "masked_target": "*****" if mask_fully else self._mask_target_url(c.encrypted_target_url),
                 "is_enabled": c.is_enabled,
                 "created_at": c.created_at.isoformat(),
             }
@@ -216,7 +219,10 @@ class CICDService:
             return "https://hooks.slack.com/services/*****"
         elif "office.com" in raw or "teams" in raw:
             return "https://outlook.office.com/webhook/*****"
-        return f"{raw[:10]}...***"
+        parsed = urlparse(raw)
+        if parsed.scheme:
+            return f"{parsed.scheme}://*****"
+        return "*****"
 
     async def _dispatch_notifications(self, project_id: uuid.UUID, pipeline_run_id: uuid.UUID, gate_res: QualityGateResult):
         stmt = select(NotificationChannelModel).where(

@@ -23,7 +23,6 @@ from app.services import execution_service
 from app.services.sandbox_server_service import SandboxServerService
 from app.core.permissions import require_owned_resource, require_project_access
 from app.core.security import get_current_user
-from app.core.rbac import require_roles
 from app.models.domain import Project, TestRun, TestSuite, User, UserRole
 
 router = APIRouter(prefix="", tags=["Test Execution Engine"])
@@ -34,7 +33,7 @@ async def generate_synthetic_test_suite(
     project_id: uuid.UUID,
     payload: Optional[TestSuiteGenerateRequest] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Generate a synthetic test suite from AST static analysis endpoints."""
@@ -68,7 +67,7 @@ async def dispatch_test_run(
     project_id: uuid.UUID,
     payload: TestRunCreateRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Dispatch an asynchronous test suite execution run."""
@@ -135,7 +134,7 @@ async def get_test_run_step_results(
 async def cancel_active_test_run(
     test_run_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     _run: TestRun = require_owned_resource(
         TestRun, "test_run_id", allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]
     ),
@@ -194,7 +193,7 @@ async def start_sandbox_server(
     project_id: uuid.UUID,
     payload: SandboxStartRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Launch the application sandbox server on an allocated free port."""
@@ -222,7 +221,7 @@ async def get_sandbox_server_status(
 async def stop_sandbox_server(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Terminate and turn off the active sandbox server."""

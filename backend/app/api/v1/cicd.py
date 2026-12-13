@@ -78,9 +78,12 @@ async def list_notification_channels(
     db: AsyncSession = Depends(get_db),
 ):
     """Lists configured notification targets for a project with masked target URLs."""
-    await _verify_project_access(project_id, current_user, db)
+    project = await _verify_project_access(project_id, current_user, db)
+    membership = next((m for m in (project.members or []) if m.user_id == current_user.id), None)
+    effective_role = membership.role if membership is not None else current_user.role
+    is_admin = current_user.role == UserRole.ADMIN or effective_role == UserRole.ADMIN
     service = CICDService(db)
-    channels = await service.list_notification_channels(project_id)
+    channels = await service.list_notification_channels(project_id, mask_fully=not is_admin)
     return {"channels": channels}
 
 

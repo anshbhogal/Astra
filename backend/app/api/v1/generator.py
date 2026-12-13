@@ -11,7 +11,6 @@ from sqlalchemy import select
 from app.db.session import get_db
 from app.core.security import get_current_user
 from app.core.permissions import get_owned_or_404, get_project_or_403, record_task_owner, require_owned_resource, require_project_access
-from app.core.rbac import require_roles
 from app.models.domain import User, UserRole, Project, ProjectAnalysis, GenerationJob, GenerationJobStatus
 from app.schemas.generator import (
     AdvancedSuiteGenerationRequest,
@@ -32,7 +31,7 @@ async def dispatch_advanced_suite_generation(
     project_id: uuid.UUID,
     req: AdvancedSuiteGenerationRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """
@@ -147,7 +146,7 @@ async def get_generation_job_details(
 async def cancel_generation_job(
     job_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    current_user: User = Depends(get_current_user),
     job: GenerationJob = require_owned_resource(
         GenerationJob, "job_id", allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]
     ),
