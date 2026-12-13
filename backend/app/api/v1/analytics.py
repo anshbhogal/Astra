@@ -21,7 +21,7 @@ class GenerateReportRequest(BaseModel):
     title: Optional[str] = Field("Executive Software Quality Audit Report", description="Custom report title")
 
 
-from app.core.permissions import get_project_or_403
+from app.core.permissions import get_owned_or_404, get_project_or_403, require_project_access
 
 _verify_project_access = get_project_or_403
 
@@ -31,8 +31,8 @@ async def get_platform_overview(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Platform-wide aggregate software quality KPIs across all tracked repositories."""
-    return await AnalyticsService.get_platform_overview(db)
+    """Aggregate software quality KPIs scoped to repositories accessible by the caller (ADMIN sees all)."""
+    return await AnalyticsService.get_platform_overview(db, current_user=current_user)
 
 
 @router.get("/projects/{project_id}")
@@ -53,9 +53,9 @@ async def generate_project_quality_report(
     req: GenerateReportRequest = GenerateReportRequest(),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Generates and persists an executive quality audit report artifact with SHA256 checksum."""
-    project = await _verify_project_access(project_id, current_user, db)
     analytics = await AnalyticsService.get_project_analytics(db, project_id)
 
     html_content = HTMLReportGenerator.generate_report_html(
@@ -111,12 +111,7 @@ async def export_quality_report(
     db: AsyncSession = Depends(get_db),
 ):
     """Exports executive report as downloadable HTML or PDF (Authorization Bearer header required)."""
-    res = await db.execute(select(QualityReportModel).where(QualityReportModel.id == report_id))
-    report = res.scalar_one_or_none()
-    if not report:
-        raise HTTPException(status_code=404, detail="Quality report not found.")
-
-    await _verify_project_access(report.project_id, current_user, db)
+    report = await get_owned_or_404(db, QualityReportModel, report_id, current_user)
 
     user_payload = {
         "email": current_user.email,
