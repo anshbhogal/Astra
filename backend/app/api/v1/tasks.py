@@ -1,9 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from celery.result import AsyncResult
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.celery_app import celery_app, health_check_task
+from app.core.permissions import record_task_owner, verify_task_access
 from app.core.security import get_current_user
 from app.core.rbac import require_roles
+from app.db.session import get_db
 from app.models.domain import User, UserRole
 
 router = APIRouter(prefix="/tasks", tags=["Background Tasks"])
@@ -16,6 +19,7 @@ async def dispatch_sample_task(
 ):
     """Dispatch a sample background task to Celery."""
     task = health_check_task.delay(payload or {"triggered_by": current_user.email})
+    await record_task_owner(task.id, owner_id=current_user.id)
     return {
         "task_id": task.id,
         "status": "QUEUED",
@@ -26,9 +30,11 @@ async def dispatch_sample_task(
 @router.get("/{task_id}")
 async def get_task_status(
     task_id: str,
-    current_user: User = Depends(get_current_user)
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Retrieve status and result of a background Celery task."""
+    await verify_task_access(task_id, current_user, db)
     res = AsyncResult(task_id, app=celery_app)
     
     response = {
