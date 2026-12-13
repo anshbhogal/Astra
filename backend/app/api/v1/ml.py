@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.models.domain import User, UserRole, Project, FlakyTestRecordModel, HealingCandidateModel, HealingCandidateStatus
+from app.models.domain import User, UserRole, Project, FlakyTestRecordModel, HealingCandidateModel, HealingCandidateStatus, TestCase
 from app.core.security import get_current_user
 from app.core.rbac import require_roles
 from app.services.ml_service import MLService
@@ -22,7 +22,7 @@ from app.tasks.ml_tasks import (
 router = APIRouter()
 
 
-from app.core.permissions import get_project_or_403
+from app.core.permissions import get_project_or_403, record_task_owner, require_owned_resource, require_project_access
 
 
 async def _verify_project_access(project_id: uuid.UUID, current_user: User, db: AsyncSession) -> Project:
@@ -35,11 +35,11 @@ async def trigger_ml_training(
     async_mode: bool = Query(True, description="Run model training asynchronously via Celery"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
-    await _verify_project_access(project_id, current_user, db)
-
     if async_mode:
         task = train_prioritization_model_task.delay(str(project_id))
+        await record_task_owner(task.id, owner_id=current_user.id, project_id=project_id)
         return {
             "status": "ACCEPTED",
             "message": "ML model training task dispatched to Celery background queue.",
@@ -92,8 +92,13 @@ async def toggle_flaky_test_quarantine(
     quarantine: bool = Body(..., embed=True),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _tc: TestCase = require_owned_resource(
+        TestCase,
+        "test_case_id",
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER],
+        match_project_id=True,
+    ),
 ):
-    await _verify_project_access(project_id, current_user, db)
     service = MLService(db)
     res = await service.toggle_quarantine_status(project_id, test_case_id, quarantine=quarantine)
     return res
@@ -140,9 +145,16 @@ async def approve_and_apply_healing_candidate(
     candidate_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _hc: HealingCandidateModel = require_owned_resource(
+        HealingCandidateModel,
+        "candidate_id",
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER],
+        match_project_id=True,
+    ),
 ):
-    await _verify_project_access(project_id, current_user, db)
-    success, msg, new_spec = await SpecVersionManager.apply_healing_candidate(db, candidate_id, current_user.id)
+    success, msg, new_spec = await SpecVersionManager.apply_healing_candidate(
+        db, candidate_id, current_user.id, project_id=project_id
+    )
 
     if not success:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
@@ -161,9 +173,16 @@ async def rollback_healing_candidate(
     candidate_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _hc: HealingCandidateModel = require_owned_resource(
+        HealingCandidateModel,
+        "candidate_id",
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER],
+        match_project_id=True,
+    ),
 ):
-    await _verify_project_access(project_id, current_user, db)
-    success, msg, reverted_spec = await SpecVersionManager.rollback_healing_candidate(db, candidate_id, current_user.id)
+    success, msg, reverted_spec = await SpecVersionManager.rollback_healing_candidate(
+        db, candidate_id, current_user.id, project_id=project_id
+    )
 
     if not success:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
