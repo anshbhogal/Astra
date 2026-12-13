@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
+
+logger = logging.getLogger(__name__)
+MAX_EXTRACTED_CONTRACTS = 50
 
 
 class SideEffectTag:
@@ -259,12 +263,21 @@ class FunctionExtractor:
             if sf.language == "Python":
                 all_contracts.extend(cls.extract_from_file(sf.path, repo_root))
 
-        # Sort: public pure functions first, then by complexity descending
+        # Sort: public pure functions first, then complexity descending, with deterministic path/line tie-breaker
         all_contracts.sort(
             key=lambda c: (
                 0 if not c.qualified_name.startswith("_") else 1,
                 -c.purity_estimate,
                 -c.cyclomatic_complexity,
+                c.file_path,
+                c.line_number,
             )
         )
-        return all_contracts[:50]
+        if len(all_contracts) > MAX_EXTRACTED_CONTRACTS:
+            logger.warning(
+                "FunctionExtractor truncated extracted contracts from %d to %d limit",
+                len(all_contracts),
+                MAX_EXTRACTED_CONTRACTS,
+            )
+            return all_contracts[:MAX_EXTRACTED_CONTRACTS]
+        return all_contracts

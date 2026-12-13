@@ -78,3 +78,19 @@ def test_knowledge_graph_links_absolute_parser_paths_to_relative_module_nodes(tm
 
     rels = {e["relationship"] for e in graph["edges"]}
     assert {"CONTAINS", "DEFINES", "CALLS", "DEPENDS_ON", "EXPOSES", "HANDLED_BY"}.issubset(rels)
+
+
+def test_knowledge_graph_deterministic_edge_sets(tmp_path):
+    from engine.analyzer.file_scanner import FileScanner
+    from engine.analyzer.parsers.python_ast import PythonASTParser
+
+    (tmp_path / "m.py").write_text("def a(): b()\ndef b(): pass\n", encoding="utf-8")
+    scanned = FileScanner().scan(tmp_path)
+    funcs = [fn for sf in scanned for fn in PythonASTParser().parse(sf)]
+
+    g1 = ProjectKnowledgeGraph("d").build_graph("d", scanned, funcs, [])
+    g2 = ProjectKnowledgeGraph("d").build_graph("d", scanned, funcs, [])
+
+    e1 = {(e["source"], e["target"], e["relationship"]) for e in g1["edges"]}
+    e2 = {(e["source"], e["target"], e["relationship"]) for e in g2["edges"]}
+    assert e1 == e2

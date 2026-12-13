@@ -105,6 +105,7 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
                 pkg = ProjectKnowledgeGraph(repo_name=analysis.repository_url.split("/")[-1])
                 pkg.build(source_files, all_functions, api_endpoints)
                 graph_json = pkg.to_dict()
+                graph_json.setdefault("stats", {})["scan_stats"] = scanner.last_stats.to_dict()
 
                 analysis.graph_node_count = len(graph_json.get("nodes", []))
                 analysis.graph_edge_count = len(graph_json.get("edges", []))

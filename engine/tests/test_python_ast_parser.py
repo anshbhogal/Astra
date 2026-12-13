@@ -1,3 +1,4 @@
+import time
 import pytest
 from engine.analyzer.parsers.python_ast import PythonASTParser
 
@@ -120,4 +121,15 @@ def test_python_ast_parser_reads_utf8_bom_and_handles_null_bytes(tmp_path):
         line_count=2,
     )
     assert PythonASTParser().parse(sf_null) == []
+
+
+def test_python_ast_parser_hostile_inputs_never_raise():
+    parser = PythonASTParser()
+    t0 = time.perf_counter()
+    assert parser.parse_file("n.py", "def f():\n    x = '\x00'\n") is not None
+    assert parser.parse_file("deep.py", "x = " + "(" * 5000 + "1" + ")" * 5000 + "\n") is not None
+    assert parser.parse_file("deep2.py", "x = " + "[" * 3000 + "]" * 3000 + "\n") is not None
+    assert parser.parse_file("empty.py", "") == []
+    assert parser.parse_file("bad.py", "def (:\n") == []
+    assert time.perf_counter() - t0 < 10.0
 

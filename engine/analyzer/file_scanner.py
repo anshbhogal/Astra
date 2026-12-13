@@ -1,7 +1,25 @@
+import logging
 import os
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List
 from engine.analyzer.models.source_file import SourceFile
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ScanStats:
+    """Summary counters recorded during a FileScanner.scan() run."""
+
+    scanned: int = 0
+    skipped_size: int = 0
+    skipped_symlink: int = 0
+    skipped_ignored_suffix: int = 0
+    truncated_by_max_files: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 DEFAULT_IGNORE_DIRS = {
     ".git",
@@ -58,25 +76,44 @@ class FileScanner:
         self.max_files = max_files
         self.max_file_size_bytes = max_file_size_mb * 1024 * 1024
         self.ignore_dirs = ignore_dirs or DEFAULT_IGNORE_DIRS
+        self.last_stats: ScanStats = ScanStats()
 
     def scan(self, repository_path: Path) -> List[SourceFile]:
         root_path = Path(repository_path).resolve()
         discovered_files: List[SourceFile] = []
+        stats = ScanStats()
 
         for current_root, dirs, files in os.walk(root_path, followlinks=False):
             if len(discovered_files) >= self.max_files:
+                if not stats.truncated_by_max_files:
+                    stats.truncated_by_max_files = True
+                    logger.warning(
+                        "FileScanner truncated scan at max_files=%d under %s",
+                        self.max_files,
+                        root_path,
+                    )
                 dirs[:] = []
                 break
 
-            # Prune ignored directories in-place
-            dirs[:] = [d for d in dirs if d not in self.ignore_dirs and not d.startswith(".")]
+            # Prune ignored directories in-place and sort for deterministic traversal
+            dirs[:] = sorted(
+                d for d in dirs if d not in self.ignore_dirs and not d.startswith(".")
+            )
 
-            for filename in files:
+            for filename in sorted(files):
                 if len(discovered_files) >= self.max_files:
+                    if not stats.truncated_by_max_files:
+                        stats.truncated_by_max_files = True
+                        logger.warning(
+                            "FileScanner truncated scan at max_files=%d under %s",
+                            self.max_files,
+                            root_path,
+                        )
                     dirs[:] = []
                     break
 
                 if filename.lower().endswith(IGNORED_FILE_SUFFIXES):
+                    stats.skipped_ignored_suffix += 1
                     continue
 
                 file_path = Path(current_root) / filename
@@ -87,9 +124,14 @@ class FileScanner:
 
                 if file_path.is_symlink():
                     try:
-                        if not file_path.resolve().is_relative_to(root_path):
+                        resolved = file_path.resolve()
+                        if not resolved.is_relative_to(root_path) or not resolved.exists():
+                            stats.skipped_symlink += 1
+                            logger.warning("Skipping unsafe or broken symlink: %s", file_path)
                             continue
                     except OSError:
+                        stats.skipped_symlink += 1
+                        logger.warning("Skipping unreadable symlink: %s", file_path)
                         continue
 
                 try:
@@ -98,6 +140,13 @@ class FileScanner:
                     continue
 
                 if stat.st_size > self.max_file_size_bytes:
+                    stats.skipped_size += 1
+                    logger.warning(
+                        "Skipping oversized file (%d bytes > %d bytes limit): %s",
+                        stat.st_size,
+                        self.max_file_size_bytes,
+                        file_path,
+                    )
                     continue
 
                 line_count = 0
@@ -119,5 +168,7 @@ class FileScanner:
                         line_count=line_count,
                     )
                 )
+                stats.scanned += 1
 
+        self.last_stats = stats
         return discovered_files

@@ -1,5 +1,7 @@
 """Tests for Phase 2 Task P2-2: Polyglot AST Parsers (JavaScript & TypeScript)."""
 
+import textwrap
+import time
 import pytest
 from dataclasses import dataclass
 from engine.analyzer.parsers.javascript import JavaScriptParser
@@ -274,3 +276,45 @@ def test_parser_registry_returns_none_for_unsupported_and_pins_counts(tmp_path):
     parsed_files = sum(1 for sf in scanned if (p := registry.get_parser(sf.language)) and p.parse(sf))
     assert len(scanned) == 3
     assert parsed_files == 1
+
+
+def test_jsts_parsers_resist_hostile_redos_inputs():
+    cases = {
+        "longline": "function a() {}\n" + ("x" * 100_000) + "\nfunction b() {}\n",
+        "parens": "function " + "a(" * 5000 + "\nfunction ok() {}\n",
+        "braces": "{" * 20000 + "\nfunction ok() {}\n",
+        "quotes": "'" * 50000 + "\nfunction ok() {}\n",
+        "decor": "@Get(" * 3000 + "\nfunction ok() {}\n",
+        "arrow": "const f = " + "(a) => " * 3000 + "1;\nfunction ok() {}\n",
+    }
+    js, ts = JavaScriptParser(), TypeScriptParser()
+    for label, src in cases.items():
+        for parser, fname in ((js, "h.js"), (ts, "h.ts")):
+            t0 = time.perf_counter()
+            parser.parse_file(fname, src)
+            dt = time.perf_counter() - t0
+            assert dt < 2.0, f"{label} ({fname}) took {dt:.2f}s"
+
+
+@pytest.mark.xfail(strict=True, reason="Known line-based JS/TS limitation: unclosed braces inside multiline template literals skew brace_depth")
+def test_jsts_template_literal_with_unbalanced_brace_known_limitation():
+    code = "const s = `multiline\n  { unclosed on line 2\n`;\nfunction afterTpl() {}\n"
+    names = [f.name for f in JavaScriptParser().parse_file("t.js", code)]
+    assert "afterTpl" in names
+
+
+@pytest.mark.xfail(strict=True, reason="Known JS/TS depth-0 scope limitation: functions nested inside IIFE wrappers are omitted")
+def test_jsts_iife_inner_function_known_limitation():
+    code = "(function (root) {\n'use strict';\nfunction inner() {}\n})(this);\nfunction top() {}\n"
+    names = [f.name for f in JavaScriptParser().parse_file("u.js", code)]
+    assert "inner" in names
+
+
+@pytest.mark.xfail(strict=True, reason="Known TS scope limitation: object-literal methods and namespace functions are out of scope")
+def test_ts_object_method_and_namespace_known_limitation():
+    code = textwrap.dedent("""
+        const obj = { method() {}, arrow: () => {} };
+        namespace NS { export function inNs() {} }
+    """)
+    names = [f.name for f in TypeScriptParser().parse_file("c.ts", code)]
+    assert {"method", "inNs"}.issubset(names)

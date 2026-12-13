@@ -1,3 +1,4 @@
+import logging
 import pytest
 from engine.analyzer.parsers.python_ast import PythonASTParser
 from engine.analyzer.endpoint_extractor import EndpointExtractor
@@ -58,6 +59,7 @@ def test_endpoint_extractor_custom_and_imported_routers_rejects_cache(tmp_path):
         "def imported_route():\n"
         "    return True\n\n"
         "@cache.get('orders')\n"
+        "@session.get('session')\n"
         "@mock.patch('svc.db')\n"
         "def helper():\n"
         "    pass\n",
@@ -72,7 +74,7 @@ def test_endpoint_extractor_custom_and_imported_routers_rejects_cache(tmp_path):
     paths = {(e.method, e.path, e.framework) for e in eps}
     assert ("GET", "/files/{file_path:path}", "PYTHON_FASTAPI") in paths
     assert ("GET", "/imported", "PYTHON_FASTAPI") in paths
-    assert all(e.path not in ("orders", "svc.db") for e in eps)
+    assert all(e.path not in ("orders", "session", "svc.db") for e in eps)
 
     py_ep = next(e for e in eps if e.path == "/files/{file_path:path}")
     assert [p.name for p in py_ep.parameters] == ["file_path"]
@@ -149,3 +151,29 @@ def test_endpoint_extractor_flask_blueprint_multi_methods(tmp_path):
         ("GET", "/session", "PYTHON_FLASK"),
         ("POST", "/session", "PYTHON_FLASK"),
     }
+
+
+def test_endpoint_extractor_logs_warning_on_unparseable_controller(tmp_path, caplog):
+    from engine.analyzer.file_scanner import FileScanner
+    from engine.analyzer.parsers import ParserRegistry
+
+    (tmp_path / "obj.controller.ts").write_text(
+        "@Controller({ path: 'v2' })\n"
+        "export class ObjController {\n"
+        "    @Get('/:id')\n"
+        "    getOne(@Param('id') id: string): void {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    scanned = FileScanner().scan(tmp_path)
+    registry = ParserRegistry()
+    funcs = [fn for sf in scanned if (p := registry.get_parser(sf.language)) for fn in p.parse(sf)]
+    extractor = EndpointExtractor()
+
+    caplog.set_level(logging.WARNING)
+    eps = extractor.extract(funcs, framework="NODE_NESTJS", source_files=scanned)
+
+    assert eps == []
+    assert extractor.skipped_unparseable_controllers >= 1
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
