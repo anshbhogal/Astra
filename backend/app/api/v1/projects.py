@@ -12,7 +12,8 @@ from app.services import project_service
 from app.core.security import get_current_user
 from app.core.rbac import require_roles
 from app.core.rate_limit import limiter
-from app.models.domain import User, UserRole
+from app.core.permissions import require_project_access
+from app.models.domain import Project, User, UserRole
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
 
@@ -62,7 +63,8 @@ async def update_project(
     project_id: uuid.UUID,
     payload: ProjectUpdate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _authorized: Project = require_project_access(require_owner_or_admin=True),
 ):
     """Update project details (Admin or project owner)."""
     return await project_service.update_existing_project(db, project_id, payload, current_user)
@@ -72,7 +74,8 @@ async def update_project(
 async def delete_project(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _authorized: Project = require_project_access(require_owner_or_admin=True),
 ):
     """Delete a project (Admin or project owner)."""
     await project_service.delete_project_by_id(db, project_id, current_user)
