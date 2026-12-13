@@ -17,9 +17,10 @@ from app.schemas.analyzer import (
     UnitTestRunResponse
 )
 from app.services import analyzer_service
+from app.core.permissions import require_project_access
 from app.core.security import get_current_user
 from app.core.rbac import require_roles
-from app.models.domain import User, UserRole
+from app.models.domain import Project, User, UserRole
 
 router = APIRouter(prefix="/projects", tags=["Analyzer"])
 
@@ -29,7 +30,8 @@ async def trigger_analysis(
     project_id: uuid.UUID,
     payload: Optional[AnalysisTriggerRequest] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Trigger static code analysis for a project repository."""
     branch = payload.branch if payload else None
@@ -118,7 +120,8 @@ async def list_discovered_functions(
 async def run_unit_tests(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.TESTER]),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.TESTER]),
 ):
     """Execute synthesized unit test suite for the project in sandbox."""
     res = await analyzer_service.run_project_unit_tests(db, project_id, current_user)
