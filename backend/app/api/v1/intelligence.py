@@ -10,8 +10,8 @@ from sqlalchemy import select
 
 from app.db.session import get_db
 from app.core.security import get_current_user
-from app.core.permissions import get_project_or_403
-from app.models.domain import User, Project, DiscoveredEndpoint, ProjectAnalysis, RequirementDocument, RequirementSpecModel
+from app.core.permissions import get_project_or_403, require_owned_resource, require_project_access
+from app.models.domain import User, UserRole, Project, DiscoveredEndpoint, ProjectAnalysis, RequirementDocument, RequirementSpecModel
 from app.schemas.intelligence import (
     RequirementUploadRequest, RequirementSpecResponse, RequirementReviewRequest, TraceabilityMatrixItem
 )
@@ -28,11 +28,10 @@ async def upload_requirement_document(
     project_id: uuid.UUID,
     payload: RequirementUploadRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Uploads a requirement document (Markdown PRD, Gherkin Feature, OpenAPI), parses specs, and maps endpoints."""
-    # Verify project
-    project = await get_project_or_403(project_id=project_id, current_user=current_user, db=db)
 
     # 1. Save Document
     doc_id = uuid.uuid4()
@@ -148,14 +147,15 @@ async def review_requirement(
     requirement_id: uuid.UUID,
     payload: RequirementReviewRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    spec: RequirementSpecModel = require_owned_resource(
+        RequirementSpecModel,
+        "requirement_id",
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER],
+        match_project_id=True,
+    ),
 ):
     """Human review endpoint to approve, reject, or update endpoint mappings for a requirement."""
-    await get_project_or_403(project_id=project_id, current_user=current_user, db=db)
-    stmt = select(RequirementSpecModel).where(RequirementSpecModel.id == requirement_id, RequirementSpecModel.project_id == project_id)
-    spec = (await db.execute(stmt)).scalar_one_or_none()
-    if not spec:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Requirement not found")
 
     spec.status = payload.status.upper()
     if payload.target_endpoints is not None:
