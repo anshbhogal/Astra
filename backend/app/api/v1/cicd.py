@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.models.domain import User, UserRole, Project
+from app.models.domain import User, UserRole, Project, NotificationChannelModel
 from app.core.security import get_current_user
 from app.services.cicd_service import CICDService
 
@@ -22,7 +22,7 @@ class CreateNotificationChannelRequest(BaseModel):
     events_filter: Optional[List[str]] = Field(default_factory=lambda: ["ALL"])
 
 
-from app.core.permissions import get_project_or_403
+from app.core.permissions import get_project_or_403, require_owned_resource, require_project_access
 
 async def _verify_project_access(project_id: uuid.UUID, current_user: User, db: AsyncSession, require_admin: bool = False) -> Project:
     return await get_project_or_403(
@@ -52,9 +52,9 @@ async def create_notification_channel(
     request: CreateNotificationChannelRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _proj: Project = require_project_access(min_role=UserRole.ADMIN),
 ):
     """Creates a new encrypted notification channel target for a project (Admin only)."""
-    await _verify_project_access(project_id, current_user, db, require_admin=True)
     service = CICDService(db)
     channel = await service.create_notification_channel(
         project_id=project_id,
@@ -89,13 +89,11 @@ async def trigger_test_notification_ping(
     channel_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _ch: NotificationChannelModel = require_owned_resource(
+        NotificationChannelModel, "channel_id", min_role=UserRole.ADMIN
+    ),
 ):
     """Triggers a test alert ping to a notification channel (Admin only)."""
-    if current_user.role != UserRole.ADMIN:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Admin role required for sending test notification pings.",
-        )
     return {
         "status": "SENT",
         "message": "Test ping notification dispatched successfully.",
