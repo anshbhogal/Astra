@@ -121,6 +121,7 @@ services:
     container_name: astra_sandbox_runner
     restart: unless-stopped
     environment:
+      - ENVIRONMENT=${ENVIRONMENT:-development}
       - SANDBOX_SERVICE_TOKEN=${SANDBOX_SERVICE_TOKEN:-astra_sandbox_runner_internal_token_2026}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

@@ -226,3 +226,55 @@ async def test_logout_denylists_jwt_and_clears_cookie(
     me_after = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_token}"})
     assert me_after.status_code == 401
     assert "revoked" in me_after.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_redis_down_revocation_policy(client: AsyncClient, db_session: AsyncSession):
+    """When Redis is unreachable: local logout denylist enforces 401, reads allow valid tokens, refresh and admin return 503."""
+    from unittest.mock import patch
+
+    dev = User(
+        email=f"dev_redis_down_{uuid.uuid4().hex[:6]}@astra.local",
+        hashed_password=get_password_hash("ValidPass123!"),
+        full_name="Dev RedisDown",
+        role=UserRole.DEVELOPER,
+        is_active=True,
+        is_approved=True,
+        token_version=1,
+    )
+    admin = User(
+        email=f"admin_redis_down_{uuid.uuid4().hex[:6]}@astra.local",
+        hashed_password=get_password_hash("ValidPass123!"),
+        full_name="Admin RedisDown",
+        role=UserRole.ADMIN,
+        is_active=True,
+        is_approved=True,
+        token_version=1,
+    )
+    db_session.add_all([dev, admin])
+    await db_session.commit()
+
+    dev_tok_1 = create_access_token(subject=dev.id, token_version=dev.token_version)
+    dev_tok_2 = create_access_token(subject=dev.id, token_version=dev.token_version)
+    admin_tok = create_access_token(subject=admin.id, token_version=admin.token_version)
+
+    with patch("app.core.security.get_redis_client", return_value=None):
+        # Logout populates in-process denylist even when Redis is down
+        r_logout = await client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {dev_tok_1}"})
+        assert r_logout.status_code == 200
+
+        # Logged-out token must be rejected via in-memory denylist
+        r_revoked = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {dev_tok_1}"})
+        assert r_revoked.status_code == 401
+
+        # Non-revoked ordinary reads remain available
+        r_ok = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {dev_tok_2}"})
+        assert r_ok.status_code == 200
+
+        # Refresh fails closed with 503 (not 500)
+        r_refresh = await client.post("/api/v1/auth/refresh", json={"refresh_token": "dummy_refresh_tok"})
+        assert r_refresh.status_code == 503
+
+        # Admin routes fail closed with 503
+        r_admin = await client.get("/api/v1/admin/users", headers={"Authorization": f"Bearer {admin_tok}"})
+        assert r_admin.status_code == 503

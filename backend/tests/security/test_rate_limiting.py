@@ -50,3 +50,44 @@ async def test_login_rate_limiting_blocks_after_5_attempts(
     finally:
         limiter.reset()
         limiter.enabled = prev_enabled
+
+
+@pytest.mark.asyncio
+async def test_register_and_refresh_rate_limiting_and_malformed_bearer(client: AsyncClient):
+    """POST /auth/register (5/min) and POST /auth/refresh (30/min) enforce real slowapi limits without crashing on bad headers."""
+    from starlette.requests import Request
+    from app.core.rate_limit import get_rate_limit_key
+
+    # Malformed Authorization header must not raise in key function
+    for bad_auth in [b"Bearer ", b"Bearer not.a.valid.jwt", b"Basic abc", b""]:
+        req = Request({"type": "http", "method": "GET", "path": "/", "headers": [(b"authorization", bad_auth)]})
+        key = get_rate_limit_key(req)
+        assert isinstance(key, str) and len(key) > 0
+
+    prev_enabled = limiter.enabled
+    limiter.enabled = True
+    limiter.reset()
+    try:
+        # /auth/register limited at 5/minute
+        for i in range(5):
+            r = await client.post(
+                "/api/v1/auth/register",
+                json={"email": f"rl_reg_{i}@example.com", "password": "ValidPassword123!", "full_name": "RL Reg"},
+            )
+            assert r.status_code in (201, 400, 422), f"Unexpected {r.status_code}"
+        r6 = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "rl_reg_6@example.com", "password": "ValidPassword123!", "full_name": "RL Reg"},
+        )
+        assert r6.status_code == 429
+
+        limiter.reset()
+        # /auth/refresh limited at 30/minute
+        for i in range(30):
+            r = await client.post("/api/v1/auth/refresh", json={"refresh_token": f"bad_{i}"})
+            assert r.status_code in (401, 503), f"Unexpected {r.status_code}"
+        r31 = await client.post("/api/v1/auth/refresh", json={"refresh_token": "bad_31"})
+        assert r31.status_code == 429
+    finally:
+        limiter.reset()
+        limiter.enabled = prev_enabled

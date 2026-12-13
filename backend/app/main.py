@@ -1,4 +1,5 @@
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from fastapi import FastAPI, status, HTTPException, Request
@@ -53,17 +54,20 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled server error on {request.method} {request.url.path}: {exc}", exc_info=True)
+    request_id = str(uuid.uuid4())
+    logger.error(
+        f"Unhandled server error [{request_id}] on {request.method} {request.url.path}: {exc}",
+        exc_info=True,
+    )
     origin = request.headers.get("origin")
     headers = {}
-    if origin:
+    if origin and origin in settings.CORS_ORIGINS:
         headers["Access-Control-Allow-Origin"] = origin
         headers["Access-Control-Allow-Credentials"] = "true"
-        headers["Access-Control-Allow-Headers"] = "*"
-        headers["Access-Control-Allow-Methods"] = "*"
+        headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"detail": "An internal server error occurred.", "error": str(exc)},
+        content={"detail": "An internal server error occurred.", "request_id": request_id},
         headers=headers,
     )
 

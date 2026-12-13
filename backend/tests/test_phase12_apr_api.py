@@ -87,7 +87,7 @@ async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncS
     pr_rec.github_pr_number = 101
     await db_session.commit()
 
-    hook_payload = {"pull_request": {"number": 101, "merged": True}}
+    hook_payload = {"pull_request": {"number": 101, "merged": True}, "nonce": uuid.uuid4().hex}
     raw_hook_body = json.dumps(hook_payload).encode("utf-8")
     hook_sig = "sha256=" + hmac.new(settings.GITHUB_WEBHOOK_SECRET.encode("utf-8"), msg=raw_hook_body, digestmod=hashlib.sha256).hexdigest()
 
@@ -96,6 +96,7 @@ async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncS
         content=raw_hook_body,
         headers={
             "X-Hub-Signature-256": hook_sig,
+            "X-GitHub-Delivery": f"phase12-{uuid.uuid4().hex}",
             "Content-Type": "application/json",
         },
     )

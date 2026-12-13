@@ -183,6 +183,7 @@ async def test_repair_webhook_malformed_json_rejected(client: AsyncClient):
 
     headers = {
         "X-Hub-Signature-256": valid_sig,
+        "X-GitHub-Delivery": f"delivery-{uuid.uuid4().hex}",
         "Content-Type": "application/json"
     }
     resp = await client.post(
@@ -203,6 +204,7 @@ async def test_repair_webhook_missing_pr_number_rejected(client: AsyncClient):
 
     headers = {
         "X-Hub-Signature-256": valid_sig,
+        "X-GitHub-Delivery": f"delivery-{uuid.uuid4().hex}",
         "Content-Type": "application/json"
     }
     resp = await client.post(
@@ -227,13 +229,15 @@ async def test_repair_webhook_valid_signature_processes_and_closes_defect(
         "pull_request": {
             "number": pr_num,
             "merged": True
-        }
+        },
+        "nonce": uuid.uuid4().hex,
     }
     raw_body = json.dumps(payload).encode("utf-8")
     sig = _compute_signature(raw_body, settings.GITHUB_WEBHOOK_SECRET)
 
     headers = {
         "X-Hub-Signature-256": sig,
+        "X-GitHub-Delivery": f"delivery-{uuid.uuid4().hex}",
         "Content-Type": "application/json"
     }
     resp = await client.post(
@@ -273,18 +277,27 @@ async def test_repair_webhook_replay_handling_idempotent(
     pr_num = 8822
     project, defect, repair_pr = await _seed_repair_pr_fixture(db_session, pr_number=pr_num)
 
-    payload = {"pull_request": {"number": pr_num, "merged": True}}
+    payload = {"pull_request": {"number": pr_num, "merged": True}, "nonce": uuid.uuid4().hex}
     raw_body = json.dumps(payload).encode("utf-8")
     sig = _compute_signature(raw_body, settings.GITHUB_WEBHOOK_SECRET)
-    headers = {"X-Hub-Signature-256": sig, "Content-Type": "application/json"}
+    headers1 = {
+        "X-Hub-Signature-256": sig,
+        "X-GitHub-Delivery": f"delivery-{uuid.uuid4().hex}",
+        "Content-Type": "application/json",
+    }
+    headers2 = {
+        "X-Hub-Signature-256": sig,
+        "X-GitHub-Delivery": f"delivery-{uuid.uuid4().hex}",
+        "Content-Type": "application/json",
+    }
 
     # First delivery: processes successfully
-    resp1 = await client.post("/api/v1/repair/webhooks/github/pr-merged", content=raw_body, headers=headers)
+    resp1 = await client.post("/api/v1/repair/webhooks/github/pr-merged", content=raw_body, headers=headers1)
     assert resp1.status_code == 200
     assert resp1.json()["status"] == "verified_and_closed"
 
     # Second delivery (replay attack or network duplicate)
-    resp2 = await client.post("/api/v1/repair/webhooks/github/pr-merged", content=raw_body, headers=headers)
+    resp2 = await client.post("/api/v1/repair/webhooks/github/pr-merged", content=raw_body, headers=headers2)
     assert resp2.status_code == 200
     data2 = resp2.json()
     assert data2["status"] == "DUPLICATE_IGNORED"
@@ -296,3 +309,41 @@ async def test_repair_webhook_replay_handling_idempotent(
     )).scalars().all()
     closed_entries = [h for h in history_entries if h.to_status == "CLOSED"]
     assert len(closed_entries) == 1, f"Expected exactly 1 CLOSED history entry, found {len(closed_entries)}"
+
+
+@pytest.mark.asyncio
+async def test_repair_webhook_requires_delivery_header_and_dedupes_body_hash(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """pr-merged webhook must return 400 without X-GitHub-Delivery and dedupe identical body hashes with fresh delivery IDs."""
+    from unittest.mock import patch
+
+    pr_num = 9944
+    await _seed_repair_pr_fixture(db_session, pr_number=pr_num)
+    payload = {"pull_request": {"number": pr_num, "merged": True}, "nonce": uuid.uuid4().hex}
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = _compute_signature(raw_body, settings.GITHUB_WEBHOOK_SECRET)
+
+    r_missing = await client.post(
+        "/api/v1/repair/webhooks/github/pr-merged",
+        content=raw_body,
+        headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+    assert r_missing.status_code == 400
+
+    with patch("app.core.security.get_redis_client", return_value=None):
+        r1 = await client.post(
+            "/api/v1/repair/webhooks/github/pr-merged",
+            content=raw_body,
+            headers={"X-Hub-Signature-256": sig, "X-GitHub-Delivery": "repair-deliv-1", "Content-Type": "application/json"},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["status"] == "verified_and_closed"
+
+        r2 = await client.post(
+            "/api/v1/repair/webhooks/github/pr-merged",
+            content=raw_body,
+            headers={"X-Hub-Signature-256": sig, "X-GitHub-Delivery": "repair-deliv-2", "Content-Type": "application/json"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["status"] == "DUPLICATE_IGNORED"

@@ -1,5 +1,6 @@
 import json
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Any, Dict, Tuple
@@ -25,6 +26,44 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login
 
 _redis_client: Optional[aioredis.Redis] = None
 
+# In-memory fallback JTI denylist (jti -> expiration unix timestamp).
+#
+# Redis-down revocation policy:
+# - When Redis is unavailable, `logout` records the token's `jti` here so revoked tokens
+#   are rejected (401) on this worker process, while ordinary authenticated reads remain
+#   available (fail-open after checking the local denylist).
+# - Sensitive endpoints (`/auth/refresh` and admin-only routes) fail closed with HTTP 503.
+# - Tradeoff: in a multi-worker deployment during a Redis outage, a logout on one worker
+#   is not shared with sibling workers until Redis recovers.
+_LOCAL_JTI_DENYLIST: Dict[str, float] = {}
+_LOCAL_JTI_MAX_ENTRIES = 10000
+
+
+def _prune_local_jti_denylist(now: float) -> None:
+    expired = [k for k, exp_ts in _LOCAL_JTI_DENYLIST.items() if exp_ts <= now]
+    for k in expired:
+        _LOCAL_JTI_DENYLIST.pop(k, None)
+    while len(_LOCAL_JTI_DENYLIST) > _LOCAL_JTI_MAX_ENTRIES:
+        oldest_key = next(iter(_LOCAL_JTI_DENYLIST))
+        _LOCAL_JTI_DENYLIST.pop(oldest_key, None)
+
+
+def _record_local_jti_revocation(jti: str, exp_ts: float) -> None:
+    now = time.time()
+    _prune_local_jti_denylist(now)
+    if exp_ts > now:
+        _LOCAL_JTI_DENYLIST[jti] = exp_ts
+
+
+def _is_locally_revoked(jti: str) -> bool:
+    exp_ts = _LOCAL_JTI_DENYLIST.get(jti)
+    if exp_ts is None:
+        return False
+    if exp_ts <= time.time():
+        _LOCAL_JTI_DENYLIST.pop(jti, None)
+        return False
+    return True
+
 
 async def get_redis_client() -> Optional[aioredis.Redis]:
     global _redis_client
@@ -41,6 +80,20 @@ async def get_redis_client() -> Optional[aioredis.Redis]:
         except Exception:
             return None
     return _redis_client
+
+
+async def is_redis_available() -> bool:
+    """Verify whether the Redis session/revocation store is currently reachable."""
+    global _redis_client
+    redis = await get_redis_client()
+    if not redis:
+        return False
+    try:
+        await redis.ping()
+        return True
+    except Exception:
+        _redis_client = None
+        return False
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -103,20 +156,22 @@ async def verify_and_rotate_refresh_token(
     db: AsyncSession,
     refresh_token: str
 ) -> Tuple[User, str, str]:
+    global _redis_client
     redis = await get_redis_client()
     if not redis:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Session cache unavailable"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Session revocation cache unavailable"
         )
     key = f"refresh_token:{refresh_token}"
     raw = None
     try:
         raw = await redis.get(key)
     except Exception:
+        _redis_client = None
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to query session cache"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to query session revocation cache"
         )
 
     if not raw:
@@ -173,24 +228,29 @@ async def verify_and_rotate_refresh_token(
 
 
 async def revoke_token(token: str, refresh_token: Optional[str] = None) -> None:
+    """Revoke an access token in both the local in-memory denylist and Redis (when reachable)."""
+    global _redis_client
     redis = await get_redis_client()
     payload = decode_token(token)
-    if payload and redis:
+    if payload:
         jti = payload.get("jti")
         exp = payload.get("exp")
         if jti and exp:
-            now = datetime.now(timezone.utc).timestamp()
-            remaining_seconds = max(1, int(exp - now))
-            try:
-                await redis.set(f"denylist:jti:{jti}", "revoked", ex=remaining_seconds)
-            except Exception:
-                pass
+            # Always record locally so single-worker logout remains enforced when Redis is down.
+            _record_local_jti_revocation(str(jti), float(exp))
+            if redis:
+                now = datetime.now(timezone.utc).timestamp()
+                remaining_seconds = max(1, int(exp - now))
+                try:
+                    await redis.set(f"denylist:jti:{jti}", "revoked", ex=remaining_seconds)
+                except Exception:
+                    _redis_client = None
 
     if refresh_token and redis:
         try:
             await redis.delete(f"refresh_token:{refresh_token}")
         except Exception:
-            pass
+            _redis_client = None
 
 
 async def get_current_user(
@@ -207,9 +267,15 @@ async def get_current_user(
     if payload is None:
         raise credentials_exception
 
-    # Check JTI denylist in Redis
+    # Check JTI denylist: local in-memory denylist first (works during Redis outage), then Redis.
     jti = payload.get("jti")
     if jti:
+        if _is_locally_revoked(str(jti)):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication token has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         redis = await get_redis_client()
         if redis:
             try:
@@ -223,7 +289,8 @@ async def get_current_user(
             except HTTPException:
                 raise
             except Exception:
-                pass
+                global _redis_client
+                _redis_client = None
 
     user_id_str: str = payload.get("sub")
     if user_id_str is None:

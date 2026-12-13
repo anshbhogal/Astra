@@ -574,6 +574,7 @@ async def authorize_candidate_pr(
 @router.post("/webhooks/github/pr-merged", status_code=status.HTTP_200_OK)
 async def github_pr_merged_webhook(
     request: Request,
+    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
     x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -582,6 +583,8 @@ async def github_pr_merged_webhook(
     When GitHub merges an ASTRA auto-repair PR, validates cryptographic HMAC-SHA256 signature,
     post-merge CI, and transitions the canonical defect to VERIFIED and CLOSED.
     """
+    from app.core.webhook_dedupe import is_duplicate_webhook_body
+
     raw_body = await request.body()
     secret = settings.GITHUB_WEBHOOK_SECRET
 
@@ -590,6 +593,13 @@ async def github_pr_merged_webhook(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or missing X-Hub-Signature-256 header signature.",
+        )
+
+    # 2. Require X-GitHub-Delivery header for replay protection
+    if not x_github_delivery or not x_github_delivery.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing required X-GitHub-Delivery header.",
         )
 
     # 2. JSON Decoding & Malformed Payload Handling
@@ -631,11 +641,18 @@ async def github_pr_merged_webhook(
     if not pr_record:
         return {"status": "ignored", "message": f"No ASTRA repair PR matching #{pr_number}"}
 
-    # 3. Idempotency Check: Gracefully handle duplicate/replay deliveries
+    # 3. Idempotency Check: Gracefully handle duplicate/replay deliveries (state + body sha256)
     if pr_record.pr_status == "MERGED" and pr_record.post_merge_verified:
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"PR #{pr_number} has already been verified and processed.",
+            "pr_number": pr_number,
+        }
+
+    if await is_duplicate_webhook_body("repair_pr_merged", raw_body):
+        return {
+            "status": "DUPLICATE_IGNORED",
+            "message": f"PR #{pr_number} webhook payload has already been verified and processed.",
             "pr_number": pr_number,
         }
 

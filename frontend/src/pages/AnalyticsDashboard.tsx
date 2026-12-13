@@ -85,8 +85,7 @@ export const AnalyticsDashboard: React.FC = () => {
       }
       setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
     } catch (err: any) {
-      const token = localStorage.getItem('token') || '';
-      window.open(`/api/v1/analytics/reports/${reportId}/export?format=${format}&token=${token}`, '_blank');
+      console.error(`Failed to export ${format.toUpperCase()} report`, err);
     } finally {
       setExportingReportKey(null);
     }

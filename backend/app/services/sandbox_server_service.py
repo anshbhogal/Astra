@@ -60,8 +60,10 @@ class SandboxServerService:
     @classmethod
     def _get_client(cls) -> SandboxClient:
         if cls._client is None:
+            from app.core.config import settings
+
             runner_url = os.environ.get("SANDBOX_RUNNER_URL", "http://sandbox_runner:8001")
-            token = os.environ.get("SANDBOX_SERVICE_TOKEN", "astra_sandbox_runner_internal_token_2026")
+            token = os.environ.get("SANDBOX_SERVICE_TOKEN") or settings.SANDBOX_SERVICE_TOKEN
             cls._client = SandboxClient(runner_url=runner_url, service_token=token)
         return cls._client
 

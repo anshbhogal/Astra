@@ -1,7 +1,8 @@
-from typing import List, Optional, Union
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
 import json
+from typing import List, Optional, Union
+from urllib.parse import urlparse
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -51,6 +52,56 @@ class Settings(BaseSettings):
         default="astra_secure_webhook_key_64chars_dev_environment_2026",
         description="GitHub Webhook HMAC SHA-256 secret key."
     )
+
+    SANDBOX_SERVICE_TOKEN: str = Field(
+        default="astra_sandbox_runner_internal_token_2026",
+        description="Shared internal authentication token for sandbox_runner."
+    )
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        """Refuse to start outside dev/test/local when known dev defaults or placeholders remain."""
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            return self
+
+        def _is_unsafe(val: Optional[str], defaults: set[str]) -> bool:
+            if not val or not val.strip():
+                return True
+            low = val.strip().lower()
+            if low in defaults:
+                return True
+            return "change_in_production" in low or "dev_environment" in low
+
+        if _is_unsafe(
+            self.JWT_SECRET,
+            {
+                "super_secure_astra_jwt_secret_key_change_in_production_2026",
+                "super_secret_jwt_key_here_please_change",
+            },
+        ):
+            raise ValueError("JWT_SECRET must be overridden with a non-default secret in non-development environments.")
+
+        if _is_unsafe(
+            self.GITHUB_WEBHOOK_SECRET,
+            {
+                "astra_secure_webhook_key_64chars_dev_environment_2026",
+                "astra_webhook_secret_key_2026",
+            },
+        ):
+            raise ValueError("GITHUB_WEBHOOK_SECRET must be overridden with a non-default secret in non-development environments.")
+
+        if _is_unsafe(
+            self.SANDBOX_SERVICE_TOKEN,
+            {"astra_sandbox_runner_internal_token_2026"},
+        ):
+            raise ValueError("SANDBOX_SERVICE_TOKEN must be overridden with a non-default token in non-development environments.")
+
+        parsed_db = urlparse(self.DATABASE_URL or "")
+        if parsed_db.password is not None and _is_unsafe(parsed_db.password, {"astra_secret_password"}):
+            raise ValueError("DATABASE_URL password must not use a development default in non-development environments.")
+
+        return self
 
     @field_validator("GITHUB_WEBHOOK_SECRET")
     def validate_webhook_secret(cls, v: str) -> str:

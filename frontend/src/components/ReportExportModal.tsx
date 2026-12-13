@@ -59,8 +59,7 @@ export const ReportExportModal: React.FC<ReportExportModalProps> = ({
       }
       setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
     } catch (err: any) {
-      const token = localStorage.getItem('token') || '';
-      window.open(`/api/v1/analytics/reports/${generatedReport.id}/export?format=${format}&token=${token}`, '_blank');
+      setError(err?.response?.data?.detail || `Failed to export ${format.toUpperCase()} report.`);
     } finally {
       setDownloadingFormat(null);
     }

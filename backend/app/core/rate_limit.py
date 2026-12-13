@@ -10,13 +10,17 @@ from app.core.config import settings
 
 def get_rate_limit_key(request: Request) -> str:
     """Rate limit key function: uses authenticated user ID if present, otherwise client IP."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        token = auth_header[7:].strip()
-        from app.core.security import decode_token
-        payload = decode_token(token)
-        if payload and "sub" in payload:
-            return f"user:{payload['sub']}"
+    try:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+            if token:
+                from app.core.security import decode_token
+                payload = decode_token(token)
+                if isinstance(payload, dict) and payload.get("sub"):
+                    return f"user:{payload['sub']}"
+    except Exception:
+        pass
     return get_remote_address(request) or "127.0.0.1"
 
 

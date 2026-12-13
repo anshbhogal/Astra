@@ -28,7 +28,9 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+@limiter.limit("5/minute")
 async def register(
+    request: Request,
     payload: UserRegister,
     db: AsyncSession = Depends(get_db)
 ):
@@ -70,6 +72,7 @@ async def login(
 
 
 @router.post("/refresh", response_model=Token)
+@limiter.limit("30/minute")
 async def refresh_tokens(
     request: Request,
     response: Response,

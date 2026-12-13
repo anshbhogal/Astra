@@ -44,10 +44,11 @@ runs:
 
     - name: Run ASTRA CI Quality Gate
       shell: bash
+      env:
+        ASTRA_API_KEY: ${{ inputs.api_key }}
       run: |
         python ${{ github.action_path }}/run_astra.py \
           --server-url "${{ inputs.astra_server_url }}" \
-          --api-key "${{ inputs.api_key }}" \
           --project-id "${{ inputs.project_id }}" \
           --base-commit "${{ inputs.base_commit }}" \
           --target-commit "${{ inputs.target_commit }}" \

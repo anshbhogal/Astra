@@ -62,3 +62,69 @@ async def test_webhook_valid_secret_accepted(client: AsyncClient):
     assert resp.status_code == 202, (
         f"Expected 202 Accepted for valid webhook signature, got {resp.status_code}: {resp.text}"
     )
+
+
+@pytest.mark.asyncio
+async def test_webhook_requires_delivery_header_and_dedupes_body_hash(client: AsyncClient):
+    """/webhooks/github must return 400 without X-GitHub-Delivery and dedupe identical bodies across delivery IDs (Redis + LRU fallback)."""
+    import uuid
+    from unittest.mock import patch
+
+    payload = {
+        "action": "push",
+        "repository": {"full_name": "example/replay-repo", "clone_url": "https://github.com/example/replay-repo.git"},
+        "ref": "refs/heads/main",
+        "nonce": uuid.uuid4().hex,
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(settings.GITHUB_WEBHOOK_SECRET.encode("utf-8"), msg=raw_body, digestmod=hashlib.sha256).hexdigest()
+
+    # 1. Missing X-GitHub-Delivery must return 400
+    r_missing = await client.post(
+        "/api/v1/webhooks/github",
+        content=raw_body,
+        headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+    assert r_missing.status_code == 400
+
+    # 2. Same body with fresh X-GitHub-Delivery must be deduped
+    r1 = await client.post(
+        "/api/v1/webhooks/github",
+        content=raw_body,
+        headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "deliv-hash-1", "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+    assert r1.status_code == 202
+    assert r1.json()["status"] == "ACCEPTED"
+
+    r2 = await client.post(
+        "/api/v1/webhooks/github",
+        content=raw_body,
+        headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "deliv-hash-2", "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+    assert r2.status_code == 202
+    assert r2.json()["status"] == "DUPLICATE_IGNORED"
+
+    # 3. Redis down -> falls back to in-process LRU for body-hash dedupe
+    payload2 = {
+        "action": "push",
+        "repository": {"full_name": "example/lru-repo", "clone_url": "https://github.com/example/lru-repo.git"},
+        "nonce": uuid.uuid4().hex,
+    }
+    raw_body2 = json.dumps(payload2).encode("utf-8")
+    sig2 = "sha256=" + hmac.new(settings.GITHUB_WEBHOOK_SECRET.encode("utf-8"), msg=raw_body2, digestmod=hashlib.sha256).hexdigest()
+    with patch("app.core.security.get_redis_client", return_value=None):
+        r_lru1 = await client.post(
+            "/api/v1/webhooks/github",
+            content=raw_body2,
+            headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "lru-deliv-1", "X-Hub-Signature-256": sig2, "Content-Type": "application/json"},
+        )
+        assert r_lru1.status_code == 202
+        assert r_lru1.json()["status"] == "ACCEPTED"
+
+        r_lru2 = await client.post(
+            "/api/v1/webhooks/github",
+            content=raw_body2,
+            headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "lru-deliv-2", "X-Hub-Signature-256": sig2, "Content-Type": "application/json"},
+        )
+        assert r_lru2.status_code == 202
+        assert r_lru2.json()["status"] == "DUPLICATE_IGNORED"

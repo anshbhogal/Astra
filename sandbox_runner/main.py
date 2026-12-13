@@ -23,7 +23,28 @@ app = FastAPI(
     description="Internal isolated execution service for untrusted test, repository, and mock server execution"
 )
 
-SERVICE_TOKEN = os.environ.get("SANDBOX_SERVICE_TOKEN", "astra_sandbox_runner_internal_token_2026")
+DEFAULT_SERVICE_TOKEN = "astra_sandbox_runner_internal_token_2026"
+SERVICE_TOKEN = os.environ.get("SANDBOX_SERVICE_TOKEN", DEFAULT_SERVICE_TOKEN)
+
+
+def validate_service_token_for_env(environment: str, token: Optional[str]) -> None:
+    """Refuse to start sandbox_runner with dev defaults in production/staging environments."""
+    env = (environment or "development").strip().lower()
+    if env in {"development", "dev", "test", "local"}:
+        return
+    low = (token or "").strip().lower()
+    if (
+        not low
+        or low == DEFAULT_SERVICE_TOKEN
+        or "change_in_production" in low
+        or "dev_environment" in low
+    ):
+        raise RuntimeError(
+            "SANDBOX_SERVICE_TOKEN must be configured with a non-default secret in non-development environments."
+        )
+
+
+validate_service_token_for_env(os.environ.get("ENVIRONMENT", "development"), SERVICE_TOKEN)
 
 
 def verify_service_token(x_sandbox_token: Optional[str] = Header(None, alias="X-Sandbox-Token")):

@@ -46,7 +46,16 @@ async def get_project_or_403(
             detail=f"Project with ID '{project_id}' not found."
         )
 
-    # 1. Superadmin has global access
+    # 1. Superadmin has global access (fail closed if an admin-only action runs while Redis is offline)
+    if min_role == UserRole.ADMIN:
+        from app.core.security import is_redis_available
+
+        if not await is_redis_available():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin operations are temporarily unavailable while the session revocation store is offline.",
+            )
+
     if current_user.role == UserRole.ADMIN:
         return project
 

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.webhook_dedupe import is_duplicate_webhook_body
 from app.db.session import get_db
 from app.models.domain import Project, WebhookEventModel
 from engine.cicd.hmac_validator import HMACValidator
@@ -45,7 +46,15 @@ async def handle_github_webhook(
             detail="Invalid or missing X-Hub-Signature-256 header signature.",
         )
 
-    # 2. JSON Payload Decoding
+    # 2. Require X-GitHub-Delivery header for replay protection
+    if not x_github_delivery or not x_github_delivery.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing required X-GitHub-Delivery header.",
+        )
+    delivery_id = x_github_delivery.strip()
+
+    # 3. JSON Payload Decoding
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception:
@@ -54,10 +63,9 @@ async def handle_github_webhook(
             detail="Invalid JSON payload format.",
         )
 
-    delivery_id = x_github_delivery or str(uuid.uuid4())
     event_type = x_github_event or payload.get("action") or "unknown"
 
-    # 3. Idempotency Check: Check if delivery_id exists
+    # 4. Idempotency Check: delivery_id in DB and sha256(raw_body) in Redis/LRU
     existing_stmt = select(WebhookEventModel).where(
         WebhookEventModel.provider == "GITHUB",
         WebhookEventModel.delivery_id == delivery_id,
@@ -67,6 +75,13 @@ async def handle_github_webhook(
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"Webhook delivery '{delivery_id}' has already been processed.",
+            "delivery_id": delivery_id,
+        }
+
+    if await is_duplicate_webhook_body("github", raw_body):
+        return {
+            "status": "DUPLICATE_IGNORED",
+            "message": "Duplicate webhook payload body has already been processed.",
             "delivery_id": delivery_id,
         }
 
