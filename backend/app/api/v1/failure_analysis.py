@@ -12,7 +12,7 @@ import uuid
 
 from app.db.session import get_db
 from app.core.security import get_current_user
-from app.models.domain import User, Project, DefectClusterModel
+from app.models.domain import User, UserRole, Project, DefectClusterModel, TestRun
 from app.models.canonical import G2Defect, G2DefectHistory
 from app.services.analysis_service import FailureAnalysisService
 from app.schemas.analysis import FailureAnalysisResponse, DefectClusterResponse
@@ -21,7 +21,58 @@ from app.tasks.analysis_tasks import analyze_test_run_failures_task
 router = APIRouter(prefix="/projects", tags=["Failure Analysis & Defects"])
 
 
-from app.core.permissions import get_project_or_403
+from app.core.permissions import get_project_or_403, record_task_owner, require_owned_resource, require_project_access
+
+
+async def _ensure_defect_in_project(
+    db: AsyncSession,
+    project_id: uuid.UUID,
+    defect_id: uuid.UUID,
+):
+    """Verify defect_id belongs to project_id across FailureAnalysisModel, DefectClusterModel, or G2Defect."""
+    fa = (
+        await db.execute(
+            select(FailureAnalysisModel).where(
+                FailureAnalysisModel.id == defect_id,
+                FailureAnalysisModel.project_id == project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if fa:
+        return fa, None
+
+    g2 = (
+        await db.execute(
+            select(G2Defect).where(
+                G2Defect.id == defect_id,
+                G2Defect.project_id == project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if g2:
+        return None, g2
+
+    cl = (
+        await db.execute(
+            select(DefectClusterModel).where(
+                DefectClusterModel.id == defect_id,
+                DefectClusterModel.project_id == project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if cl:
+        return None, None
+
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Defect '{defect_id}' not found.")
+
+
+async def _require_defect_in_project(
+    project_id: uuid.UUID,
+    defect_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """FastAPI dependency to verify defect_id belongs to project_id prior to body validation."""
+    return await _ensure_defect_in_project(db, project_id, defect_id)
 
 
 @router.post(
@@ -37,15 +88,20 @@ async def analyze_run_failures(
     response: Response = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _run: TestRun = require_owned_resource(
+        TestRun,
+        "run_id",
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER],
+        match_project_id=True,
+    ),
 ):
     """
     Analyzes failed test results for a test run and persists diagnostic failure reports & defect clusters.
     If async_mode=True, dispatches background Celery task and returns 202 Accepted.
     """
-    await get_project_or_403(project_id, current_user, db)
-
     if async_mode:
         task = analyze_test_run_failures_task.delay(str(project_id), str(run_id), commit_sha)
+        await record_task_owner(task.id, owner_id=current_user.id, project_id=project_id)
         if response:
             response.status_code = status.HTTP_202_ACCEPTED
         return {
@@ -70,9 +126,9 @@ async def get_run_failure_analysis(
     run_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _run: TestRun = require_owned_resource(TestRun, "run_id", match_project_id=True),
 ):
     """Fetches diagnostic failure analysis reports for a specific test run."""
-    await get_project_or_403(project_id, current_user, db)
     service = FailureAnalysisService(db)
     reports = await service.get_run_failure_analyses(project_id, run_id)
     return reports
@@ -125,7 +181,10 @@ async def get_defect_detail(
             try:
                 rep_id = uuid.UUID(cluster.representative_failure_id)
                 fa = (await db.execute(
-                    select(FailureAnalysisModel).where(FailureAnalysisModel.id == rep_id)
+                    select(FailureAnalysisModel).where(
+                        FailureAnalysisModel.id == rep_id,
+                        FailureAnalysisModel.project_id == project_id,
+                    )
                 )).scalar_one_or_none()
             except (ValueError, TypeError):
                 pass
@@ -196,9 +255,10 @@ async def get_defect_comments(
     defect_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _proj: Project = require_project_access(),
+    _defect_pair=Depends(_require_defect_in_project),
 ):
     """Fetches collaboration thread notes and status history between Tester and Developer."""
-    await get_project_or_403(project_id, current_user, db)
     stmt = (
         select(DefectComment)
         .options(selectinload(DefectComment.user))
@@ -232,19 +292,11 @@ async def post_defect_comment(
     payload: DefectCommentCreate,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    defect_pair=Depends(_require_defect_in_project),
 ):
     """Tester and Developer collaboration: post a bug note, fix suggestion, or status update."""
-    await get_project_or_403(project_id, current_user, db)
-    if current_user.role == UserRole.VIEWER:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Viewer role is restricted to read-only access.")
-
-    # Check defect exists
-    stmt = select(FailureAnalysisModel).where(FailureAnalysisModel.id == defect_id)
-    defect = (await db.execute(stmt)).scalar_one_or_none()
-    if not defect:
-        # Check if defect_id is a defect cluster, otherwise find or match
-        stmt_alt = select(FailureAnalysisModel).where(FailureAnalysisModel.project_id == project_id).limit(1)
-        defect = (await db.execute(stmt_alt)).scalar_one_or_none()
+    defect, g2_def = defect_pair
 
     comment = DefectComment(
         project_id=project_id,
@@ -258,10 +310,11 @@ async def post_defect_comment(
     if payload.status_change and defect:
         defect.status = payload.status_change
 
-    # Synchronize G2Defect & history if present
+    # Synchronize G2Defect & history if present in this project
     if payload.status_change:
-        g2_stmt = select(G2Defect).where(G2Defect.id == defect_id)
-        g2_def = (await db.execute(g2_stmt)).scalar_one_or_none()
+        if not g2_def:
+            g2_stmt = select(G2Defect).where(G2Defect.id == defect_id, G2Defect.project_id == project_id)
+            g2_def = (await db.execute(g2_stmt)).scalar_one_or_none()
         if g2_def:
             old_status = g2_def.status
             g2_def.status = payload.status_change
@@ -301,22 +354,20 @@ async def update_defect_status(
     payload: DefectStatusUpdate,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    defect_pair=Depends(_require_defect_in_project),
 ):
     """Update defect remediation status (OPEN, UNDER_INVESTIGATION, FIX_IN_PROGRESS, FIXED, VERIFIED)."""
-    await get_project_or_403(project_id, current_user, db)
-    if current_user.role == UserRole.VIEWER:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Viewer role is restricted to read-only access.")
-
-    stmt = select(FailureAnalysisModel).where(FailureAnalysisModel.id == defect_id)
-    defect = (await db.execute(stmt)).scalar_one_or_none()
+    defect, g2_def = defect_pair
     if defect:
         defect.status = payload.status
         if payload.assigned_to_id:
             defect.assigned_to_id = payload.assigned_to_id
 
-    # Synchronize G2Defect & history if present
-    g2_stmt = select(G2Defect).where(G2Defect.id == defect_id)
-    g2_def = (await db.execute(g2_stmt)).scalar_one_or_none()
+    # Synchronize G2Defect & history if present in this project
+    if not g2_def:
+        g2_stmt = select(G2Defect).where(G2Defect.id == defect_id, G2Defect.project_id == project_id)
+        g2_def = (await db.execute(g2_stmt)).scalar_one_or_none()
     if g2_def:
         old_status = g2_def.status
         g2_def.status = payload.status
