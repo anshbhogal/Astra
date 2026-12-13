@@ -132,8 +132,44 @@ async def test_repair_unauthenticated_fails(client: AsyncClient, db_session: Asy
 
 @pytest.mark.asyncio
 async def test_repair_wrong_role_fails(client: AsyncClient, db_session: AsyncSession):
-    """Calling mutation repair endpoints as a VIEWER must return 403 Forbidden."""
-    _, defect, _, _, viewer = await _create_test_fixture(db_session)
+    """Calling mutation repair endpoints as a VIEWER must return 403 Forbidden on owned resources and 404 on unknown child IDs."""
+    project, defect, _, _, viewer = await _create_test_fixture(db_session)
+    job = G2RepairJob(
+        id=uuid.uuid4(),
+        defect_id=defect.id,
+        project_id=project.id,
+        status="COMPLETED",
+        trigger_type="MANUAL",
+        engine_version="2.0",
+        source_commit_sha="a" * 40,
+        config_hash="cfg",
+        request_hash="req",
+        created_at=utc_now(),
+    )
+    db_session.add(job)
+    await db_session.flush()
+    cand = G2RepairCandidate(
+        id=uuid.uuid4(),
+        repair_job_id=job.id,
+        defect_id=defect.id,
+        candidate_rank=1,
+        generation_method="MUTATOR",
+        mutator_type="GUARD",
+        target_file="a.py",
+        patch_diff="--- a/x.py\n+++ b/x.py\n",
+        candidate_hash=uuid.uuid4().hex,
+        patch_scope="SCOPE_1",
+        ranking_score=0.9,
+        status="VERIFIED",
+        base_commit_sha="a" * 40,
+        target_ast_hash="b" * 64,
+        target_node_type="FunctionDef",
+        patch_sha256="c" * 64,
+        created_at=utc_now(),
+    )
+    db_session.add(cand)
+    await db_session.commit()
+
     token = create_access_token(subject=viewer.id)
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -141,25 +177,29 @@ async def test_repair_wrong_role_fails(client: AsyncClient, db_session: AsyncSes
     resp = await client.post(f"/api/v1/repair/defects/{defect.id}/trigger", headers=headers)
     assert resp.status_code == 403, f"Expected 403 for viewer triggering repair, got {resp.status_code}: {resp.text}"
 
-    # VIEWER cannot authorize PR
-    resp2 = await client.post(f"/api/v1/repair/candidates/{uuid.uuid4()}/authorize-pr", headers=headers, json={})
+    # VIEWER cannot authorize PR on a real project candidate
+    resp2 = await client.post(f"/api/v1/repair/candidates/{cand.id}/authorize-pr", headers=headers, json={})
     assert resp2.status_code == 403, f"Expected 403 for viewer authorizing PR, got {resp2.status_code}: {resp2.text}"
+
+    # Non-existent candidate ID returns 404 (no existence or role leak before lookup)
+    resp3 = await client.post(f"/api/v1/repair/candidates/{uuid.uuid4()}/authorize-pr", headers=headers, json={})
+    assert resp3.status_code == 404, f"Expected 404 for unknown candidate ID, got {resp3.status_code}: {resp3.text}"
 
 
 @pytest.mark.asyncio
 async def test_repair_unassigned_developer_blocked(client: AsyncClient, db_session: AsyncSession):
-    """A developer who is not a member of the project must be blocked with 403 Forbidden."""
+    """A developer who is not a member of the project must receive 404 on child-ID repair routes (no existence leak)."""
     _, defect, _, unassigned_dev, _ = await _create_test_fixture(db_session)
     token = create_access_token(subject=unassigned_dev.id)
     headers = {"Authorization": f"Bearer {token}"}
 
     # Unassigned dev cannot trigger repair on this defect
     resp = await client.post(f"/api/v1/repair/defects/{defect.id}/trigger", headers=headers)
-    assert resp.status_code == 403, f"Expected 403 for unassigned developer, got {resp.status_code}: {resp.text}"
+    assert resp.status_code == 404, f"Expected 404 for unassigned developer, got {resp.status_code}: {resp.text}"
 
     # Unassigned dev cannot list candidates
     resp2 = await client.get(f"/api/v1/repair/defects/{defect.id}/candidates", headers=headers)
-    assert resp2.status_code == 403, f"Expected 403 for unassigned developer, got {resp2.status_code}: {resp2.text}"
+    assert resp2.status_code == 404, f"Expected 404 for unassigned developer, got {resp2.status_code}: {resp2.text}"
 
 
 @pytest.mark.asyncio

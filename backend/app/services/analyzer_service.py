@@ -49,7 +49,9 @@ async def trigger_project_analysis(
     # Dispatch Celery background task with asyncio fallback
     try:
         from app.tasks.analyzer_tasks import run_project_analysis_task
-        run_project_analysis_task.delay(str(analysis.id))
+        from app.core.permissions import record_task_owner
+        task = run_project_analysis_task.delay(str(analysis.id))
+        await record_task_owner(task.id, owner_id=current_user.id, project_id=project.id)
     except Exception as e:
         import asyncio
         import logging

@@ -156,7 +156,9 @@ async def trigger_test_run(
     # Dispatch Celery background task
     try:
         from app.tasks.execution_tasks import run_test_suite_execution_task
-        run_test_suite_execution_task.delay(str(test_run.id))
+        from app.core.permissions import record_task_owner
+        task = run_test_suite_execution_task.delay(str(test_run.id))
+        await record_task_owner(task.id, owner_id=current_user.id, project_id=project.id)
     except Exception:
         pass
 
@@ -188,13 +190,9 @@ async def get_project_test_runs(
 async def get_test_run_by_id(
     db: AsyncSession, test_run_id: uuid.UUID, current_user: User
 ) -> TestRun:
-    stmt = select(TestRun).where(TestRun.id == test_run_id)
-    run = (await db.execute(stmt)).scalar_one_or_none()
-    if not run:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Test Run not found.")
+    from app.core.permissions import get_owned_or_404
 
-    await get_project_by_id(db, run.project_id, current_user)
-    return run
+    return await get_owned_or_404(db, TestRun, test_run_id, current_user)
 
 
 async def get_test_run_results(

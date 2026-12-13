@@ -2,7 +2,7 @@
 
 import copy
 import uuid
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,9 +19,12 @@ class SpecVersionManager:
         db: AsyncSession,
         candidate_id: uuid.UUID,
         user_id: uuid.UUID,
+        project_id: Optional[uuid.UUID] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        # Fetch candidate
+        # Fetch candidate (scoped by project_id when provided)
         stmt = select(HealingCandidateModel).where(HealingCandidateModel.id == candidate_id)
+        if project_id is not None:
+            stmt = stmt.where(HealingCandidateModel.project_id == project_id)
         res = await db.execute(stmt)
         candidate = res.scalar_one_or_none()
 
@@ -77,8 +80,11 @@ class SpecVersionManager:
         db: AsyncSession,
         candidate_id: uuid.UUID,
         user_id: uuid.UUID,
+        project_id: Optional[uuid.UUID] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         stmt = select(HealingCandidateModel).where(HealingCandidateModel.id == candidate_id)
+        if project_id is not None:
+            stmt = stmt.where(HealingCandidateModel.project_id == project_id)
         res = await db.execute(stmt)
         candidate = res.scalar_one_or_none()
 

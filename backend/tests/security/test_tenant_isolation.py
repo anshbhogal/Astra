@@ -9,17 +9,19 @@ from app.core.security import get_password_hash, create_access_token
 
 
 def get_project_routes():
-    """Discover all GET endpoints in the FastAPI app containing {project_id}."""
+    """Discover all GET endpoints in the FastAPI app containing {project_id}, including child-id routes."""
     routes = []
     for route in app.routes:
         if hasattr(route, "path") and "{project_id}" in route.path and hasattr(route, "methods"):
             if "GET" in route.methods:
-                # Exclude routes with additional sub-resource path params requiring specific existing IDs
-                # like {run_id}, {analysis_id}, {defect_id}, {channel_id}, {report_id}
-                path = route.path
-                if not any(param in path for param in ["{run_id}", "{analysis_id}", "{defect_id}", "{channel_id}", "{report_id}", "{file_path}"]):
-                    routes.append(path)
+                routes.append(route.path)
     return sorted(list(set(routes)))
+
+
+def _resolve_project_route(route_template: str, project_id: uuid.UUID) -> str:
+    import re
+    url = route_template.replace("{project_id}", str(project_id))
+    return re.sub(r"\{[^}]+\}", lambda _: str(uuid.uuid4()), url)
 
 
 PROJECT_GET_ROUTES = get_project_routes()
@@ -30,7 +32,7 @@ PROJECT_GET_ROUTES = get_project_routes()
 async def test_tenant_isolation_unauthenticated(client: AsyncClient, route_template: str):
     """Unauthenticated access to any project-scoped GET route must return 401 Unauthorized."""
     random_pid = uuid.uuid4()
-    target_url = route_template.replace("{project_id}", str(random_pid))
+    target_url = _resolve_project_route(route_template, random_pid)
     resp = await client.get(target_url)
     assert resp.status_code == 401, f"Route {target_url} allowed unauthenticated access (status: {resp.status_code})"
 
@@ -82,7 +84,7 @@ async def test_tenant_isolation_unassigned_user_blocked(
     token = create_access_token(subject=unassigned.id)
     headers = {"Authorization": f"Bearer {token}"}
 
-    target_url = route_template.replace("{project_id}", str(project.id))
+    target_url = _resolve_project_route(route_template, project.id)
     resp = await client.get(target_url, headers=headers)
 
     # Must be 403 Forbidden (or 404 for project scoping)
@@ -146,7 +148,7 @@ async def test_tenant_isolation_assigned_member_permitted(
     token = create_access_token(subject=assigned_user.id)
     headers = {"Authorization": f"Bearer {token}"}
 
-    target_url = route_template.replace("{project_id}", str(project.id))
+    target_url = _resolve_project_route(route_template, project.id)
     resp = await client.get(target_url, headers=headers)
 
     # Assigned member must NOT receive 403 Forbidden or 401 Unauthorized

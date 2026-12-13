@@ -100,6 +100,7 @@ async def test_proxy_headers_trusted_vs_untrusted_peer_rate_limiting(db_session:
     from pydantic import ValidationError
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
     from app.core.config import Settings, settings
+    from app.db.session import get_db
     from app.main import app
 
     assert hasattr(settings, "TRUSTED_PROXY_IPS")
@@ -107,6 +108,11 @@ async def test_proxy_headers_trusted_vs_untrusted_peer_rate_limiting(db_session:
     with pytest.raises(ValidationError):
         Settings(TRUSTED_PROXY_IPS="*")
 
+    async def _override_get_db():
+        yield db_session
+
+    prev_get_db_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = _override_get_db
     proxy_app = ProxyHeadersMiddleware(app, trusted_hosts=settings.TRUSTED_PROXY_IPS)
 
     def _peer_wrapped(peer_ip: str):
@@ -165,3 +171,7 @@ async def test_proxy_headers_trusted_vs_untrusted_peer_rate_limiting(db_session:
     finally:
         limiter.reset()
         limiter.enabled = prev_enabled
+        if prev_get_db_override is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = prev_get_db_override

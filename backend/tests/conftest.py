@@ -4,10 +4,22 @@ import pytest_asyncio
 from typing import AsyncGenerator
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import StaticPool, NullPool
 
+import app.db.session as _db_session_mod
+from app.core.config import settings as _settings
 from app.main import app
 from app.db.session import Base, get_db
+
+# Tests run under per-test function-scoped event loops; avoid pooling asyncpg
+# connections across closed loops while leaving production pooling unchanged.
+_db_session_mod.engine = create_async_engine(
+    _settings.DATABASE_URL,
+    echo=False,
+    future=True,
+    poolclass=NullPool,
+)
+_db_session_mod.AsyncSessionLocal.configure(bind=_db_session_mod.engine)
 from app.core.security import get_password_hash, create_access_token
 from app.models.domain import User, UserRole, Project, LanguageFramework
 

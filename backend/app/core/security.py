@@ -92,8 +92,17 @@ async def is_redis_available() -> bool:
         await redis.ping()
         return True
     except Exception:
+        # Stale connection pool (e.g. from a closed test event loop): reconnect once before failing closed.
         _redis_client = None
-        return False
+        redis = await get_redis_client()
+        if not redis:
+            return False
+        try:
+            await redis.ping()
+            return True
+        except Exception:
+            _redis_client = None
+            return False
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:

@@ -401,20 +401,44 @@ class AnalyticsService:
         }
 
     @staticmethod
-    async def get_platform_overview(db: AsyncSession) -> Dict[str, Any]:
-        """Calculates platform-wide aggregate metrics across all tracked repositories."""
-        projects_res = await db.execute(select(func.count(Project.id)))
-        total_projects = projects_res.scalar() or 0
+    async def get_platform_overview(
+        db: AsyncSession, current_user: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """Calculates aggregate metrics scoped to repositories accessible to the caller (ADMIN sees all)."""
+        from app.models.domain import ProjectMember, UserRole
 
-        runs_res = await db.execute(
-            select(
+        if current_user is not None and current_user.role != UserRole.ADMIN:
+            member_proj_subq = select(ProjectMember.project_id).where(ProjectMember.user_id == current_user.id)
+            accessible_proj_ids = select(Project.id).where(
+                Project.is_deleted == False,
+                (Project.owner_id == current_user.id) | (Project.id.in_(member_proj_subq)),
+            )
+            projects_res = await db.execute(
+                select(func.count(Project.id)).where(
+                    Project.is_deleted == False,
+                    (Project.owner_id == current_user.id) | (Project.id.in_(member_proj_subq)),
+                )
+            )
+            total_projects = projects_res.scalar() or 0
+            runs_stmt = select(
                 func.count(TestRun.id),
                 func.sum(TestRun.total_tests),
                 func.sum(TestRun.passed_tests),
                 func.sum(TestRun.failed_tests),
-                func.avg(TestRun.duration_ms)
+                func.avg(TestRun.duration_ms),
+            ).where(TestRun.project_id.in_(accessible_proj_ids))
+        else:
+            projects_res = await db.execute(select(func.count(Project.id)).where(Project.is_deleted == False))
+            total_projects = projects_res.scalar() or 0
+            runs_stmt = select(
+                func.count(TestRun.id),
+                func.sum(TestRun.total_tests),
+                func.sum(TestRun.passed_tests),
+                func.sum(TestRun.failed_tests),
+                func.avg(TestRun.duration_ms),
             )
-        )
+
+        runs_res = await db.execute(runs_stmt)
         row = runs_res.first()
         total_runs = row[0] or 0 if row else 0
         total_tests = row[1] or 0 if row else 0

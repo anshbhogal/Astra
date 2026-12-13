@@ -8,6 +8,7 @@ Runs on an internal isolated Docker network; communicates with Docker daemon via
 import hmac
 import logging
 import os
+import socket
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, Mapping, Optional
@@ -250,6 +251,21 @@ def execute_sandbox(payload: SandboxExecutionRequest):
 # Containerized Mock Server Lifecycle Endpoints (P0.5)
 # ==============================================================================
 
+def _resolve_mock_network(client: docker.DockerClient) -> str:
+    """Resolve the Docker network this sandbox_runner container belongs to."""
+    explicit = os.environ.get("SANDBOX_DOCKER_NETWORK")
+    if explicit:
+        return explicit
+    try:
+        self_container = client.containers.get(socket.gethostname())
+        nets = list((self_container.attrs.get("NetworkSettings", {}).get("Networks") or {}).keys())
+        if nets:
+            return nets[0]
+    except Exception:
+        pass
+    return "astra_default"
+
+
 @app.post("/server/start", response_model=MockServerStatusResponse, dependencies=[Depends(verify_service_token)])
 def start_mock_server(payload: MockServerStartRequest):
     """
@@ -294,7 +310,7 @@ def start_mock_server(payload: MockServerStartRequest):
             pids_limit=payload.pids_limit,
             nano_cpus=int(payload.cpu_quota * 1_000_000_000),
             ports={f"{payload.port}/tcp": ("0.0.0.0", payload.port)},
-            network="astra_default",
+            network=_resolve_mock_network(client),
             labels={
                 "astra.service": "mock_server",
                 "astra.project_id": payload.project_id,
