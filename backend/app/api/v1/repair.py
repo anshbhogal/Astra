@@ -19,8 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.session import get_db
 from app.core.security import get_current_user
-from app.models.domain import User, UserRole, Project
-from app.core.permissions import get_project_or_403
+from app.models.domain import FailureAnalysisModel, User, UserRole, Project
+from app.core.permissions import get_owned_or_404, get_project_or_403, require_owned_resource
 from app.models.canonical import (
     G2Defect,
     G2DefectHistory,
@@ -144,32 +144,64 @@ async def _get_or_sync_defect(defect_id: uuid.UUID, db: AsyncSession) -> Optiona
     return defect
 
 
-@router.post("/defects/{defect_id}/trigger", response_model=RepairJobResponse, status_code=status.HTTP_201_CREATED)
-async def trigger_defect_repair(
+async def _authorize_repair_defect_id(
     defect_id: uuid.UUID,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Triggers an Automated Program Repair job for a defect.
-    Evaluates safety eligibility, freezes repair context, and records a repair job.
-    """
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Administrators and Developers can trigger program repair."
+    db: AsyncSession,
+    current_user: User,
+    allowed_roles: Optional[List[UserRole]] = None,
+) -> G2Defect:
+    """Verify defect ownership and project role BEFORE syncing or parsing body payloads."""
+    existing_g2 = (
+        await db.execute(select(G2Defect).where(G2Defect.id == defect_id))
+    ).scalar_one_or_none()
+    if existing_g2 is not None:
+        return await get_owned_or_404(
+            db, G2Defect, defect_id, current_user, allowed_roles=allowed_roles
         )
 
-    # 1. Fetch Defect (with automatic FailureAnalysis bridge fallback)
+    await get_owned_or_404(
+        db, FailureAnalysisModel, defect_id, current_user, allowed_roles=allowed_roles
+    )
     defect = await _get_or_sync_defect(defect_id, db)
     if not defect:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Defect '{defect_id}' not found.",
         )
+    return defect
 
-    # Verify project access
-    proj = await get_project_or_403(project_id=defect.project_id, current_user=current_user, db=db)
+
+def _require_repair_defect(allowed_roles: Optional[List[UserRole]] = None):
+    async def _dep(
+        defect_id: uuid.UUID,
+        db: AsyncSession = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+    ) -> G2Defect:
+        return await _authorize_repair_defect_id(
+            defect_id, db, current_user, allowed_roles=allowed_roles
+        )
+
+    return Depends(_dep)
+
+
+@router.post("/defects/{defect_id}/trigger", response_model=RepairJobResponse, status_code=status.HTTP_201_CREATED)
+async def trigger_defect_repair(
+    defect_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    defect: G2Defect = _require_repair_defect(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
+):
+    """
+    Triggers an Automated Program Repair job for a defect.
+    Evaluates safety eligibility, freezes repair context, and records a repair job.
+    """
+    # 1. Resolved & authorized via _require_repair_defect dependency
+    proj = await get_project_or_403(
+        project_id=defect.project_id,
+        current_user=current_user,
+        db=db,
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER],
+    )
 
     # 2. Check Eligibility & Target Location
     target_file = "app/service.py"
@@ -410,17 +442,10 @@ async def trigger_defect_repair(
 async def get_repair_job(
     job_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    job: G2RepairJob = require_owned_resource(G2RepairJob, "job_id"),
 ):
     """Fetches status and metrics for a specific repair job."""
-    res = await db.execute(select(G2RepairJob).where(G2RepairJob.id == job_id))
-    job = res.scalar_one_or_none()
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Repair job '{job_id}' not found.",
-        )
-    await get_project_or_403(project_id=job.project_id, current_user=current_user, db=db)
     return job
 
 
@@ -428,20 +453,13 @@ async def get_repair_job(
 async def list_defect_candidates(
     defect_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    defect: G2Defect = _require_repair_defect(),
 ):
     """Lists all candidate patches generated for a defect, ranked by score."""
-    defect = await _get_or_sync_defect(defect_id, db)
-    if not defect:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Defect '{defect_id}' not found.",
-        )
-    await get_project_or_403(project_id=defect.project_id, current_user=current_user, db=db)
-
     res_cands = await db.execute(
         select(G2RepairCandidate)
-        .where(G2RepairCandidate.defect_id == defect_id)
+        .where(G2RepairCandidate.defect_id == defect.id)
         .order_by(G2RepairCandidate.candidate_rank.asc())
     )
     return res_cands.scalars().all()
@@ -452,26 +470,17 @@ async def authorize_candidate_pr(
     candidate_id: uuid.UUID,
     body: AuthorizePRRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    candidate: G2RepairCandidate = require_owned_resource(
+        G2RepairCandidate,
+        "candidate_id",
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER],
+    ),
 ):
     """
     Formal Human Approval Gate:
     Authorizes a verified candidate patch and dispatches an autonomous GitHub Pull Request.
     """
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Administrators and Developers can authorize pull request generation."
-        )
-
-    res = await db.execute(select(G2RepairCandidate).where(G2RepairCandidate.id == candidate_id))
-    candidate = res.scalar_one_or_none()
-    if not candidate:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Repair candidate '{candidate_id}' not found.",
-        )
-
     res_defect = await db.execute(select(G2Defect).where(G2Defect.id == candidate.defect_id))
     defect = res_defect.scalar_one_or_none()
     if not defect:
@@ -479,8 +488,6 @@ async def authorize_candidate_pr(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Associated defect not found.",
         )
-
-    await get_project_or_403(project_id=defect.project_id, current_user=current_user, db=db)
 
     # Dispatch PR via dispatcher
     dispatcher = AutonomousPRDispatcher(
