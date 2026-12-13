@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.webhook_dedupe import is_duplicate_webhook_body
+from app.core.webhook_dedupe import is_webhook_body_seen, record_webhook_body
 from app.db.session import get_db
 from app.models.domain import Project, WebhookEventModel
 from engine.cicd.hmac_validator import HMACValidator
@@ -78,7 +78,7 @@ async def handle_github_webhook(
             "delivery_id": delivery_id,
         }
 
-    if await is_duplicate_webhook_body("github", raw_body):
+    if await is_webhook_body_seen("github", raw_body):
         return {
             "status": "DUPLICATE_IGNORED",
             "message": "Duplicate webhook payload body has already been processed.",
@@ -112,7 +112,12 @@ async def handle_github_webhook(
         processing_status="PROCESSED" if project else "IGNORED_UNMAPPED_REPO",
     )
     db.add(event_record)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    await record_webhook_body("github", raw_body)
 
     if not project:
         return {

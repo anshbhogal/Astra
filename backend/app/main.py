@@ -23,6 +23,8 @@ logger = logging.getLogger("astra")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(f"Starting {settings.PROJECT_NAME} v{settings.VERSION} [{settings.ENVIRONMENT}]")
+    for warning_msg in settings.get_startup_security_warnings():
+        logger.warning(warning_msg)
     yield
     logger.info(f"Shutting down {settings.PROJECT_NAME}")
 

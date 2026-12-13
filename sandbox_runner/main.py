@@ -6,10 +6,11 @@ Runs on an internal isolated Docker network; communicates with Docker daemon via
 """
 
 import hmac
+import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping, Optional
 import docker
 from docker.errors import DockerException, NotFound, APIError
 from fastapi import FastAPI, Header, HTTPException, status, Depends
@@ -23,8 +24,38 @@ app = FastAPI(
     description="Internal isolated execution service for untrusted test, repository, and mock server execution"
 )
 
+logger = logging.getLogger("astra.sandbox_runner")
+
 DEFAULT_SERVICE_TOKEN = "astra_sandbox_runner_internal_token_2026"
 SERVICE_TOKEN = os.environ.get("SANDBOX_SERVICE_TOKEN", DEFAULT_SERVICE_TOKEN)
+
+
+def _is_default_or_placeholder_token(token: Optional[str]) -> bool:
+    low = (token or "").strip().lower()
+    return (
+        not low
+        or low == DEFAULT_SERVICE_TOKEN
+        or "change_in_production" in low
+        or "dev_environment" in low
+    )
+
+
+def get_sandbox_startup_warnings(
+    env_mapping: Optional[Mapping[str, str]] = None,
+    token: Optional[str] = None,
+) -> List[str]:
+    warnings_list: List[str] = []
+    env_map = os.environ if env_mapping is None else env_mapping
+    if not (env_map.get("ENVIRONMENT") or "").strip():
+        warnings_list.append(
+            "SECURITY WARNING: ENVIRONMENT is unset in sandbox_runner; defaulting to 'development'."
+        )
+    tok = SERVICE_TOKEN if token is None else token
+    if _is_default_or_placeholder_token(tok):
+        warnings_list.append(
+            "SECURITY WARNING: sandbox_runner is using default/placeholder SANDBOX_SERVICE_TOKEN."
+        )
+    return warnings_list
 
 
 def validate_service_token_for_env(environment: str, token: Optional[str]) -> None:
@@ -32,19 +63,15 @@ def validate_service_token_for_env(environment: str, token: Optional[str]) -> No
     env = (environment or "development").strip().lower()
     if env in {"development", "dev", "test", "local"}:
         return
-    low = (token or "").strip().lower()
-    if (
-        not low
-        or low == DEFAULT_SERVICE_TOKEN
-        or "change_in_production" in low
-        or "dev_environment" in low
-    ):
+    if _is_default_or_placeholder_token(token):
         raise RuntimeError(
             "SANDBOX_SERVICE_TOKEN must be configured with a non-default secret in non-development environments."
         )
 
 
 validate_service_token_for_env(os.environ.get("ENVIRONMENT", "development"), SERVICE_TOKEN)
+for _warn in get_sandbox_startup_warnings():
+    logger.warning(_warn)
 
 
 def verify_service_token(x_sandbox_token: Optional[str] = Header(None, alias="X-Sandbox-Token")):

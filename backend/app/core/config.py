@@ -1,8 +1,36 @@
 import json
-from typing import List, Optional, Union
+import os
+from typing import List, Mapping, Optional, Union
 from urllib.parse import urlparse
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_DEV_DEFAULT_SECRETS = {
+    "JWT_SECRET": {
+        "super_secure_astra_jwt_secret_key_change_in_production_2026",
+        "super_secret_jwt_key_here_please_change",
+    },
+    "GITHUB_WEBHOOK_SECRET": {
+        "astra_secure_webhook_key_64chars_dev_environment_2026",
+        "astra_webhook_secret_key_2026",
+    },
+    "SANDBOX_SERVICE_TOKEN": {
+        "astra_sandbox_runner_internal_token_2026",
+    },
+    "DATABASE_URL_PASSWORD": {
+        "astra_secret_password",
+    },
+}
+
+
+def _is_unsafe_secret(val: Optional[str], defaults: set[str]) -> bool:
+    if not val or not val.strip():
+        return True
+    low = val.strip().lower()
+    if low in defaults:
+        return True
+    return "change_in_production" in low or "dev_environment" in low
 
 
 class Settings(BaseSettings):
@@ -58,6 +86,40 @@ class Settings(BaseSettings):
         description="Shared internal authentication token for sandbox_runner."
     )
 
+    def _find_default_secrets(self) -> List[str]:
+        flagged: List[str] = []
+        if _is_unsafe_secret(self.JWT_SECRET, _DEV_DEFAULT_SECRETS["JWT_SECRET"]):
+            flagged.append("JWT_SECRET")
+        if _is_unsafe_secret(self.GITHUB_WEBHOOK_SECRET, _DEV_DEFAULT_SECRETS["GITHUB_WEBHOOK_SECRET"]):
+            flagged.append("GITHUB_WEBHOOK_SECRET")
+        if _is_unsafe_secret(self.SANDBOX_SERVICE_TOKEN, _DEV_DEFAULT_SECRETS["SANDBOX_SERVICE_TOKEN"]):
+            flagged.append("SANDBOX_SERVICE_TOKEN")
+        parsed_db = urlparse(self.DATABASE_URL or "")
+        if parsed_db.password is not None and _is_unsafe_secret(
+            parsed_db.password, _DEV_DEFAULT_SECRETS["DATABASE_URL_PASSWORD"]
+        ):
+            flagged.append("DATABASE_URL password")
+        return flagged
+
+    def get_startup_security_warnings(
+        self, env_mapping: Optional[Mapping[str, str]] = None
+    ) -> List[str]:
+        """Return non-secret startup warnings whenever ENVIRONMENT is unset or default secrets remain."""
+        warnings_list: List[str] = []
+        env_map = os.environ if env_mapping is None else env_mapping
+        if not (env_map.get("ENVIRONMENT") or "").strip():
+            warnings_list.append(
+                "SECURITY WARNING: ENVIRONMENT is unset; defaulting to 'development'. Set ENVIRONMENT explicitly."
+            )
+        default_names = self._find_default_secrets()
+        if default_names:
+            warnings_list.append(
+                "SECURITY WARNING: Development default or placeholder secret(s) in use for: "
+                + ", ".join(default_names)
+                + ". Override before production use."
+            )
+        return warnings_list
+
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
         """Refuse to start outside dev/test/local when known dev defaults or placeholders remain."""
@@ -65,42 +127,11 @@ class Settings(BaseSettings):
         if env in {"development", "dev", "test", "local"}:
             return self
 
-        def _is_unsafe(val: Optional[str], defaults: set[str]) -> bool:
-            if not val or not val.strip():
-                return True
-            low = val.strip().lower()
-            if low in defaults:
-                return True
-            return "change_in_production" in low or "dev_environment" in low
-
-        if _is_unsafe(
-            self.JWT_SECRET,
-            {
-                "super_secure_astra_jwt_secret_key_change_in_production_2026",
-                "super_secret_jwt_key_here_please_change",
-            },
-        ):
-            raise ValueError("JWT_SECRET must be overridden with a non-default secret in non-development environments.")
-
-        if _is_unsafe(
-            self.GITHUB_WEBHOOK_SECRET,
-            {
-                "astra_secure_webhook_key_64chars_dev_environment_2026",
-                "astra_webhook_secret_key_2026",
-            },
-        ):
-            raise ValueError("GITHUB_WEBHOOK_SECRET must be overridden with a non-default secret in non-development environments.")
-
-        if _is_unsafe(
-            self.SANDBOX_SERVICE_TOKEN,
-            {"astra_sandbox_runner_internal_token_2026"},
-        ):
-            raise ValueError("SANDBOX_SERVICE_TOKEN must be overridden with a non-default token in non-development environments.")
-
-        parsed_db = urlparse(self.DATABASE_URL or "")
-        if parsed_db.password is not None and _is_unsafe(parsed_db.password, {"astra_secret_password"}):
-            raise ValueError("DATABASE_URL password must not use a development default in non-development environments.")
-
+        flagged = self._find_default_secrets()
+        if flagged:
+            raise ValueError(
+                f"{flagged[0]} must be overridden with a non-default secret in non-development environments."
+            )
         return self
 
     @field_validator("GITHUB_WEBHOOK_SECRET")

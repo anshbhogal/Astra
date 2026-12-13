@@ -128,3 +128,55 @@ async def test_webhook_requires_delivery_header_and_dedupes_body_hash(client: As
         )
         assert r_lru2.status_code == 202
         assert r_lru2.json()["status"] == "DUPLICATE_IGNORED"
+
+
+@pytest.mark.asyncio
+async def test_webhook_failed_processing_does_not_poison_retry(client: AsyncClient):
+    """If the first /webhooks/github delivery fails before commit, retrying the exact same body must succeed."""
+    import uuid
+    from unittest.mock import patch
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    payload = {
+        "action": "push",
+        "repository": {"full_name": "example/retry-repo", "clone_url": "https://github.com/example/retry-repo.git"},
+        "nonce": uuid.uuid4().hex,
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(settings.GITHUB_WEBHOOK_SECRET.encode("utf-8"), msg=raw_body, digestmod=hashlib.sha256).hexdigest()
+
+    real_commit = AsyncSession.commit
+    fail_once = True
+
+    async def flaky_commit(self):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("Simulated DB commit failure")
+        return await real_commit(self)
+
+    with patch.object(AsyncSession, "commit", flaky_commit):
+        with pytest.raises(RuntimeError, match="Simulated DB commit failure"):
+            await client.post(
+                "/api/v1/webhooks/github",
+                content=raw_body,
+                headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": f"retry-1-{uuid.uuid4().hex}", "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+            )
+
+    # Retry with exact same raw body must be processed, NOT dropped as DUPLICATE_IGNORED
+    r_retry = await client.post(
+        "/api/v1/webhooks/github",
+        content=raw_body,
+        headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": f"retry-2-{uuid.uuid4().hex}", "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+    assert r_retry.status_code == 202
+    assert r_retry.json()["status"] == "ACCEPTED"
+
+    # Subsequent replay after success IS ignored
+    r_dup = await client.post(
+        "/api/v1/webhooks/github",
+        content=raw_body,
+        headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": f"retry-3-{uuid.uuid4().hex}", "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+    assert r_dup.status_code == 202
+    assert r_dup.json()["status"] == "DUPLICATE_IGNORED"

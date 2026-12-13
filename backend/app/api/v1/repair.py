@@ -583,7 +583,7 @@ async def github_pr_merged_webhook(
     When GitHub merges an ASTRA auto-repair PR, validates cryptographic HMAC-SHA256 signature,
     post-merge CI, and transitions the canonical defect to VERIFIED and CLOSED.
     """
-    from app.core.webhook_dedupe import is_duplicate_webhook_body
+    from app.core.webhook_dedupe import is_webhook_body_seen, record_webhook_body
 
     raw_body = await request.body()
     secret = settings.GITHUB_WEBHOOK_SECRET
@@ -649,7 +649,7 @@ async def github_pr_merged_webhook(
             "pr_number": pr_number,
         }
 
-    if await is_duplicate_webhook_body("repair_pr_merged", raw_body):
+    if await is_webhook_body_seen("repair_pr_merged", raw_body):
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"PR #{pr_number} webhook payload has already been verified and processed.",
@@ -677,7 +677,12 @@ async def github_pr_merged_webhook(
             )
             db.add(history)
 
-        await db.commit()
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+        await record_webhook_body("repair_pr_merged", raw_body)
         return {
             "status": "verified_and_closed",
             "defect_id": str(pr_record.defect_id),

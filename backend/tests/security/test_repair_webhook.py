@@ -347,3 +347,51 @@ async def test_repair_webhook_requires_delivery_header_and_dedupes_body_hash(
         )
         assert r2.status_code == 200
         assert r2.json()["status"] == "DUPLICATE_IGNORED"
+
+
+@pytest.mark.asyncio
+async def test_repair_webhook_failed_processing_does_not_poison_retry(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """If the first pr-merged webhook fails mid-processing, retrying the same body must process cleanly."""
+    from unittest.mock import patch
+
+    pr_num = 9955
+    await _seed_repair_pr_fixture(db_session, pr_number=pr_num)
+    payload = {"pull_request": {"number": pr_num, "merged": True}, "nonce": uuid.uuid4().hex}
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = _compute_signature(raw_body, settings.GITHUB_WEBHOOK_SECRET)
+
+    real_commit = AsyncSession.commit
+    fail_once = True
+
+    async def flaky_commit(self):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("Simulated DB failure during pr-merged")
+        return await real_commit(self)
+
+    with patch.object(AsyncSession, "commit", flaky_commit):
+        with pytest.raises(RuntimeError, match="Simulated DB failure during pr-merged"):
+            await client.post(
+                "/api/v1/repair/webhooks/github/pr-merged",
+                content=raw_body,
+                headers={"X-Hub-Signature-256": sig, "X-GitHub-Delivery": f"rep-retry-1-{uuid.uuid4().hex}", "Content-Type": "application/json"},
+            )
+
+    r_retry = await client.post(
+        "/api/v1/repair/webhooks/github/pr-merged",
+        content=raw_body,
+        headers={"X-Hub-Signature-256": sig, "X-GitHub-Delivery": f"rep-retry-2-{uuid.uuid4().hex}", "Content-Type": "application/json"},
+    )
+    assert r_retry.status_code == 200
+    assert r_retry.json()["status"] == "verified_and_closed"
+
+    r_dup = await client.post(
+        "/api/v1/repair/webhooks/github/pr-merged",
+        content=raw_body,
+        headers={"X-Hub-Signature-256": sig, "X-GitHub-Delivery": f"rep-retry-3-{uuid.uuid4().hex}", "Content-Type": "application/json"},
+    )
+    assert r_dup.status_code == 200
+    assert r_dup.json()["status"] == "DUPLICATE_IGNORED"

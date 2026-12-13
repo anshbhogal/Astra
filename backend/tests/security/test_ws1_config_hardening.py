@@ -1,7 +1,11 @@
 """WS1 security tests: production config fail-fast, 500 handler hardening, and export auth."""
 
 import json
+import os
+import subprocess
+import sys
 import uuid
+import logging
 import pytest
 from httpx import AsyncClient
 from pydantic import ValidationError
@@ -134,3 +138,57 @@ async def test_report_export_rejects_query_token_and_accepts_bearer_header(
     )
     assert r_hdr.status_code == 200
     assert "<html>" in r_hdr.text
+
+
+def test_subprocess_startup_fails_in_production_with_default_secret():
+    """Real process import of app.main must abort when ENVIRONMENT=production and a default secret is used."""
+    env = os.environ.copy()
+    env["ENVIRONMENT"] = "production"
+    env["JWT_SECRET"] = "prod_jwt_key_with_high_entropy_32plus_chars_xyz987"
+    env["GITHUB_WEBHOOK_SECRET"] = "prod_webhook_secret_with_high_entropy_xyz987"
+    env["SANDBOX_SERVICE_TOKEN"] = "astra_sandbox_runner_internal_token_2026"
+    env["DATABASE_URL"] = "postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db"
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    assert "SANDBOX_SERVICE_TOKEN" in proc.stderr or "ValidationError" in proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_startup_logs_loud_warnings_when_env_unset_or_defaults_used(monkeypatch, caplog):
+    """Lifespan startup must log loud WARNINGs when ENVIRONMENT is unset or default secrets remain."""
+    from app.core.config import Settings
+    from app.main import app, lifespan
+
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    caplog.set_level(logging.WARNING)
+    async with lifespan(app):
+        pass
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    joined = "\n".join(warnings)
+    assert "ENVIRONMENT" in joined and "unset" in joined.lower()
+    assert "JWT_SECRET" in joined
+    assert "GITHUB_WEBHOOK_SECRET" in joined
+    assert "SANDBOX_SERVICE_TOKEN" in joined
+    assert "astra_secret_password" not in joined
+    assert "super_secure_astra" not in joined
+
+    # Clean production config logs zero default-secret / unset-env warnings
+    caplog.clear()
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    clean_prod = Settings(
+        ENVIRONMENT="production",
+        JWT_SECRET="prod_jwt_key_with_high_entropy_32plus_chars_xyz987",
+        GITHUB_WEBHOOK_SECRET="prod_webhook_secret_with_high_entropy_xyz987",
+        SANDBOX_SERVICE_TOKEN="prod_sandbox_token_with_high_entropy_xyz987",
+        DATABASE_URL="postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db",
+    )
+    assert clean_prod.get_startup_security_warnings({"ENVIRONMENT": "production"}) == []
+
