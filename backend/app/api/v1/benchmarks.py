@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.models.domain import User, UserRole, BenchmarkRunModel, BenchmarkBugResultModel
+from app.core.permissions import record_benchmark_run_owner, verify_benchmark_run_access
+from app.core.rbac import require_roles
 from app.core.security import get_current_user
 from app.services.analytics_service import AnalyticsService
 from benchmark_apps.catalog import BenchmarkBugCatalog
@@ -76,7 +78,7 @@ async def list_benchmark_bugs(
 @router.post("/run")
 async def trigger_benchmark_evaluation(
     req: TriggerBenchmarkRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
     db: AsyncSession = Depends(get_db),
 ):
     """Executes empirical ablation benchmark evaluation across target operational mode."""
@@ -114,8 +116,9 @@ async def trigger_benchmark_evaluation(
         seed=req.seed or 42
     )
 
-    # Persist run to PostgreSQL
+    # Persist run to PostgreSQL and record creator ownership
     saved_run = await AnalyticsService.save_benchmark_run(db, report)
+    await record_benchmark_run_owner(saved_run.id, current_user.id)
 
     return {
         "id": str(saved_run.id),
@@ -161,6 +164,7 @@ async def get_benchmark_run_details(
     db: AsyncSession = Depends(get_db),
 ):
     """Fetches comprehensive results and per-bug detection breakdown for a benchmark run."""
+    await verify_benchmark_run_access(run_id, current_user)
     run_res = await db.execute(select(BenchmarkRunModel).where(BenchmarkRunModel.id == run_id))
     run = run_res.scalar_one_or_none()
     if not run:
@@ -223,14 +227,25 @@ async def get_bug_detection_trace(
     if not bug:
         raise HTTPException(status_code=404, detail=f"Ground-truth bug '{bug_id}' not found in catalog.")
 
-    # Fetch latest result for this bug
-    res = await db.execute(
+    # Fetch latest execution result scoped to the caller's runs (or all for ADMIN)
+    latest_result = None
+    stmt = (
         select(BenchmarkBugResultModel)
         .where(BenchmarkBugResultModel.bug_id == bug_id)
         .order_by(BenchmarkBugResultModel.id.desc())
-        .limit(1)
     )
-    latest_result = res.scalar_one_or_none()
+    if current_user.role == UserRole.ADMIN:
+        res = await db.execute(stmt.limit(1))
+        latest_result = res.scalar_one_or_none()
+    else:
+        res = await db.execute(stmt.limit(20))
+        for candidate_res in res.scalars().all():
+            try:
+                await verify_benchmark_run_access(candidate_res.benchmark_run_id, current_user)
+                latest_result = candidate_res
+                break
+            except HTTPException:
+                continue
 
     return {
         "bug_id": bug.bug_id,
