@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from app.db.session import get_db
 from app.models.domain import User, UserRole, Project, ProjectMember, FailureAnalysisModel
+from app.core.permissions import require_project_access
 from app.core.security import get_current_user
 from app.core.rate_limit import limiter
 from app.services.project_service import get_project_by_id
@@ -318,13 +319,10 @@ async def save_file_content(
     project_id: uuid.UUID,
     payload: SaveFileRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
 ):
     """Save modifications to a code file (Developer & Admin only)."""
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Developers and Administrators can edit code files.")
-
-    project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
     file_path = safe_resolve(ws_dir, payload.path)
 
@@ -347,13 +345,10 @@ async def create_file_or_dir(
     project_id: uuid.UUID,
     payload: CreateNodeRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
 ):
     """Create a new file or directory in the workspace (Developer & Admin only)."""
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Developers and Administrators can create files.")
-
-    project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
     target_path = safe_resolve(ws_dir, payload.path)
 
@@ -377,13 +372,10 @@ async def delete_file_or_dir(
     project_id: uuid.UUID,
     path: str = Query(...),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
 ):
     """Delete a file or directory from the workspace (Developer & Admin only)."""
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Developers and Administrators can delete files.")
-
-    project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
     target_path = safe_resolve(ws_dir, path)
 
@@ -407,10 +399,10 @@ async def run_developer_tests(
     request: Request,
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Execute unit tests on the developer's working directory so they can test their bug fix."""
-    project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
 
     from engine.analyzer.function_extractor import FunctionExtractor
@@ -614,13 +606,10 @@ async def create_or_checkout_branch(
     project_id: uuid.UUID,
     payload: GitBranchRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
 ):
     """Create or switch to a branch (Developer & Admin only)."""
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Developers and Administrators can manage branches.")
-
-    project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
     repo = get_git_repo(ws_dir, project.default_branch)
 
@@ -651,13 +640,10 @@ async def commit_changes(
     project_id: uuid.UUID,
     payload: GitCommitRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
 ):
     """Commit changes to the workspace repository with authenticated author attribution (Developer & Admin only)."""
-    if current_user.role not in [UserRole.ADMIN, UserRole.DEVELOPER]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Developers and Administrators can commit changes.")
-
-    project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
     repo = get_git_repo(ws_dir, project.default_branch)
 
