@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.models.domain import User, UserRole, Project
+from app.models.domain import User, UserRole, Project, RegressionAnalysisModel
 from app.core.security import get_current_user
 from app.services.regression_service import RegressionService
 from app.tasks.regression_tasks import analyze_regression_impact_task
@@ -24,7 +24,7 @@ class AnalyzeRegressionRequest(BaseModel):
     async_mode: bool = Field(False, description="Whether to dispatch to Celery background task")
 
 
-from app.core.permissions import get_project_or_403
+from app.core.permissions import get_project_or_403, record_task_owner, require_owned_resource, require_project_access
 
 
 async def _verify_project_access(project_id: uuid.UUID, current_user: User, db: AsyncSession) -> Project:
@@ -37,10 +37,9 @@ async def analyze_regression_impact(
     request: AnalyzeRegressionRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Triggers AST impact analysis and selective regression partitioning for a commit comparison."""
-    await _verify_project_access(project_id, current_user, db)
-
     if request.async_mode:
         task = analyze_regression_impact_task.delay(
             project_id_str=str(project_id),
@@ -49,6 +48,7 @@ async def analyze_regression_impact(
             target_branch=request.target_branch or "main",
             diff_text=request.diff_text,
         )
+        await record_task_owner(task.id, owner_id=current_user.id, project_id=project_id)
         return {
             "status": "ACCEPTED",
             "message": "Regression analysis task dispatched to Celery background queue.",
@@ -84,6 +84,7 @@ async def get_regression_analysis_details(
     analysis_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _reg: RegressionAnalysisModel = require_owned_resource(RegressionAnalysisModel, "analysis_id"),
 ):
     """Fetches full breakdown of code changes, impacted endpoints, and selective tier partitioning for an analysis."""
     service = RegressionService(db)
