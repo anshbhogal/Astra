@@ -21,9 +21,10 @@ from app.schemas.execution import (
 )
 from app.services import execution_service
 from app.services.sandbox_server_service import SandboxServerService
+from app.core.permissions import require_owned_resource, require_project_access
 from app.core.security import get_current_user
 from app.core.rbac import require_roles
-from app.models.domain import User, UserRole, TestCase, Project
+from app.models.domain import Project, TestRun, TestSuite, User, UserRole
 
 router = APIRouter(prefix="", tags=["Test Execution Engine"])
 
@@ -33,7 +34,8 @@ async def generate_synthetic_test_suite(
     project_id: uuid.UUID,
     payload: Optional[TestSuiteGenerateRequest] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Generate a synthetic test suite from AST static analysis endpoints."""
     custom_name = payload.name if payload else None
@@ -66,7 +68,8 @@ async def dispatch_test_run(
     project_id: uuid.UUID,
     payload: TestRunCreateRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Dispatch an asynchronous test suite execution run."""
     test_run = await execution_service.trigger_test_run(
@@ -132,7 +135,10 @@ async def get_test_run_step_results(
 async def cancel_active_test_run(
     test_run_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    _run: TestRun = require_owned_resource(
+        TestRun, "test_run_id", allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]
+    ),
 ):
     """Trigger cooperative cancellation for a running test execution."""
     run = await execution_service.cancel_test_run(db, test_run_id, current_user)
@@ -143,9 +149,11 @@ async def cancel_active_test_run(
 async def list_suite_test_cases(
     suite_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _suite: TestSuite = require_owned_resource(TestSuite, "suite_id"),
 ):
     """Retrieve all test case specifications and assertions for a test suite."""
+    from app.models.domain import TestCase
     stmt = (
         select(TestCase)
         .where(TestCase.suite_id == suite_id)
@@ -186,15 +194,10 @@ async def start_sandbox_server(
     project_id: uuid.UUID,
     payload: SandboxStartRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Launch the application sandbox server on an allocated free port."""
-    await get_project_or_403(
-        project_id=project_id,
-        current_user=current_user,
-        db=db,
-        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]
-    )
     status_info = await SandboxServerService.start_server(
         db=db,
         project_id=project_id,
@@ -219,14 +222,9 @@ async def get_sandbox_server_status(
 async def stop_sandbox_server(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
+    current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Terminate and turn off the active sandbox server."""
-    await get_project_or_403(
-        project_id=project_id,
-        current_user=current_user,
-        db=db,
-        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]
-    )
     return await SandboxServerService.stop_server(str(project_id))
 
