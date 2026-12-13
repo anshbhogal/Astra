@@ -5,6 +5,7 @@ import hmac
 import json
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 
@@ -180,3 +181,66 @@ async def test_webhook_failed_processing_does_not_poison_retry(client: AsyncClie
     )
     assert r_dup.status_code == 202
     assert r_dup.json()["status"] == "DUPLICATE_IGNORED"
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivery_id_integrity_error_returns_duplicate_ignored(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """TTL must be 86400s and a unique-constraint IntegrityError on delivery_id insert must return DUPLICATE_IGNORED."""
+    import uuid
+    from unittest.mock import patch
+    from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
+    from app.core.webhook_dedupe import WEBHOOK_BODY_DEDUPE_TTL_SECONDS
+    from app.models.domain import WebhookEventModel
+
+    assert WEBHOOK_BODY_DEDUPE_TTL_SECONDS == 86400
+
+    deliv_id = f"race-deliv-{uuid.uuid4().hex}"
+    db_session.add(
+        WebhookEventModel(
+            provider="GITHUB",
+            delivery_id=deliv_id,
+            event_type="push",
+            signature_verified=True,
+            sender="octo",
+            payload_redacted={},
+            processing_status="PROCESSED",
+        )
+    )
+    await db_session.commit()
+
+    payload = {
+        "action": "push",
+        "repository": {"full_name": "example/race-repo", "clone_url": "https://github.com/example/race-repo.git"},
+        "nonce": uuid.uuid4().hex,
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(settings.GITHUB_WEBHOOK_SECRET.encode("utf-8"), msg=raw_body, digestmod=hashlib.sha256).hexdigest()
+
+    # Simulate a concurrent race where the pre-insert SELECT misses the row so INSERT hits Postgres uq_provider_delivery_id
+    orig_execute = _AsyncSession.execute
+
+    class _EmptyScalar:
+        def scalar_one_or_none(self):
+            return None
+
+    async def racing_execute(self, stmt, *args, **kwargs):
+        sql = str(stmt)
+        if "webhook_events" in sql and "delivery_id" in sql:
+            return _EmptyScalar()
+        return await orig_execute(self, stmt, *args, **kwargs)
+
+    with patch.object(_AsyncSession, "execute", racing_execute):
+        r = await client.post(
+            "/api/v1/webhooks/github",
+            content=raw_body,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-GitHub-Delivery": deliv_id,
+                "X-Hub-Signature-256": sig,
+                "Content-Type": "application/json",
+            },
+        )
+    assert r.status_code == 202
+    assert r.json()["status"] == "DUPLICATE_IGNORED"

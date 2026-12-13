@@ -4,7 +4,7 @@ from collections import OrderedDict
 import hashlib
 import time
 
-WEBHOOK_BODY_DEDUPE_TTL_SECONDS = 3600
+WEBHOOK_BODY_DEDUPE_TTL_SECONDS = 86400
 _WEBHOOK_BODY_LRU: "OrderedDict[str, float]" = OrderedDict()
 _WEBHOOK_BODY_LRU_MAX = 4096
 

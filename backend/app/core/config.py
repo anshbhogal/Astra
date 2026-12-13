@@ -1,6 +1,5 @@
 import json
-import os
-from typing import List, Mapping, Optional, Union
+from typing import List, Optional, Union
 from urllib.parse import urlparse
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -101,13 +100,10 @@ class Settings(BaseSettings):
             flagged.append("DATABASE_URL password")
         return flagged
 
-    def get_startup_security_warnings(
-        self, env_mapping: Optional[Mapping[str, str]] = None
-    ) -> List[str]:
+    def get_startup_security_warnings(self) -> List[str]:
         """Return non-secret startup warnings whenever ENVIRONMENT is unset or default secrets remain."""
         warnings_list: List[str] = []
-        env_map = os.environ if env_mapping is None else env_mapping
-        if not (env_map.get("ENVIRONMENT") or "").strip():
+        if "ENVIRONMENT" not in self.model_fields_set:
             warnings_list.append(
                 "SECURITY WARNING: ENVIRONMENT is unset; defaulting to 'development'. Set ENVIRONMENT explicitly."
             )
@@ -141,6 +137,19 @@ class Settings(BaseSettings):
                 "GITHUB_WEBHOOK_SECRET must be configured and cannot use the insecure default 'astra_webhook_secret_key_2026'."
             )
         return v
+
+    # Reverse Proxy Trust
+    TRUSTED_PROXY_IPS: str = Field(
+        default="127.0.0.1,172.28.0.10",
+        description="Comma-separated trusted proxy peer IPs for Uvicorn --forwarded-allow-ips (never '*').",
+    )
+
+    @field_validator("TRUSTED_PROXY_IPS")
+    def validate_trusted_proxy_ips(cls, v: str) -> str:
+        items = [item.strip() for item in (v or "").split(",") if item.strip()]
+        if not items or "*" in items:
+            raise ValueError("TRUSTED_PROXY_IPS must be explicit non-wildcard peer IPs (never '*').")
+        return ",".join(items)
 
     # CORS
     CORS_ORIGINS: List[str] = [

@@ -167,6 +167,7 @@ async def test_startup_logs_loud_warnings_when_env_unset_or_defaults_used(monkey
     from app.main import app, lifespan
 
     monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setattr("app.main.settings", Settings(_env_file=None))
     caplog.set_level(logging.WARNING)
     async with lifespan(app):
         pass
@@ -190,5 +191,22 @@ async def test_startup_logs_loud_warnings_when_env_unset_or_defaults_used(monkey
         SANDBOX_SERVICE_TOKEN="prod_sandbox_token_with_high_entropy_xyz987",
         DATABASE_URL="postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db",
     )
-    assert clean_prod.get_startup_security_warnings({"ENVIRONMENT": "production"}) == []
+    assert clean_prod.get_startup_security_warnings() == []
+
+
+def test_startup_warning_respects_dotenv_via_model_fields_set(monkeypatch, tmp_path):
+    """ENVIRONMENT defined in .env must not emit an unset-ENVIRONMENT warning even when absent from os.environ."""
+    from app.core.config import Settings
+
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+
+    s_unset = Settings(_env_file=None)
+    assert "ENVIRONMENT" not in s_unset.model_fields_set
+    assert any("ENVIRONMENT" in w and "unset" in w.lower() for w in s_unset.get_startup_security_warnings())
+
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text("ENVIRONMENT=development\n", encoding="utf-8")
+    s_from_env_file = Settings(_env_file=dotenv_path)
+    assert "ENVIRONMENT" in s_from_env_file.model_fields_set
+    assert not any("ENVIRONMENT" in w and "unset" in w.lower() for w in s_from_env_file.get_startup_security_warnings())
 

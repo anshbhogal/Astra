@@ -5,6 +5,7 @@ import uuid
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, Request, Header, HTTPException, status, Depends
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -85,7 +86,7 @@ async def handle_github_webhook(
             "delivery_id": delivery_id,
         }
 
-    # 4. Map external repository to ASTRA Project
+    # 5. Map external repository to ASTRA Project
     repo_info = payload.get("repository", {})
     repo_full_name = repo_info.get("full_name", "")
     clone_url = repo_info.get("clone_url", "")
@@ -100,7 +101,7 @@ async def handle_github_webhook(
 
     redacted_payload = _redact_payload(payload)
 
-    # 5. Persist WebhookEventModel Record
+    # 6. Persist WebhookEventModel Record
     event_record = WebhookEventModel(
         project_id=project.id if project else None,
         provider="GITHUB",
@@ -114,6 +115,17 @@ async def handle_github_webhook(
     db.add(event_record)
     try:
         await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        orig_msg = str(getattr(exc, "orig", exc)).lower()
+        pgcode = getattr(getattr(exc, "orig", None), "pgcode", None)
+        if pgcode == "23505" or "uq_provider_delivery_id" in orig_msg or "unique" in orig_msg:
+            return {
+                "status": "DUPLICATE_IGNORED",
+                "message": f"Webhook delivery '{delivery_id}' has already been processed.",
+                "delivery_id": delivery_id,
+            }
+        raise
     except Exception:
         await db.rollback()
         raise
@@ -126,7 +138,7 @@ async def handle_github_webhook(
             "delivery_id": delivery_id,
         }
 
-    # 6. Dispatch Celery Task Asynchronously
+    # 7. Dispatch Celery Task Asynchronously
     try:
         from app.tasks.cicd_tasks import process_github_webhook_task
         task = process_github_webhook_task.delay(str(event_record.id))

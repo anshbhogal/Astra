@@ -91,3 +91,77 @@ async def test_register_and_refresh_rate_limiting_and_malformed_bearer(client: A
     finally:
         limiter.reset()
         limiter.enabled = prev_enabled
+
+
+@pytest.mark.asyncio
+async def test_proxy_headers_trusted_vs_untrusted_peer_rate_limiting(db_session: AsyncSession):
+    """Untrusted peer X-Forwarded-For is ignored; trusted nginx peer X-Forwarded-For is used for rate-limit key."""
+    from httpx import ASGITransport, AsyncClient
+    from pydantic import ValidationError
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    from app.core.config import Settings, settings
+    from app.main import app
+
+    assert hasattr(settings, "TRUSTED_PROXY_IPS")
+    assert "*" not in settings.TRUSTED_PROXY_IPS
+    with pytest.raises(ValidationError):
+        Settings(TRUSTED_PROXY_IPS="*")
+
+    proxy_app = ProxyHeadersMiddleware(app, trusted_hosts=settings.TRUSTED_PROXY_IPS)
+
+    def _peer_wrapped(peer_ip: str):
+        async def _asgi(scope, receive, send):
+            scope = dict(scope)
+            scope["client"] = (peer_ip, 54321)
+            await proxy_app(scope, receive, send)
+        return _asgi
+
+    prev_enabled = limiter.enabled
+    limiter.enabled = True
+    limiter.reset()
+    try:
+        login_payload = {"email": "proxy_rl_user@example.com", "password": "WrongPassword123!"}
+
+        # 1. Untrusted peer tries spoofing different X-Forwarded-For values -> ignored; 6th hits 429
+        async with AsyncClient(transport=ASGITransport(app=_peer_wrapped("203.0.113.50")), base_url="http://test") as c_untrusted:
+            for i in range(5):
+                r = await c_untrusted.post(
+                    "/api/v1/auth/login",
+                    json=login_payload,
+                    headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+                )
+                assert r.status_code == 401
+            r6 = await c_untrusted.post(
+                "/api/v1/auth/login",
+                json=login_payload,
+                headers={"X-Forwarded-For": "198.51.100.99"},
+            )
+            assert r6.status_code == 429
+
+        limiter.reset()
+        # 2. Trusted nginx peer (172.28.0.10) forwards distinct client IPs -> separate buckets
+        async with AsyncClient(transport=ASGITransport(app=_peer_wrapped("172.28.0.10")), base_url="http://test") as c_trusted:
+            for _ in range(5):
+                r = await c_trusted.post(
+                    "/api/v1/auth/login",
+                    json=login_payload,
+                    headers={"X-Forwarded-For": "198.51.100.10"},
+                )
+                assert r.status_code == 401
+            r_blocked = await c_trusted.post(
+                "/api/v1/auth/login",
+                json=login_payload,
+                headers={"X-Forwarded-For": "198.51.100.10"},
+            )
+            assert r_blocked.status_code == 429
+
+            # Second end-client behind same trusted proxy still has its own quota
+            r_other_client = await c_trusted.post(
+                "/api/v1/auth/login",
+                json=login_payload,
+                headers={"X-Forwarded-For": "198.51.100.11"},
+            )
+            assert r_other_client.status_code == 401
+    finally:
+        limiter.reset()
+        limiter.enabled = prev_enabled

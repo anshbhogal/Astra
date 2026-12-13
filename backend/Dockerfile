@@ -36,5 +36,5 @@ USER appuser
 # Expose port 8000
 EXPOSE 8000
 
-# Default entrypoint starts Uvicorn server
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Default entrypoint starts Uvicorn server behind trusted reverse-proxy peers
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,172.28.0.10"]

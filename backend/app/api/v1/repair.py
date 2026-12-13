@@ -602,7 +602,7 @@ async def github_pr_merged_webhook(
             detail="Missing required X-GitHub-Delivery header.",
         )
 
-    # 2. JSON Decoding & Malformed Payload Handling
+    # 3. JSON Decoding & Malformed Payload Handling
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception:
@@ -641,7 +641,7 @@ async def github_pr_merged_webhook(
     if not pr_record:
         return {"status": "ignored", "message": f"No ASTRA repair PR matching #{pr_number}"}
 
-    # 3. Idempotency Check: Gracefully handle duplicate/replay deliveries (state + body sha256)
+    # 4. Idempotency Check: Gracefully handle duplicate/replay deliveries (state + body sha256)
     if pr_record.pr_status == "MERGED" and pr_record.post_merge_verified:
         return {
             "status": "DUPLICATE_IGNORED",
