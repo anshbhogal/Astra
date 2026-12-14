@@ -217,6 +217,31 @@
 - **Targeted Security & APR Suite (`astra_backend`):** `tests/security/test_sandbox_runtime.py` (11 live runtime checks including APR runner RO overlay/JUnit out and mock loopback bind), `test_containerized_sandbox_lifecycle.py`, `test_sandbox_isolation.py`, `engine/tests/test_automated_program_repair.py`: `118 passed, 3 skipped, 2 warnings in 74.76s` (the 3 skipped are existing `test_sandbox_isolation.py` unit checks requiring `docker` Python SDK inside `astra_backend`).
 - **Full Docker Suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):** `451 passed, 3 skipped, 3 xfailed, 20 warnings in 336.00s (0:05:36)`.
 
+---
+
+## WS3c — Pinned Host Git, Post-Command Integrity, Extended AST, Strict Errors & Proxy Narrowing
+
+**Date:** 2026-12-14  
+**Commits:** `7baa311`..`487b939` (`WS3c: finalize sandbox_runner test_sandbox_startup verification` on `main`)
+
+### 1. Implemented Changes
+- **(1) Pinned Host Git (`engine/repair/sandbox_executor.py`, `backend/app/api/v1/repair.py`):** Every worktree git invocation resolves `trusted_worktree_gitdir` strictly inside `<repo>/.git/worktrees` before executing untrusted tests and invokes `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never --git-dir=<trusted> --work-tree=<wt>` with clean env (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`).
+- **(2) Post-Command Worktree & Conftest Integrity (`engine/repair/regression_gate.py`, `engine/repair/sandbox_executor.py`):** Re-runs `get_changed_files()` after base, patched, and each regression run (`== []` on base, `== [target_file]` after patching); fails loudly when protected test/config files exceed `MAX_RO_OVERLAYS = 64`; skips symlinks/FIFOs (`is_file()`) and caps `conftest.py` size (`1 MiB`) in `_hash_conftest_files`.
+- **(3) Defense-in-Depth AST (`engine/repair/patch_validator.py`):** Blocks `.write_text`/`.write_bytes`/`.write`/`.writelines`/`.touch`/`.mkdir`/`.symlink_to`, `os.open`/`fdopen`/`mkfifo`/`link`/`symlink`/`makedirs`/`truncate`, `io`/`atexit`/`threading`, `sys.argv`/`stdout`/`stderr`, and string literals containing `/junit_out`, `/workspace`, `/proc`, `/dev`, or `.xml`. *(Defense in depth; trusted JUnit results channel remains a residual risk.)*
+- **(4) `SandboxClient` Errors & Caller Audit (`sandbox_runner/main.py`, `sandbox_client.py`, `code_editor.py`, `analyzer_service.py`, `execution.py`):** Added `infrastructure_error: bool = False` on `SandboxExecutionResponse`/`SandboxResult`; raises `SandboxRequestError` on 4xx and `SandboxUnavailableError` on 5xx/connect/`infrastructure_error`; `code_editor` raises HTTP `503`/`502` instead of returning `"FAILED"`.
+- **(5) Defect Node ID Derivation (`backend/app/api/v1/repair.py`):** Derives and validates failing pytest `nodeid` from linked `FailureAnalysisModel`/`TestResult`/`TestCase`/`G2DefectOccurrence`/`G2TestResult`, runs `python -m pytest <nodeid>` as `defect_test_cmd` and `python -m pytest` as `regression_test_cmds`, and fails clearly when no `nodeid` exists.
+- **(6) Socket Proxy Digest & Hardening (`docker-compose.yml`, `sandbox_runner/main.py`, `sandbox_runner/test_sandbox_startup.py`):** Pinned `tecnativa/docker-socket-proxy@sha256:411fc62cb99f22a1f50d65d8afee6d8c45de5924fa716d1897bcadb5b8bbe19f`; narrowed `IMAGES=0` (preventing `POST /images/create` pull under `POST=1`, verified live `403` for `exec/start`, `volumes`, `networks`, `images`); gated `/execute/containers` to non-production (`404` in production).
+- **(7) Skipped Docker-SDK Cleanup & Mock Network Decision:** Deleted 3 raw Docker-SDK tests in `test_sandbox_isolation.py` superseded by runner-backed `test_sandbox_runtime.py`; renamed `test_runtime_execute_network_none_blocks_internal_services_and_egress`; added strict `xfail` `test_runtime_mock_network_egress_isolation_known_gap`.
+
+### 2. Verification
+- **`astra_sandbox_runner` (`pytest /app/test_sandbox_startup.py -v`):** `5 passed, 1 warning in 0.35s` (includes live proxy `403` assertions).
+- **Full Docker Suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):** `484 passed, 4 xfailed, 22 warnings in 262.57s (0:04:22)` (**0 skipped, 0 failed**).
+
+### 3. Mock-Network Accepted Conditions & Future Follow-Ups
+- **Accepted mock-network conditions:** (1) zero user code executes inside mock containers (static `/app/mock_template.py` only); (2) repeat live mock-network isolation & egress probe on a Linux Docker host during **WS7**; (3) allowlist `host.docker.internal` strictly as an **exact-match** SSRF allowlist host in **WS4** (never `startswith`).
+- **F-21 (WS4):** Replace global `settings.GITHUB_WEBHOOK_SECRET` with per-project Fernet-encrypted secrets at `/webhooks/github/{project_id}` (and repair webhook) behind `ALLOW_GLOBAL_WEBHOOK_SECRET`, with Alembic migration + `body_sha256` persistence.
+- **WS6:** Add a Redis circuit breaker in `get_redis_client`.
+
 ## Future Follow-Ups (WS4 & WS6)
 - **F-21 (WS4):** Replace global `settings.GITHUB_WEBHOOK_SECRET` with per-project webhook secrets (plus small Alembic migration) to prevent cross-tenant forged webhook delivery.
 - **WS6:** Add a Redis circuit breaker in `get_redis_client` alongside persisting `body_sha256` on `WebhookEventModel`.
