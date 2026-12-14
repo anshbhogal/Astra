@@ -24,13 +24,13 @@ def _require_live_runner():
         pytest.skip("sandbox_runner unreachable")
 
 
-def test_runtime_network_isolation_blocks_internal_services():
-    """WS3b (3.5): Execute container (network_mode=none) cannot resolve/connect to postgres, redis, backend, sandbox_runner, or socket proxy."""
+def test_runtime_execute_network_none_blocks_internal_services_and_egress():
+    """WS3c (7): Execute containers (network_mode=none) block DNS/TCP to postgres, redis, backend, sandbox_runner, docker_socket_proxy AND external internet egress."""
     _require_live_runner()
     client = SandboxClient(runner_url=RUNNER_URL, service_token=SERVICE_TOKEN)
     script = (
         "import socket\n"
-        "targets = [('postgres', 5432), ('redis', 6379), ('backend', 8000), ('sandbox_runner', 8001), ('docker_socket_proxy', 2375)]\n"
+        "targets = [('postgres', 5432), ('redis', 6379), ('backend', 8000), ('sandbox_runner', 8001), ('docker_socket_proxy', 2375), ('8.8.8.8', 53), ('1.1.1.1', 53)]\n"
         "for host, port in targets:\n"
         "    try:\n"
         "        socket.create_connection((host, port), timeout=1.0).close()\n"
@@ -41,8 +41,31 @@ def test_runtime_network_isolation_blocks_internal_services():
     res = client.execute(command=["python", "-c", script], timeout_seconds=15)
     assert res.exit_code == 0, res.stderr
     assert "CONNECTED:" not in res.stdout
-    for h in ("postgres", "redis", "backend", "sandbox_runner", "docker_socket_proxy"):
+    for h in ("postgres", "redis", "backend", "sandbox_runner", "docker_socket_proxy", "8.8.8.8", "1.1.1.1"):
         assert f"BLOCKED:{h}:" in res.stdout
+
+
+def test_docker_compose_socket_proxy_pinned_by_digest_and_no_images_pull():
+    """WS3c (6): docker_socket_proxy must be pinned by @sha256 digest with IMAGES=0, EXEC=0, VOLUMES=0, NETWORKS=0."""
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    text = compose_path.read_text(encoding="utf-8")
+    assert "tecnativa/docker-socket-proxy@sha256:" in text
+    assert "IMAGES=0" in text
+    assert "EXEC=0" in text
+    assert "VOLUMES=0" in text
+    assert "NETWORKS=0" in text
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Mock network astra_sandbox_net cannot set internal:true with -p 127.0.0.1 host port publishing on Docker Desktop WSL2; mock containers execute static mock_template.py only.",
+)
+def test_runtime_mock_network_egress_isolation_known_gap():
+    """WS3c (7): Explicit strict xfail documenting that astra_sandbox_net is not internal:true (egress allowed; static template only)."""
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    text = compose_path.read_text(encoding="utf-8")
+    section = text.split("astra_sandbox_net:", 1)[1].split("volumes:", 1)[0]
+    assert "internal: true" in section
 
 
 def test_runtime_container_env_has_no_backend_secrets():
