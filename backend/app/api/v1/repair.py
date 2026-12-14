@@ -13,11 +13,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
+from slowapi.util import get_remote_address
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.rate_limit import limiter
 from app.db.session import get_db
 from app.core.security import get_current_user
 from app.models.domain import FailureAnalysisModel, TestCase, TestResult, User, UserRole, Project
@@ -250,6 +252,7 @@ async def _get_or_sync_defect(defect_id: uuid.UUID, db: AsyncSession) -> Optiona
         status="NEW",
         fingerprint=fa.fingerprint,
         source="AUTOMATED_ANALYSIS",
+        defect_test_origin=getattr(fa, "defect_test_origin", "USER") or "USER",
         actor_type="SYSTEM",
         created_at=utc_now(),
         updated_at=utc_now(),
@@ -859,18 +862,19 @@ async def _process_repair_pr_merged_webhook(
 
 
 @router.post("/webhooks/github/{project_id}/pr-merged", status_code=status.HTTP_200_OK)
+@limiter.limit("60/minute", key_func=get_remote_address)
 async def project_github_pr_merged_webhook(
-    project_id: uuid.UUID,
+    project_id: str,
     request: Request,
     x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
     x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
     db: AsyncSession = Depends(get_db),
 ):
     """Per-project closed-loop post-merge repair verification webhook."""
-    from app.core.webhook_crypto import verify_project_webhook_request
+    from app.core import webhook_crypto
 
-    raw_body = await request.body()
-    project = await verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
+    raw_body = await webhook_crypto.read_bounded_webhook_body(request)
+    project = await webhook_crypto.verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
     return await _process_repair_pr_merged_webhook(
         raw_body=raw_body,
         x_github_delivery=x_github_delivery,
@@ -893,7 +897,9 @@ async def github_pr_merged_webhook(
             detail="Invalid webhook signature.",
         )
 
-    raw_body = await request.body()
+    from app.core.webhook_crypto import read_bounded_webhook_body
+
+    raw_body = await read_bounded_webhook_body(request)
     secret = settings.GITHUB_WEBHOOK_SECRET
 
     if not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):

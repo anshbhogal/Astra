@@ -147,6 +147,10 @@ class Project(Base):
         "ProjectMember", back_populates="project", cascade="all, delete-orphan"
     )
 
+    @property
+    def webhook_secret_configured(self) -> bool:
+        return bool(self.webhook_secret_encrypted)
+
 
 class ProjectMember(Base):
     __tablename__ = "project_members"
@@ -599,6 +603,7 @@ class FailureAnalysisModel(Base):
     classification_confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
     attribution_confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
     root_cause_confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
+    defect_test_origin: Mapped[str] = mapped_column(String(20), default="USER", server_default="USER", nullable=False)
     status: Mapped[str] = mapped_column(String(50), default="OPEN", nullable=False)
     assigned_to_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True

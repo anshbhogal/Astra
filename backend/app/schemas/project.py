@@ -71,6 +71,7 @@ class ProjectResponse(BaseModel):
     owner_id: uuid.UUID
     owner: Optional[UserResponse] = None
     members: Optional[List[ProjectMemberResponse]] = None
+    webhook_secret_configured: bool = False
     created_at: datetime
     updated_at: datetime
 

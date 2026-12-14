@@ -9,7 +9,7 @@ from typing import List, Optional, Dict, Any
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from app.models.domain import FailureAnalysisModel, DefectClusterModel, TestResult, TestCase, TestOutcome
+from app.models.domain import FailureAnalysisModel, DefectClusterModel, TestResult, TestCase, TestOutcome, TestSuite
 from engine.analysis.root_cause_analyzer import RootCauseAnalyzer
 from engine.analysis.fingerprint import FingerprintEngine
 from engine.analysis.models import FailureAnalysis, DefectCluster
@@ -31,10 +31,11 @@ class FailureAnalysisService:
     ) -> List[FailureAnalysisModel]:
         """Analyzes all failed TestResults for a run and persists FailureAnalysisModel records."""
         
-        # 1. Fetch failed TestResults joined with TestCase specification
+        # 1. Fetch failed TestResults joined with TestCase (+ TestSuite) specification
         stmt = (
-            select(TestResult, TestCase)
+            select(TestResult, TestCase, TestSuite)
             .join(TestCase, TestResult.test_case_id == TestCase.id)
+            .outerjoin(TestSuite, TestCase.suite_id == TestSuite.id)
             .where(
                 TestResult.test_run_id == run_id,
                 TestResult.outcome.in_([TestOutcome.FAIL, TestOutcome.ERROR, TestOutcome.TIMEOUT])
@@ -46,7 +47,7 @@ class FailureAnalysisService:
         analyses_to_db: List[FailureAnalysisModel] = []
         domain_analyses: List[FailureAnalysis] = []
 
-        for tr, tc in pairs:
+        for tr, tc, ts in pairs:
             spec = tc.specification or {}
             exp_status = spec.get("expected_status", 200)
             exp_body = spec.get("expected_body")
@@ -90,6 +91,25 @@ class FailureAnalysisService:
                     domain_analysis.failing_line = non_test_fl.line_number
                     domain_analysis.failing_function = non_test_fl.function_name
 
+            nodeid_str = str(
+                (tc.specification or {}).get("nodeid")
+                or (tr.request_data or {}).get("nodeid")
+                or ""
+            ).replace("\\", "/")
+            if tr.method == "UNIT":
+                is_generated = (
+                    "tests/generated/" in nodeid_str
+                    or nodeid_str.startswith("tests/generated/")
+                    or "test_unit_astra.py" in nodeid_str
+                )
+                defect_test_origin = "GENERATED" if is_generated else "USER"
+            else:
+                defect_test_origin = (
+                    "GENERATED"
+                    if (ts is not None and (ts.analysis_id is not None or bool(ts.is_immutable)))
+                    else "USER"
+                )
+
             db_model = FailureAnalysisModel(
                 project_id=project_id,
                 run_id=run_id,
@@ -114,6 +134,7 @@ class FailureAnalysisService:
                 classification_confidence=domain_analysis.classification_confidence,
                 attribution_confidence=domain_analysis.attribution_confidence,
                 root_cause_confidence=domain_analysis.root_cause_confidence,
+                defect_test_origin=defect_test_origin,
             )
             self.db.add(db_model)
             await self.db.flush()
@@ -135,6 +156,7 @@ class FailureAnalysisService:
                 status="NEW",
                 fingerprint=db_model.fingerprint,
                 source="AUTOMATED_ANALYSIS",
+                defect_test_origin=defect_test_origin,
                 actor_type="SYSTEM",
             )
             self.db.add(g2_def)

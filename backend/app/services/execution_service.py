@@ -107,24 +107,28 @@ async def trigger_test_run(
     project_id: uuid.UUID,
     suite_id: uuid.UUID,
     target_base_url: str,
-    environment_type: str,
     health_check_path: str,
     current_user: User
 ) -> TestRun:
+    from app.core.config import settings
+
     project = await get_project_by_id(db, project_id, current_user)
 
     stmt_suite = select(TestSuite).where(TestSuite.id == suite_id, TestSuite.project_id == project.id)
     suite = (await db.execute(stmt_suite)).scalar_one_or_none()
     if not suite:
         raise HTTPException(
-            status_code=status.HTTP_444_NOT_FOUND if False else status.HTTP_404_NOT_FOUND,
+            status_code=status.HTTP_404_NOT_FOUND,
             detail="Test Suite not found for this project."
         )
 
+    server_env_type = EnvironmentType(settings.TEST_RUN_ENVIRONMENT_TYPE)
     env_config = TargetEnvironmentConfig(
         base_url=target_base_url,
-        environment_type=EnvironmentType(environment_type) if environment_type in ["LOCAL_SANDBOX", "EXTERNAL"] else EnvironmentType.LOCAL_SANDBOX,
-        health_check_path=health_check_path or "/health"
+        environment_type=server_env_type,
+        allowed_networks=list(settings.TEST_RUN_ALLOWED_NETWORKS),
+        health_check_path=health_check_path or "/health",
+        verify_ssl=(server_env_type == EnvironmentType.EXTERNAL),
     )
 
     test_run = TestRun(

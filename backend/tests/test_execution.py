@@ -58,13 +58,12 @@ async def test_full_execution_engine_flow(client: AsyncClient, dev_headers: dict
     assert suites_list_res.status_code == 200
     assert suites_list_res.json()["total"] >= 1
 
-    # 5. Dispatch test run
+    # 5. Dispatch test run (server enforces EXTERNAL environment_type; callers supply target_base_url only)
     run_res = await client.post(
         f"/api/v1/projects/{project_id}/test-runs",
         json={
             "suite_id": suite_id,
-            "target_base_url": "http://localhost:8000",
-            "environment_type": "LOCAL_SANDBOX",
+            "target_base_url": "https://example.com",
             "health_check_path": "/health"
         },
         headers=dev_headers

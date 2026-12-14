@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from enum import Enum
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from app.models.domain import TestRunStatus, TestOutcome, TestType
 
 
@@ -34,10 +34,19 @@ class TestSuiteListResponse(BaseModel):
 
 
 class TestRunCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     suite_id: uuid.UUID
-    target_base_url: Optional[str] = Field("http://localhost:8000", description="Target application base URL")
-    environment_type: Optional[str] = Field("LOCAL_SANDBOX", description="LOCAL_SANDBOX or EXTERNAL")
+    target_base_url: Optional[str] = Field("https://example.com", description="Target application base URL")
+    environment_type: Optional[str] = Field(None, description="Disallowed override; server enforces EXTERNAL")
     health_check_path: Optional[str] = Field("/health", description="Pre-flight liveness check endpoint")
+
+    @field_validator("environment_type")
+    @classmethod
+    def _reject_environment_override(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            raise ValueError("environment_type is controlled by server configuration (EXTERNAL only).")
+        return None
 
 
 class TestResultResponse(BaseModel):

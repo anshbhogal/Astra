@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,6 +83,40 @@ def repository_matches_project(payload: Dict[str, Any], project: Project) -> boo
     return bool(parsed_urls) and all(slug == proj_slug for slug in parsed_urls)
 
 
+WEBHOOK_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB hard cap prior to HMAC verification
+
+
+async def read_bounded_webhook_body(
+    request: Request,
+    max_bytes: int = WEBHOOK_MAX_BODY_BYTES,
+) -> bytes:
+    """Read raw webhook request body up to max_bytes, raising HTTP 413 before HMAC computation."""
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            if int(raw_len) > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Webhook payload exceeds 5 MB limit.",
+                )
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Webhook payload exceeds 5 MB limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def verify_project_webhook_request(
     project_id_str_or_uuid: Any,
     raw_body: bytes,
@@ -91,16 +125,28 @@ async def verify_project_webhook_request(
 ) -> Project:
     """
     Look up non-deleted project and verify HMAC-SHA256 using that project's decrypted secret FIRST.
-    Always returns identical HTTP 401 for unknown project, unconfigured secret, or bad signature.
+    Always returns identical HTTP 401 for malformed project_id, unknown project, unconfigured secret, or bad signature.
     """
+    import uuid as _uuid
+
     auth_err = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid webhook signature.",
     )
+    try:
+        parsed_project_id = (
+            project_id_str_or_uuid
+            if isinstance(project_id_str_or_uuid, _uuid.UUID)
+            else _uuid.UUID(str(project_id_str_or_uuid).strip())
+        )
+    except (ValueError, AttributeError, TypeError):
+        HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, "unused_dummy_key")
+        raise auth_err
+
     proj = (
         await db.execute(
             select(Project).where(
-                Project.id == project_id_str_or_uuid,
+                Project.id == parsed_project_id,
                 Project.is_deleted == False,
             )
         )

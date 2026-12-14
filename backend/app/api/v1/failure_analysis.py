@@ -206,6 +206,7 @@ async def get_defect_detail(
                 classification_confidence=1.0,
                 attribution_confidence=1.0,
                 root_cause_confidence=1.0,
+                defect_test_origin=getattr(g2, "defect_test_origin", "USER") or "USER",
                 created_at=g2.created_at or datetime.now(timezone.utc),
             )
 

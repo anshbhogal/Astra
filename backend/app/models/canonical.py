@@ -580,6 +580,7 @@ class G2Defect(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     source: Mapped[str] = mapped_column(String(30), default="MANUAL", nullable=False)
+    defect_test_origin: Mapped[str] = mapped_column(String(20), default="USER", server_default="USER", nullable=False)
     external_issue_tracker: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     external_issue_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     external_issue_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)

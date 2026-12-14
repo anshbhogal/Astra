@@ -1,5 +1,4 @@
 import asyncio
-import git
 import mimetypes
 import os
 import re
@@ -270,24 +269,49 @@ def safe_resolve(base_dir: Path, rel_path: str) -> Path:
     return resolved
 
 
-def get_git_repo(ws_dir: Path, default_branch: str = "main") -> git.Repo:
-    try:
-        repo = git.Repo(ws_dir)
-    except (git.exc.InvalidGitRepositoryError, git.exc.NoSuchPathError):
-        repo = git.Repo.init(ws_dir, initial_branch=default_branch)
-        with repo.config_writer() as config:
-            if not config.has_section("user"):
-                config.add_section("user")
-            config.set_value("user", "name", "ASTRA Developer")
-            config.set_value("user", "email", "dev@astra.local")
-        
-        entries = [e for e in ws_dir.iterdir() if e.name != ".git"]
-        if entries:
-            repo.git.add(A=True)
-            if repo.is_dirty() or repo.untracked_files:
-                author = git.Actor("ASTRA Developer", "dev@astra.local")
-                repo.index.commit("Initial repository scaffold", author=author, committer=author)
-    return repo
+def _ensure_git_repo(ws_dir: Path, default_branch: str = "main") -> None:
+    """Initialize and stage a scratch workspace safely using scrubbed _run_safe_git (never GitPython)."""
+    probe = _run_safe_git(ws_dir, "rev-parse", "--is-inside-work-tree", check=False)
+    if probe.returncode == 0 and probe.stdout.strip() == "true":
+        return
+
+    init_res = _run_safe_git(ws_dir, "init", "-b", default_branch, check=False)
+    if init_res.returncode != 0:
+        _run_safe_git(ws_dir, "init")
+        _run_safe_git(ws_dir, "checkout", "-B", default_branch, check=False)
+    _run_safe_git(ws_dir, "config", "--local", "user.name", "ASTRA Developer", check=False)
+    _run_safe_git(ws_dir, "config", "--local", "user.email", "dev@astra.local", check=False)
+
+    entries = [e for e in ws_dir.iterdir() if e.name != ".git"]
+    if entries:
+        _run_safe_git(ws_dir, "add", "-A")
+        st = _run_safe_git(ws_dir, "status", "--porcelain", check=False)
+        if (st.stdout or "").strip():
+            _run_safe_git(
+                ws_dir,
+                "-c", "user.name=ASTRA Developer",
+                "-c", "user.email=dev@astra.local",
+                "commit", "-m", "Initial repository scaffold",
+                "--author=ASTRA Developer <dev@astra.local>",
+            )
+
+
+def _git_current_branch(ws_dir: Path, fallback: str = "HEAD") -> str:
+    res = _run_safe_git(ws_dir, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+    branch = (res.stdout or "").strip() if res.returncode == 0 else ""
+    if not branch or branch == "HEAD":
+        sym = _run_safe_git(ws_dir, "symbolic-ref", "--short", "HEAD", check=False)
+        if sym.returncode == 0 and (sym.stdout or "").strip():
+            return sym.stdout.strip()
+        return fallback
+    return branch
+
+
+def _git_local_branches(ws_dir: Path) -> List[str]:
+    res = _run_safe_git(ws_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads", check=False)
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
 
 
 def ensure_workspace(project: Project) -> Path:
@@ -300,7 +324,7 @@ def ensure_workspace(project: Project) -> Path:
 
     for c in candidates:
         if c.exists() and any(c.iterdir()):
-            get_git_repo(c, project.default_branch)
+            _ensure_git_repo(c, project.default_branch)
             return c
 
     # Clone or scaffold
@@ -310,7 +334,7 @@ def ensure_workspace(project: Project) -> Path:
         from engine.analyzer.repo_cloner import GitRepoCloner
         cloner = GitRepoCloner()
         cloner.clone(project.repository_url, scratch_dir, branch=project.default_branch)
-        get_git_repo(scratch_dir, project.default_branch)
+        _ensure_git_repo(scratch_dir, project.default_branch)
         return scratch_dir
     except Exception:
         # If clone fails (e.g. offline dummy git URL), create standard scaffold
@@ -339,7 +363,7 @@ def ensure_workspace(project: Project) -> Path:
                 '    return len(user_token) >= 10\n',
                 encoding="utf-8"
             )
-        get_git_repo(scratch_dir, project.default_branch)
+        _ensure_git_repo(scratch_dir, project.default_branch)
         return scratch_dir
 
 
@@ -633,6 +657,7 @@ async def get_editor_defects(
             "failing_file": d.failing_file,
             "failing_line": d.failing_line,
             "error_message": d.error_message,
+            "defect_test_origin": getattr(d, "defect_test_origin", "USER") or "USER",
         }
         for d in defects
     ]
@@ -647,21 +672,24 @@ async def get_git_status(
     """Retrieve git status of the project workspace."""
     project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
-    repo = get_git_repo(ws_dir, project.default_branch)
+    _ensure_git_repo(ws_dir, project.default_branch)
 
-    try:
-        current_branch = repo.active_branch.name
-    except TypeError:
-        current_branch = "HEAD"
-
-    # Changed files compared to index
-    modified = [item.a_path for item in repo.index.diff(None)]
-    # Staged files compared to HEAD
-    try:
-        staged = [item.a_path for item in repo.index.diff("HEAD")]
-    except Exception:
-        staged = []
-    untracked = list(repo.untracked_files)
+    current_branch = _git_current_branch(ws_dir, fallback="HEAD")
+    porcelain = _run_safe_git(ws_dir, "status", "--porcelain=v1", check=False).stdout or ""
+    modified: List[str] = []
+    staged: List[str] = []
+    untracked: List[str] = []
+    for line in porcelain.splitlines():
+        if len(line) < 4:
+            continue
+        x, y, rel = line[0], line[1], line[3:].strip()
+        if x == "?" and y == "?":
+            untracked.append(rel)
+        else:
+            if x not in (" ", "?"):
+                staged.append(rel)
+            if y not in (" ", "?"):
+                modified.append(rel)
 
     is_clean = not bool(modified or staged or untracked)
 
@@ -684,7 +712,7 @@ async def get_git_diff(
     """Retrieve unified git diff for working tree or specific file."""
     project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
-    repo = get_git_repo(ws_dir, project.default_branch)
+    _ensure_git_repo(ws_dir, project.default_branch)
 
     files_changed: List[str] = []
     diff_text = ""
@@ -698,8 +726,8 @@ async def get_git_diff(
                 files_changed = [rel_path]
         else:
             diff_text = _run_safe_git(ws_dir, "diff", "HEAD").stdout
-            diff_index = repo.index.diff(None)
-            files_changed = [d.a_path for d in diff_index]
+            names_out = _run_safe_git(ws_dir, "diff", "--name-only", check=False).stdout or ""
+            files_changed = [ln.strip() for ln in names_out.splitlines() if ln.strip()]
     except Exception:
         diff_text = _run_safe_git(ws_dir, "diff", check=False).stdout
 
@@ -715,14 +743,10 @@ async def list_git_branches(
     """List all local git branches in the workspace."""
     project = await get_project_by_id(db, project_id, current_user)
     ws_dir = ensure_workspace(project)
-    repo = get_git_repo(ws_dir, project.default_branch)
+    _ensure_git_repo(ws_dir, project.default_branch)
 
-    try:
-        current_branch = repo.active_branch.name
-    except TypeError:
-        current_branch = "HEAD"
-
-    branches = [h.name for h in repo.heads]
+    current_branch = _git_current_branch(ws_dir, fallback="HEAD")
+    branches = _git_local_branches(ws_dir)
     if not branches and current_branch:
         branches = [current_branch]
 
@@ -739,12 +763,12 @@ async def create_or_checkout_branch(
 ):
     """Create or switch to a branch (Developer & Admin only)."""
     ws_dir = ensure_workspace(project)
-    repo = get_git_repo(ws_dir, project.default_branch)
+    _ensure_git_repo(ws_dir, project.default_branch)
 
     branch_name = _validate_git_branch(ws_dir, payload.branch_name)
 
     try:
-        existing_heads = [h.name for h in repo.heads]
+        existing_heads = _git_local_branches(ws_dir)
         if branch_name in existing_heads:
             _run_safe_git(ws_dir, "checkout", branch_name, "--")
         else:
@@ -757,12 +781,8 @@ async def create_or_checkout_branch(
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Failed to switch/create branch: {exc}")
 
-    try:
-        current_branch = repo.active_branch.name
-    except TypeError:
-        current_branch = branch_name
-
-    branches = [h.name for h in repo.heads]
+    current_branch = _git_current_branch(ws_dir, fallback=branch_name)
+    branches = _git_local_branches(ws_dir)
     return GitBranchResponse(current_branch=current_branch, branches=branches)
 
 
@@ -776,7 +796,7 @@ async def commit_changes(
 ):
     """Commit changes to the workspace repository with authenticated author attribution (Developer & Admin only)."""
     ws_dir = ensure_workspace(project)
-    repo = get_git_repo(ws_dir, project.default_branch)
+    _ensure_git_repo(ws_dir, project.default_branch)
 
     if payload.files:
         for f in payload.files:
@@ -786,38 +806,36 @@ async def commit_changes(
     else:
         _run_safe_git(ws_dir, "add", "-A")
 
-    if not repo.is_dirty() and not repo.untracked_files:
-        try:
-            if not repo.index.diff("HEAD"):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No changes to commit (working tree clean).")
-        except Exception:
-            pass
+    st = _run_safe_git(ws_dir, "status", "--porcelain=v1", check=False)
+    if not (st.stdout or "").strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No changes to commit (working tree clean).")
 
-    author = git.Actor(
-        current_user.full_name or "ASTRA Developer",
-        current_user.email or "dev@astra.local"
-    )
+    author_name = current_user.full_name or "ASTRA Developer"
+    author_email = current_user.email or "dev@astra.local"
 
     try:
-        commit = repo.index.commit(
-            payload.message,
-            author=author,
-            committer=author
+        _run_safe_git(
+            ws_dir,
+            "-c", f"user.name={author_name}",
+            "-c", f"user.email={author_email}",
+            "commit",
+            "-m", payload.message,
+            f"--author={author_name} <{author_email}>",
         )
+        commit_sha = _run_safe_git(ws_dir, "rev-parse", "HEAD").stdout.strip()
+        changed_out = _run_safe_git(ws_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", check=False).stdout or ""
+        files_changed = len([ln for ln in changed_out.splitlines() if ln.strip()])
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Git commit failed: {exc}")
 
-    try:
-        current_branch = repo.active_branch.name
-    except TypeError:
-        current_branch = "HEAD"
+    current_branch = _git_current_branch(ws_dir, fallback="HEAD")
 
     return GitCommitResponse(
-        commit_sha=commit.hexsha,
+        commit_sha=commit_sha,
         branch=current_branch,
-        message=commit.message.strip(),
-        author_name=author.name,
-        author_email=author.email,
-        committed_at=datetime.fromtimestamp(commit.committed_date, timezone.utc).isoformat(),
-        files_changed=len(commit.stats.files)
+        message=payload.message.strip(),
+        author_name=author_name,
+        author_email=author_email,
+        committed_at=datetime.now(timezone.utc).isoformat(),
+        files_changed=files_changed,
     )

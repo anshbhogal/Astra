@@ -12,7 +12,7 @@ from app.models.domain import (
 from sqlalchemy import select
 
 from engine.models.test_spec import TestSpecification
-from engine.models.target_env import TargetEnvironmentConfig
+from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
 from engine.executor.health_checker import HealthChecker
 from engine.executor.httpx_runner import HTTPXTestRunner
 
@@ -50,7 +50,7 @@ async def execute_test_run_pipeline(test_run_id_str: str) -> None:
                 import socket
                 from urllib.parse import urlparse
 
-                if os.path.exists("/.dockerenv") or os.environ.get("CELERY_BROKER_URL"):
+                if env_config.environment_type == EnvironmentType.LOCAL_SANDBOX and (os.path.exists("/.dockerenv") or os.environ.get("CELERY_BROKER_URL")):
                     parsed_url = urlparse(env_config.base_url)
                     hostname = parsed_url.hostname or ""
                     if hostname in ["localhost", "127.0.0.1"]:

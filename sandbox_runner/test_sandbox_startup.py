@@ -172,3 +172,57 @@ def test_apr_scratch_reaper_removes_entries_older_than_30_minutes(tmp_path, monk
     assert reaped == 1
     assert not old_job.exists()
     assert fresh_job.exists()
+
+
+def test_cleanup_apr_scratch_blocks_traversal_absolute_symlinks_and_sibling_access(tmp_path, monkeypatch):
+    """WS4b (6): Cleanup endpoint rejects ../, absolute paths, symlink escapes, and never touches sibling job dirs."""
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+
+    try:
+        from sandbox_runner import main as runner_main
+    except ImportError:
+        import main as runner_main
+
+    scratch = tmp_path / "scratch"
+    apr_dir = scratch / "apr"
+    apr_dir.mkdir(parents=True)
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("secret", encoding="utf-8")
+
+    sibling = apr_dir / "job_b"
+    sibling.mkdir()
+    (sibling / "keep.txt").write_text("sibling_data", encoding="utf-8")
+
+    job_a = apr_dir / "job_a"
+    job_a.mkdir()
+    (job_a / "work.py").write_text("x = 1", encoding="utf-8")
+
+    sym_job = apr_dir / "sym_job"
+    sym_job.symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(runner_main, "SANDBOX_SCRATCH_ROOT", str(scratch))
+    tc = TestClient(runner_main.app)
+    hdrs = {"X-Sandbox-Token": runner_main.SERVICE_TOKEN}
+
+    # 1. Traversal (../) and absolute paths rejected via HTTP & direct invocation
+    for bad_id in ("..", "../job_b", "..%2Fjob_b", "/etc/passwd", "job_a/../../job_b"):
+        with pytest.raises(HTTPException) as exc_info:
+            runner_main.cleanup_apr_scratch_dir(bad_id)
+        assert exc_info.value.status_code == 400
+        http_r = tc.post(f"/execute/scratch/{bad_id}/cleanup", headers=hdrs)
+        assert http_r.status_code in (400, 404), f"Expected 400/404 for {bad_id}, got {http_r.status_code}"
+
+    # 2. Symlinked job dir unlinks ONLY the symlink; outside target directory untouched
+    r_sym = tc.post("/execute/scratch/sym_job/cleanup", headers=hdrs)
+    assert r_sym.status_code == 200
+    assert not sym_job.exists() and not sym_job.is_symlink()
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "secret"
+
+    # 3. Cleaning job_a removes job_a while leaving sibling job_b completely untouched
+    r_a = tc.post("/execute/scratch/job_a/cleanup", headers=hdrs)
+    assert r_a.status_code == 200
+    assert not job_a.exists()
+    assert (sibling / "keep.txt").read_text(encoding="utf-8") == "sibling_data"
+

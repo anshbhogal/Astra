@@ -220,6 +220,7 @@ class GitRepoCloner:
         cmd = [
             "git",
             "-c", "protocol.ext.allow=never",
+            "-c", "http.followRedirects=false",
             "-c", "core.hooksPath=/dev/null",
             "-c", "core.fsmonitor=false",
             "-c", "core.symlinks=false",

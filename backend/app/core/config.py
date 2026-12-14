@@ -205,6 +205,23 @@ class Settings(BaseSettings):
             raise ValueError("TRUSTED_PROXY_IPS must be explicit non-wildcard peer IPs (never '*').")
         return ",".join(items)
 
+    # Server-controlled Target Environment Policy for User Test Runs (WS4b)
+    TEST_RUN_ENVIRONMENT_TYPE: str = Field(
+        default="EXTERNAL",
+        description="Server-enforced environment mode for user-triggered API test runs (EXTERNAL only).",
+    )
+    TEST_RUN_ALLOWED_NETWORKS: List[str] = Field(
+        default_factory=list,
+        description="Server-controlled SSRF network allowlist for user-triggered test runs.",
+    )
+
+    @field_validator("TEST_RUN_ENVIRONMENT_TYPE")
+    def validate_test_run_env_type(cls, v: str) -> str:
+        val = (v or "").strip().upper()
+        if val != "EXTERNAL":
+            raise ValueError("TEST_RUN_ENVIRONMENT_TYPE must be 'EXTERNAL' for user-triggered test runs.")
+        return val
+
     # CORS
     CORS_ORIGINS: List[str] = [
         "http://localhost:3000",

@@ -79,6 +79,7 @@ class FailureAnalysisResponse(BaseModel):
     classification_confidence: float
     attribution_confidence: float
     root_cause_confidence: float
+    defect_test_origin: str = "USER"
     created_at: Union[datetime, str]
 
     model_config = ConfigDict(from_attributes=True)

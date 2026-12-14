@@ -22,16 +22,15 @@ class HTTPXTestRunner:
         url = f"{config.base_url.rstrip('/')}{target_path}"
 
         # 1. SSRF Security Check & Single-Lookup IP Pinning (anti-DNS-rebinding)
+        # In-memory ASGI bypass is keyed strictly on an injected ASGITransport object, never on URL text.
         is_in_memory_asgi = (
             custom_client is not None
             and isinstance(getattr(custom_client, "_transport", None), httpx.ASGITransport)
-            and config.environment_type.value == "LOCAL_SANDBOX"
-            and (urlparse(url).hostname or "").lower() == "testserver"
         )
         if is_in_memory_asgi:
-            orig_host = "testserver"
+            orig_host = (urlparse(url).hostname or "asgi-inmemory")
             pinned_url = url
-            host_header = urlparse(url).netloc or "testserver"
+            host_header = urlparse(url).netloc or orig_host
         else:
             try:
                 orig_host, resolved_ips = SSRFProtector.resolve_and_validate(url, config)
@@ -71,7 +70,11 @@ class HTTPXTestRunner:
 
         try:
             try:
-                extensions = {"sni_hostname": orig_host} if pinned_url.lower().startswith("https://") else None
+                extensions = (
+                    {"sni_hostname": orig_host}
+                    if (not is_in_memory_asgi and pinned_url.lower().startswith("https://"))
+                    else None
+                )
                 res = await client_ctx.request(
                     method=spec.method,
                     url=pinned_url,

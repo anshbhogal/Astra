@@ -6,12 +6,15 @@ import uuid
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from slowapi.util import get_remote_address
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import webhook_crypto
 from app.core.config import settings
-from app.core.webhook_crypto import repository_matches_project, verify_project_webhook_request
+from app.core.rate_limit import limiter
+from app.core.webhook_crypto import read_bounded_webhook_body, repository_matches_project
 from app.core.webhook_dedupe import is_webhook_body_seen, record_webhook_body
 from app.db.session import get_db
 from app.models.domain import Project, WebhookEventModel
@@ -176,17 +179,18 @@ async def _process_github_webhook_payload(
 
 
 @router.post("/webhooks/github/{project_id}", status_code=status.HTTP_202_ACCEPTED)
+@limiter.limit("60/minute", key_func=get_remote_address)
 async def handle_project_github_webhook(
-    project_id: uuid.UUID,
+    project_id: str,
     request: Request,
     x_github_event: Optional[str] = Header(None, alias="X-GitHub-Event"),
     x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
     x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Per-project GitHub webhook verifying project-scoped Fernet secret before payload parsing."""
-    raw_body = await request.body()
-    project = await verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
+    """Per-project GitHub webhook verifying body size cap and project-scoped Fernet secret before payload parsing."""
+    raw_body = await read_bounded_webhook_body(request)
+    project = await webhook_crypto.verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
     return await _process_github_webhook_payload(
         raw_body=raw_body,
         x_github_event=x_github_event,
@@ -211,7 +215,7 @@ async def handle_github_webhook(
             detail="Invalid webhook signature.",
         )
 
-    raw_body = await request.body()
+    raw_body = await read_bounded_webhook_body(request)
     secret = settings.GITHUB_WEBHOOK_SECRET
 
     if not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):
