@@ -407,7 +407,7 @@ async def run_developer_tests(
 
     from engine.analyzer.function_extractor import FunctionExtractor
     from engine.execution.unit_test_executor import UnitTestExecutor
-    from engine.execution.sandbox_client import SandboxUnavailableError
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
     import time
 
     start_time = time.time()
@@ -463,15 +463,17 @@ async def run_developer_tests(
             duration_ms=duration_ms
         )
     except SandboxUnavailableError as exc:
-        duration_ms = round((time.time() - start_time) * 1000, 2)
-        return TestRunResultResponse(
-            status="FAILED",
-            total_tests=0,
-            passed_tests=0,
-            failed_tests=0,
-            output=f"Sandbox runner unavailable: {exc}",
-            duration_ms=duration_ms
-        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Sandbox runner unavailable: {exc}",
+        ) from exc
+    except SandboxRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Sandbox runner rejected execution request: {exc}",
+        ) from exc
+    except HTTPException:
+        raise
     except asyncio.TimeoutError:
         duration_ms = round((time.time() - start_time) * 1000, 2)
         return TestRunResultResponse(
