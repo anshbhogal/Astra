@@ -218,7 +218,7 @@ async def run_project_unit_tests(
 
     from engine.analyzer.function_extractor import FunctionExtractor
     from engine.execution.unit_test_executor import UnitTestExecutor
-    from engine.execution.sandbox_client import SandboxUnavailableError
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
 
     contracts = FunctionExtractor.extract_from_directory(repo_dir)
     if not contracts:
@@ -230,7 +230,7 @@ async def run_project_unit_tests(
     analysis = await get_latest_project_analysis(db, project_id, current_user)
     try:
         exec_result = UnitTestExecutor.execute_for_repo(repo_dir, contracts)
-    except SandboxUnavailableError as exc:
+    except (SandboxUnavailableError, SandboxRequestError) as exc:
         from app.models.domain import TestSuite, TestRun, TestRunStatus, utc_now
 
         stmt_suite = select(TestSuite).where(
@@ -268,7 +268,7 @@ async def run_project_unit_tests(
         db.add(failed_run)
         await db.commit()
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE if isinstance(exc, SandboxUnavailableError) else status.HTTP_502_BAD_GATEWAY,
             detail=f"Sandbox runner unavailable: {exc}",
         ) from exc
 
