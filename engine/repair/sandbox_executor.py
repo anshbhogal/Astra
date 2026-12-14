@@ -23,10 +23,11 @@ try:
 except ImportError:
     resource = None
 
-from engine.execution.sandbox_client import SandboxClient, SandboxUnavailableError
+from engine.execution.sandbox_client import SandboxClient, SandboxRequestError, SandboxUnavailableError
 from engine.repair.patch_validator import PatchValidator
 
 logger = logging.getLogger("astra.apr.sandbox_executor")
+MAX_RO_OVERLAYS = 64
 
 
 @dataclass
@@ -71,6 +72,40 @@ class SandboxExecutor:
         self.branch_name: Optional[str] = None
         self.is_git_worktree: bool = False
         self.uses_runner: bool = False
+        self.trusted_repo_gitdir: Optional[str] = None
+        self.trusted_worktree_gitdir: Optional[str] = None
+
+    @staticmethod
+    def _git_clean_env() -> Dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null" if os.name != "nt" else os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+
+    @staticmethod
+    def _git_base_flags() -> List[str]:
+        return [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
+        ]
+
+    def _worktree_git_cmd(self, *args: str) -> List[str]:
+        if not self.trusted_worktree_gitdir or not self.worktree_dir:
+            raise RuntimeError("Trusted APR worktree gitdir is not initialized.")
+        return [
+            *self._git_base_flags(),
+            f"--git-dir={self.trusted_worktree_gitdir}",
+            f"--work-tree={self.worktree_dir}",
+            *args,
+        ]
 
     @staticmethod
     def _unsafe_local_allowed() -> bool:
@@ -166,30 +201,66 @@ class SandboxExecutor:
             os.makedirs(self.junit_out_dir, exist_ok=True)
             self.uses_runner = False
 
-        # Try git worktree add via exec (no shell)
+        # Resolve trusted repository gitdir and create worktree via pinned git flags (no shell)
+        self.trusted_repo_gitdir = None
+        self.trusted_worktree_gitdir = None
+        repo_dot_git = Path(self.repo_path).resolve() / ".git"
+        if repo_dot_git.is_dir():
+            self.trusted_repo_gitdir = str(repo_dot_git)
+
+        too_many_protected_err: Optional[RuntimeError] = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "git",
+            if not self.trusted_repo_gitdir:
+                probe = await asyncio.create_subprocess_exec(
+                    *self._git_base_flags(),
+                    "-C",
+                    self.repo_path,
+                    "rev-parse",
+                    "--git-dir",
+                    env=self._git_clean_env(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                p_out, _ = await probe.communicate()
+                if probe.returncode == 0 and p_out.decode("utf-8", errors="replace").strip():
+                    raw_gd = Path(p_out.decode("utf-8", errors="replace").strip())
+                    self.trusted_repo_gitdir = str(raw_gd if raw_gd.is_absolute() else (Path(self.repo_path) / raw_gd).resolve())
+
+            wt_cmd = [*self._git_base_flags()]
+            if self.trusted_repo_gitdir:
+                wt_cmd.append(f"--git-dir={self.trusted_repo_gitdir}")
+            wt_cmd.extend([
                 "worktree",
                 "add",
                 "-b",
                 self.branch_name,
                 self.worktree_dir,
                 self.base_commit_sha or "HEAD",
+            ])
+            proc = await asyncio.create_subprocess_exec(
+                *wt_cmd,
                 cwd=self.repo_path,
+                env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             await proc.communicate()
-            if proc.returncode == 0:
+            if proc.returncode == 0 and self.trusted_repo_gitdir:
+                wt_dot_git = Path(self.worktree_dir) / ".git"
+                gitdir_line = wt_dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if not gitdir_line.startswith("gitdir:"):
+                    raise RuntimeError("Invalid worktree .git pointer created.")
+                wt_gd = Path(gitdir_line.split(":", 1)[1].strip())
+                resolved_wt_gd = (wt_gd if wt_gd.is_absolute() else (Path(self.worktree_dir) / wt_gd)).resolve()
+                trusted_worktrees_root = (Path(self.trusted_repo_gitdir).resolve() / "worktrees")
+                if not resolved_wt_gd.is_relative_to(trusted_worktrees_root):
+                    raise RuntimeError("Worktree gitdir escaped trusted repository .git/worktrees.")
+                self.trusted_worktree_gitdir = str(resolved_wt_gd)
                 self.is_git_worktree = True
+
                 cfg_proc = await asyncio.create_subprocess_exec(
-                    "git",
-                    "-C",
-                    self.worktree_dir,
-                    "config",
-                    "core.filemode",
-                    "false",
+                    *self._worktree_git_cmd("config", "core.filemode", "false"),
+                    env=self._git_clean_env(),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
@@ -198,9 +269,15 @@ class SandboxExecutor:
             else:
                 shutil.rmtree(self.worktree_dir, ignore_errors=True)
                 shutil.copytree(self.repo_path, self.worktree_dir, ignore=shutil.ignore_patterns(".git"))
+        except RuntimeError as exc:
+            too_many_protected_err = exc
         except Exception:
             if not os.path.exists(self.worktree_dir):
                 shutil.copytree(self.repo_path, self.worktree_dir, ignore=shutil.ignore_patterns(".git"))
+
+        if too_many_protected_err is not None:
+            await self.__aexit__(RuntimeError, too_many_protected_err, None)
+            raise too_many_protected_err
 
         return self
 
@@ -209,13 +286,8 @@ class SandboxExecutor:
         if not self.worktree_dir or not self.base_tests_dir or not self.is_git_worktree:
             return
         proc_ls = await asyncio.create_subprocess_exec(
-            "git",
-            "-C",
-            self.worktree_dir,
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "HEAD",
+            *self._worktree_git_cmd("ls-tree", "-r", "--name-only", "HEAD"),
+            env=self._git_clean_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -228,6 +300,10 @@ class SandboxExecutor:
             for ln in ls_out.decode("utf-8", errors="replace").splitlines()
             if ln.strip() and self._is_test_or_config_path(ln.strip())
         ]
+        if len(protected) > MAX_RO_OVERLAYS:
+            raise RuntimeError(
+                f"Repository contains {len(protected)} protected test/config files exceeding MAX_RO_OVERLAYS={MAX_RO_OVERLAYS}; failing loudly."
+            )
         overlays: List[str] = []
         for rel in protected:
             src = Path(self.worktree_dir) / rel
@@ -236,7 +312,7 @@ class SandboxExecutor:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 overlays.append(rel)
-        self.ro_overlays = overlays[:64]
+        self.ro_overlays = overlays
 
     async def apply_patch(self, target_rel_path: str, diff_text: str) -> Tuple[bool, str]:
         """
@@ -280,16 +356,12 @@ class SandboxExecutor:
 
     async def get_changed_files(self) -> Tuple[bool, List[str]]:
         """Return (is_valid_git_repo, sorted list of changed/untracked paths relative to worktree)."""
-        if not self.worktree_dir or not self.is_git_worktree:
+        if not self.worktree_dir or not self.is_git_worktree or not self.trusted_worktree_gitdir:
             return False, []
         try:
             proc_diff = await asyncio.create_subprocess_exec(
-                "git",
-                "-C",
-                self.worktree_dir,
-                "diff",
-                "--name-only",
-                "HEAD",
+                *self._worktree_git_cmd("diff", "--name-only", "HEAD"),
+                env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -298,12 +370,9 @@ class SandboxExecutor:
                 return False, []
 
             proc_untracked = await asyncio.create_subprocess_exec(
-                "git",
-                "-C",
-                self.worktree_dir,
-                "ls-files",
-                "--others",
-                "--exclude-standard",
+                *self._worktree_git_cmd("ls-files", "--others", "--exclude-standard"),
+                cwd=self.worktree_dir,
+                env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -324,17 +393,12 @@ class SandboxExecutor:
 
     async def restore_base_test_and_config_files(self) -> Tuple[bool, str]:
         """Restore test and pytest/build config files from base commit and remove added test/config files."""
-        if not self.worktree_dir or not self.is_git_worktree:
+        if not self.worktree_dir or not self.is_git_worktree or not self.trusted_worktree_gitdir:
             return False, "Sandbox is not backed by an isolated git worktree."
         try:
             proc_ls = await asyncio.create_subprocess_exec(
-                "git",
-                "-C",
-                self.worktree_dir,
-                "ls-tree",
-                "-r",
-                "--name-only",
-                "HEAD",
+                *self._worktree_git_cmd("ls-tree", "-r", "--name-only", "HEAD"),
+                env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -346,13 +410,8 @@ class SandboxExecutor:
             protected = [f for f in base_files if self._is_test_or_config_path(f)]
             if protected:
                 proc_co = await asyncio.create_subprocess_exec(
-                    "git",
-                    "-C",
-                    self.worktree_dir,
-                    "checkout",
-                    "HEAD",
-                    "--",
-                    *protected,
+                    *self._worktree_git_cmd("checkout", "HEAD", "--", *protected),
+                    env=self._git_clean_env(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -471,7 +530,7 @@ class SandboxExecutor:
                     duration_ms=sb_res.duration_ms,
                     timed_out=sb_res.timed_out,
                 )
-            except SandboxUnavailableError:
+            except (SandboxUnavailableError, SandboxRequestError):
                 if not self._unsafe_local_allowed():
                     raise
                 logger.warning(
@@ -552,13 +611,14 @@ class SandboxExecutor:
         """Cleans up worktree, git branch, and APR scratch workspace."""
         if self.worktree_dir and os.path.exists(self.worktree_dir):
             try:
+                rm_cmd = [*self._git_base_flags()]
+                if self.trusted_repo_gitdir:
+                    rm_cmd.append(f"--git-dir={self.trusted_repo_gitdir}")
+                rm_cmd.extend(["worktree", "remove", "--force", self.worktree_dir])
                 proc = await asyncio.create_subprocess_exec(
-                    "git",
-                    "worktree",
-                    "remove",
-                    "--force",
-                    self.worktree_dir,
+                    *rm_cmd,
                     cwd=self.repo_path,
+                    env=self._git_clean_env(),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
@@ -568,12 +628,14 @@ class SandboxExecutor:
 
             if self.branch_name:
                 try:
+                    br_cmd = [*self._git_base_flags()]
+                    if self.trusted_repo_gitdir:
+                        br_cmd.append(f"--git-dir={self.trusted_repo_gitdir}")
+                    br_cmd.extend(["branch", "-D", self.branch_name])
                     proc_br = await asyncio.create_subprocess_exec(
-                        "git",
-                        "branch",
-                        "-D",
-                        self.branch_name,
+                        *br_cmd,
                         cwd=self.repo_path,
+                        env=self._git_clean_env(),
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
