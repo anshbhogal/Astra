@@ -197,13 +197,19 @@ async def start_sandbox_server(
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Launch the application sandbox server on an allocated free port."""
-    status_info = await SandboxServerService.start_server(
-        db=db,
-        project_id=project_id,
-        port=payload.port,
-        mode=payload.mode.value if hasattr(payload.mode, "value") else str(payload.mode)
-    )
-    return status_info
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+    try:
+        status_info = await SandboxServerService.start_server(
+            db=db,
+            project_id=project_id,
+            port=payload.port,
+            mode=payload.mode.value if hasattr(payload.mode, "value") else str(payload.mode)
+        )
+        return status_info
+    except SandboxRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except SandboxUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @router.get("/projects/{project_id}/sandbox/status")
