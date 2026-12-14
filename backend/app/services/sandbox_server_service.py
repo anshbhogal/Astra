@@ -142,10 +142,10 @@ class SandboxServerService:
                 "path": ep.path,
                 "method": ep.method,
                 "function_name": ep.function_name,
-                "parameters": ep.parameters,
-                "summary": f"{ep.method} {ep.path}",
+                "parameters": (ep.parameters or [])[:50] if isinstance(ep.parameters, list) else [],
+                "summary": f"{ep.method} {ep.path}"[:256],
             }
-            for ep in endpoints
+            for ep in endpoints[:200]
         ]
 
         # 4. Validate project_name strictly and pass structured endpoint data only (zero code generation)

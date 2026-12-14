@@ -218,6 +218,7 @@ async def run_project_unit_tests(
 
     from engine.analyzer.function_extractor import FunctionExtractor
     from engine.execution.unit_test_executor import UnitTestExecutor
+    from engine.execution.sandbox_client import SandboxUnavailableError
 
     contracts = FunctionExtractor.extract_from_directory(repo_dir)
     if not contracts:
@@ -226,10 +227,52 @@ async def run_project_unit_tests(
             detail="No callable functions discovered in this repository for unit testing."
         )
 
-    exec_result = UnitTestExecutor.execute_for_repo(repo_dir, contracts)
+    analysis = await get_latest_project_analysis(db, project_id, current_user)
+    try:
+        exec_result = UnitTestExecutor.execute_for_repo(repo_dir, contracts)
+    except SandboxUnavailableError as exc:
+        from app.models.domain import TestSuite, TestRun, TestRunStatus, utc_now
+
+        stmt_suite = select(TestSuite).where(
+            TestSuite.project_id == project.id,
+            TestSuite.name == "Multi-Layer Unit Test Suite",
+        )
+        suite = (await db.execute(stmt_suite)).scalar_one_or_none()
+        if not suite:
+            suite = TestSuite(
+                project_id=project.id,
+                analysis_id=analysis.id if analysis else None,
+                name="Multi-Layer Unit Test Suite",
+                description="Autonomous spec-grounded invariant and boundary unit test suite.",
+                total_cases=0,
+                version="1.0.0",
+                is_immutable=True,
+            )
+            db.add(suite)
+            await db.flush()
+
+        failed_run = TestRun(
+            project_id=project.id,
+            suite_id=suite.id,
+            status=TestRunStatus.FAILED,
+            total_tests=0,
+            passed_tests=0,
+            failed_tests=0,
+            error_tests=0,
+            duration_ms=0.0,
+            error_message=str(exc),
+            target_environment={"type": "SANDBOX_UNIT", "framework": "pytest", "isolation": "0_EGRESS"},
+            triggered_by=current_user.id,
+            completed_at=utc_now(),
+        )
+        db.add(failed_run)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Sandbox runner unavailable: {exc}",
+        ) from exc
 
     # 1. Cache latest unit run in ProjectAnalysis knowledge graph
-    analysis = await get_latest_project_analysis(db, project_id, current_user)
     if analysis:
         kg = dict(analysis.knowledge_graph or {})
         kg["latest_unit_run"] = {

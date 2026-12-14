@@ -45,24 +45,23 @@ def test_sandbox_client_timeout_containment(monkeypatch):
 
 
 def test_sandbox_client_fails_closed_without_unsafe_flag(monkeypatch):
-    """WS3a (3.1): SandboxClient must fail closed when runner is unreachable and ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION is unset."""
+    """WS3a2 (2): SandboxClient must raise SandboxUnavailableError when runner is unreachable without unsafe flag."""
+    from engine.execution.sandbox_client import SandboxUnavailableError
     monkeypatch.delenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", raising=False)
     monkeypatch.setenv("ENVIRONMENT", "development")
     client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
-    res = client.execute(command=["python", "-c", "print('SHOULD_NOT_RUN')"])
-    assert res.exit_code != 0
-    assert "SHOULD_NOT_RUN" not in res.stdout
-    assert "disabled" in res.stderr.lower() or "unavailable" in res.stderr.lower()
+    with pytest.raises(SandboxUnavailableError):
+        client.execute(command=["python", "-c", "print('SHOULD_NOT_RUN')"])
 
 
 def test_sandbox_client_unsafe_fallback_blocked_in_production(monkeypatch):
-    """WS3a (3.1): Unsafe local fallback must NEVER run in production even when ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1."""
+    """WS3a2 (2): Unsafe local fallback must NEVER run in production; must raise SandboxUnavailableError."""
+    from engine.execution.sandbox_client import SandboxUnavailableError
     monkeypatch.setenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", "1")
     monkeypatch.setenv("ENVIRONMENT", "production")
     client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
-    res = client.execute(command=["python", "-c", "print('SHOULD_NOT_RUN_PROD')"])
-    assert res.exit_code != 0
-    assert "SHOULD_NOT_RUN_PROD" not in res.stdout
+    with pytest.raises(SandboxUnavailableError):
+        client.execute(command=["python", "-c", "print('SHOULD_NOT_RUN_PROD')"])
 
 
 def test_sandbox_client_unsafe_fallback_scrubs_env_and_logs_warning(monkeypatch, caplog):
@@ -231,3 +230,72 @@ def test_sandbox_fork_bomb_contained_by_pid_limits():
                 container.remove(force=True)
             except Exception:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_unit_test_outage_marks_run_failed_without_defects_or_clusters(
+    client, db_session, admin_user, admin_headers, tmp_path, monkeypatch
+):
+    """WS3a2 (2): Sandbox outage must mark TestRun FAILED and create 0 TestResults, 0 defects, 0 clusters."""
+    import uuid
+    import os
+    from sqlalchemy import select
+    from app.models.domain import (
+        Project, LanguageFramework, TestRun, TestRunStatus, TestResult, FailureAnalysisModel, DefectClusterModel
+    )
+    from app.api.v1 import code_editor as code_editor_api
+
+    proj = Project(
+        id=uuid.uuid4(),
+        owner_id=admin_user.id,
+        name=f"Outage Proj {uuid.uuid4().hex[:6]}",
+        language_framework=LanguageFramework.PYTHON_FASTAPI,
+        repository_url="https://github.com/example/outage-app",
+    )
+    db_session.add(proj)
+    await db_session.commit()
+
+    import shutil
+    from pathlib import Path
+    scratch_dir = Path(f"/app/scratch/{proj.id}")
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    (scratch_dir / "mod.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+
+    monkeypatch.setenv("SANDBOX_RUNNER_URL", "http://non-existent-sandbox-host:9999")
+    monkeypatch.delenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", raising=False)
+
+    try:
+        resp = await client.post(f"/api/v1/projects/{proj.id}/unit-tests/run", headers=admin_headers)
+        assert resp.status_code == 503
+
+        runs = (await db_session.execute(select(TestRun).where(TestRun.project_id == proj.id))).scalars().all()
+        assert len(runs) == 1
+        assert runs[0].status == TestRunStatus.FAILED
+        assert "unavailable" in (runs[0].error_message or "").lower()
+        assert runs[0].failed_tests == 0
+
+        results = (await db_session.execute(select(TestResult).where(TestResult.test_run_id == runs[0].id))).scalars().all()
+        defects = (await db_session.execute(select(FailureAnalysisModel).where(FailureAnalysisModel.project_id == proj.id))).scalars().all()
+        clusters = (await db_session.execute(select(DefectClusterModel).where(DefectClusterModel.project_id == proj.id))).scalars().all()
+        assert results == []
+        assert defects == []
+        assert clusters == []
+
+        ed_resp = await client.post(f"/api/v1/projects/{proj.id}/code/run-tests", headers=admin_headers)
+        assert ed_resp.status_code == 200
+        ed_data = ed_resp.json()
+        assert ed_data["status"] == "FAILED"
+        assert ed_data["failed_tests"] == 0
+        assert "unavailable" in ed_data["output"].lower()
+    finally:
+        if scratch_dir.exists():
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_conftest_blocks_direct_dev_database_session():
+    """WS3a2 (5): conftest guard refuses direct dev DB access when non-test database is configured."""
+    from app.db.session import async_session_factory
+    with pytest.raises(RuntimeError, match="non-test database"):
+        async with async_session_factory():
+            pass

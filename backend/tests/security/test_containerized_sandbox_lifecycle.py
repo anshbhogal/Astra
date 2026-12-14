@@ -557,3 +557,54 @@ def test_mock_server_template_byte_identical_across_inputs():
     finally:
         client.stop_mock_server(proj_a)
         client.stop_mock_server(proj_b)
+
+
+def test_mock_server_rejects_2000_endpoints_with_422():
+    """WS3a2 (4): Runner /server/start must enforce bounded endpoint count and reject 2,000 endpoints with 422."""
+    headers = {"X-Sandbox-Token": SERVICE_TOKEN, "Content-Type": "application/json"}
+    endpoints = [{"path": f"/ep/{i}", "method": "GET", "function_name": f"fn_{i}"} for i in range(2000)]
+    r = httpx.post(
+        f"{RUNNER_URL}/server/start",
+        json={"project_id": f"cap-{uuid.uuid4().hex[:6]}", "endpoints": endpoints, "port": 5197},
+        headers=headers,
+        timeout=10.0,
+    )
+    assert r.status_code == 422
+
+
+def test_mock_server_rejects_200kb_payload_with_422():
+    """WS3a2 (4): Runner /server/start must reject an oversized 200 KB endpoint configuration payload with 422."""
+    headers = {"X-Sandbox-Token": SERVICE_TOKEN, "Content-Type": "application/json"}
+    endpoints = [
+        {
+            "path": f"/ep/{i}",
+            "method": "GET",
+            "function_name": f"fn_{i}",
+            "summary": "x" * 200,
+            "parameters": [{"name": f"p_{j}", "desc": "y" * 200} for j in range(6)],
+        }
+        for i in range(150)
+    ]
+    r = httpx.post(
+        f"{RUNNER_URL}/server/start",
+        json={"project_id": f"big-{uuid.uuid4().hex[:6]}", "endpoints": endpoints, "port": 5196},
+        headers=headers,
+        timeout=10.0,
+    )
+    assert r.status_code == 422
+
+
+def test_mock_server_rejects_invalid_endpoint_method_and_path_with_422():
+    """WS3a2 (4): Typed MockEndpointSpec rejects invalid HTTP methods and unsafe paths with 422."""
+    headers = {"X-Sandbox-Token": SERVICE_TOKEN, "Content-Type": "application/json"}
+    r = httpx.post(
+        f"{RUNNER_URL}/server/start",
+        json={
+            "project_id": f"badep-{uuid.uuid4().hex[:6]}",
+            "endpoints": [{"path": "no_leading_slash\nrm -rf", "method": "HACK"}],
+            "port": 5195,
+        },
+        headers=headers,
+        timeout=5.0,
+    )
+    assert r.status_code == 422

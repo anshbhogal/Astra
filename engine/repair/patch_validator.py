@@ -69,6 +69,9 @@ class PatchValidator:
         "specs",
         "fixture",
         "fixtures",
+    })
+
+    TOP_LEVEL_FORBIDDEN_DIRS: FrozenSet[str] = frozenset({
         "benchmark",
         "benchmarks",
     })
@@ -138,6 +141,8 @@ class PatchValidator:
 
         if any(d in cls.FORBIDDEN_DIR_COMPONENTS for d in dirs):
             return f"Patch targets forbidden VCS/CI directory component in '{raw_path}'.", True
+        if dirs and dirs[0] in cls.TOP_LEVEL_FORBIDDEN_DIRS:
+            return "Anti-tampering violation: Patch targets top-level benchmark directory.", True
         if any(d in cls.ANTI_TAMPERING_DIR_COMPONENTS for d in dirs):
             return "Anti-tampering violation: Patch attempts to modify test suite or test fixtures.", True
 
@@ -189,6 +194,44 @@ class PatchValidator:
                     in_hunk = False
         return added_lines
 
+    DENIED_ADDED_NAMES: FrozenSet[str] = frozenset({
+        "pytest",
+        "_pytest",
+        "builtins",
+        "__builtins__",
+        "exec",
+        "eval",
+        "__import__",
+        "compile",
+        "subprocess",
+        "shutil",
+        "socket",
+        "ctypes",
+        "importlib",
+        "pickle",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+    })
+
+    DENIED_OS_ATTRS: FrozenSet[str] = frozenset({
+        "_exit",
+        "system",
+        "popen",
+        "remove",
+        "unlink",
+        "rmdir",
+        "removedirs",
+        "rename",
+        "replace",
+        "chmod",
+        "chown",
+        "kill",
+    })
+
     @classmethod
     def _check_added_ast_safety(cls, patched_tree: ast.AST, added_lines: Set[int]) -> Optional[str]:
         """Inspect AST nodes residing on added lines against deny-list and import allowlist."""
@@ -217,23 +260,42 @@ class PatchValidator:
                     return f"AST import allowlist rejected non-allowlisted import from '{mod}' on line {lineno}."
 
             elif isinstance(node, ast.Name):
-                if node.id in {"pytest", "_pytest", "builtins", "__builtins__", "exec", "eval", "__import__", "compile"}:
+                if node.id in cls.DENIED_ADDED_NAMES:
                     return f"Anti-tampering AST policy rejected forbidden symbol reference '{node.id}' on line {lineno}."
 
             elif isinstance(node, ast.Attribute):
-                if node.attr in {"pytest", "_pytest", "builtins", "__builtins__", "__import__"}:
+                if node.attr.startswith("__") and node.attr.endswith("__"):
+                    return f"Anti-tampering AST policy rejected dunder attribute access '.{node.attr}' on line {lineno}."
+                if node.attr in cls.DENIED_ADDED_NAMES:
                     return f"Anti-tampering AST policy rejected forbidden attribute '{node.attr}' on line {lineno}."
                 if isinstance(node.value, ast.Name):
                     if node.value.id == "sys" and node.attr in {"modules", "exit"}:
                         return f"Anti-tampering AST policy rejected forbidden 'sys.{node.attr}' access on line {lineno}."
-                    if node.value.id == "os" and node.attr in {"_exit", "system", "popen", "execv", "execve", "spawn"}:
+                    if node.value.id == "os" and (
+                        node.attr in cls.DENIED_OS_ATTRS
+                        or node.attr.startswith(("exec", "spawn"))
+                    ):
                         return f"Anti-tampering AST policy rejected forbidden 'os.{node.attr}' access on line {lineno}."
                     if node.value.id == "unittest" and node.attr == "mock":
                         return f"Anti-tampering AST policy rejected forbidden 'unittest.mock' reference on line {lineno}."
 
             elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval", "__import__", "compile"}:
+                if isinstance(node.func, ast.Name) and node.func.id in cls.DENIED_ADDED_NAMES:
                     return f"Anti-tampering AST policy rejected forbidden call '{node.func.id}()' on line {lineno}."
+                is_open_call = (
+                    (isinstance(node.func, ast.Name) and node.func.id == "open")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "open")
+                )
+                if is_open_call:
+                    mode_node = node.args[1] if len(node.args) >= 2 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "mode"),
+                        None,
+                    )
+                    if mode_node is not None:
+                        if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+                            return f"Anti-tampering AST policy rejected dynamic open() mode on line {lineno}."
+                        if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                            return f"Anti-tampering AST policy rejected write/append open() mode '{mode_node.value}' on line {lineno}."
 
         return None
 

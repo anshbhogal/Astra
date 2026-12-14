@@ -13,6 +13,10 @@ from pydantic import BaseModel
 logger = logging.getLogger("astra.sandbox_client")
 
 
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the isolated sandbox runner is unreachable or unhealthy."""
+
+
 class SandboxResult(BaseModel):
     exit_code: int
     stdout: str
@@ -66,6 +70,10 @@ class SandboxClient:
                 if resp.status_code == 200:
                     data = resp.json()
                     return SandboxResult(**data)
+                if resp.status_code >= 500:
+                    raise SandboxUnavailableError(
+                        f"Sandbox runner unavailable (HTTP {resp.status_code}): {resp.text[:200]}"
+                    )
                 return SandboxResult(
                     exit_code=1,
                     stdout="",
@@ -74,6 +82,8 @@ class SandboxClient:
                     timed_out=False,
                     oom_killed=False
                 )
+        except SandboxUnavailableError:
+            raise
         except Exception as exc:
             env_name = (os.environ.get("ENVIRONMENT") or "development").strip().lower()
             allow_unsafe = (
@@ -85,14 +95,9 @@ class SandboxClient:
                     "Sandbox runner unavailable (%s); unsafe local execution fallback is disabled.",
                     type(exc).__name__,
                 )
-                return SandboxResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr="Sandbox runner unavailable and unsafe local execution fallback is disabled.",
-                    duration_ms=0.0,
-                    timed_out=False,
-                    oom_killed=False,
-                )
+                raise SandboxUnavailableError(
+                    f"Sandbox runner unavailable ({type(exc).__name__}); unsafe local execution fallback is disabled."
+                ) from exc
             logger.warning(
                 "SECURITY WARNING: Sandbox runner unreachable (%s); executing locally under ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1 in '%s' environment.",
                 type(exc).__name__,

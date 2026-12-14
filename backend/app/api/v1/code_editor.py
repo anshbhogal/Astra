@@ -407,6 +407,7 @@ async def run_developer_tests(
 
     from engine.analyzer.function_extractor import FunctionExtractor
     from engine.execution.unit_test_executor import UnitTestExecutor
+    from engine.execution.sandbox_client import SandboxUnavailableError
     import time
 
     start_time = time.time()
@@ -459,6 +460,16 @@ async def run_developer_tests(
             passed_tests=exec_result.passed_tests,
             failed_tests=exec_result.failed_tests,
             output="\n".join(output_lines),
+            duration_ms=duration_ms
+        )
+    except SandboxUnavailableError as exc:
+        duration_ms = round((time.time() - start_time) * 1000, 2)
+        return TestRunResultResponse(
+            status="FAILED",
+            total_tests=0,
+            passed_tests=0,
+            failed_tests=0,
+            output=f"Sandbox runner unavailable: {exc}",
             duration_ms=duration_ms
         )
     except asyncio.TimeoutError:

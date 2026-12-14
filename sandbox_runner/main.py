@@ -13,11 +13,11 @@ import re
 import socket
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 import docker
 from docker.errors import DockerException, NotFound, APIError
 from fastapi import FastAPI, Header, HTTPException, status, Depends
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import httpx
 
 
@@ -107,6 +107,63 @@ class SandboxExecutionResponse(BaseModel):
 
 _PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9 _.-]{1,80}$")
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ENDPOINT_PATH_RE = re.compile(r"^/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%{}-]{0,255}$")
+_ENDPOINT_FUNC_RE = re.compile(r"^[A-Za-z0-9_.:-]{0,128}$")
+_MAX_MOCK_ENDPOINTS = 200
+_MAX_MOCK_CONFIG_BYTES = 65536
+
+
+class MockEndpointSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(..., min_length=1, max_length=256)
+    method: Literal["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
+    function_name: Optional[str] = Field(default=None, max_length=128)
+    parameters: List[Dict[str, Any]] = Field(default_factory=list, max_length=50)
+    summary: Optional[str] = Field(default=None, max_length=256)
+    auth_required: Optional[bool] = False
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def _normalize_method(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("HTTP method must be a string")
+        return value.strip().upper()
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if "\n" in value or "\r" in value or "\x00" in value or not _ENDPOINT_PATH_RE.match(cleaned):
+            raise ValueError("Invalid endpoint path")
+        return cleaned
+
+    @field_validator("function_name")
+    @classmethod
+    def _validate_function_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not _ENDPOINT_FUNC_RE.match(cleaned):
+            raise ValueError("Invalid endpoint function_name")
+        return cleaned
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if "\n" in value or "\r" in value or "\x00" in value:
+            raise ValueError("Summary contains control characters")
+        return value
+
+    @field_validator("parameters")
+    @classmethod
+    def _validate_parameters(cls, value: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        for item in value:
+            if len(json.dumps(item, separators=(",", ":"))) > 1024:
+                raise ValueError("Endpoint parameter descriptor exceeds 1024 bytes")
+        return value
 
 
 # Mock Server Lifecycle Models
@@ -114,7 +171,7 @@ class MockServerStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: str
-    endpoints: List[Dict[str, Any]] = Field(default_factory=list)
+    endpoints: List[MockEndpointSpec] = Field(default_factory=list, max_length=_MAX_MOCK_ENDPOINTS)
     port: int = Field(..., ge=1, le=65535)
     project_name: Optional[str] = "Project"
     mode: str = "HYBRID"
@@ -138,6 +195,17 @@ class MockServerStartRequest(BaseModel):
         if not _PROJECT_NAME_RE.match(cleaned):
             raise ValueError("project_name contains disallowed characters")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_total_config_size(self) -> "MockServerStartRequest":
+        serialized = json.dumps({
+            "project_name": self.project_name or "Project",
+            "endpoints": [ep.model_dump() for ep in self.endpoints],
+            "mode": self.mode,
+        }, separators=(",", ":")).encode("utf-8")
+        if len(serialized) > _MAX_MOCK_CONFIG_BYTES:
+            raise ValueError(f"Mock server configuration exceeds {_MAX_MOCK_CONFIG_BYTES} bytes")
+        return self
 
 
 class MockServerStatusResponse(BaseModel):
@@ -321,7 +389,7 @@ def start_mock_server(payload: MockServerStartRequest):
     container = None
     mock_config_json = json.dumps({
         "project_name": payload.project_name or "Project",
-        "endpoints": payload.endpoints,
+        "endpoints": [ep.model_dump() for ep in payload.endpoints],
         "mode": payload.mode,
     })
     try:

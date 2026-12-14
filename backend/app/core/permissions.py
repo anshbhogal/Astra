@@ -51,6 +51,7 @@ async def _authorize_project_access(
             selectinload(Project.members).selectinload(ProjectMember.user),
         )
         .where(Project.id == project_id, Project.is_deleted == False)
+        .execution_options(populate_existing=True)
     )
     result = await db.execute(stmt)
     project = result.scalar_one_or_none()

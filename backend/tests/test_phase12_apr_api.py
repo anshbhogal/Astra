@@ -128,3 +128,115 @@ async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncS
     hook_data = hook_res.json()
     assert hook_data["status"] == "verified_and_closed"
     assert hook_data["defect_id"] == str(defect.id)
+
+
+@pytest.mark.asyncio
+async def test_real_flow_benchmark_git_workspace_and_apr_verified_candidate(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    dev_user: User,
+    dev_headers: dict,
+    tmp_path,
+):
+    """
+    WS3a2 (7): Demonstrates real product flow creating SCRATCH_BASE_DIR/{project.id}
+    from a benchmark git fixture (via Code Studio workspace provisioning), then running
+    APR to a VERIFIED candidate.
+    """
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from benchmark_apps.git_fixture.setup_fixture import init_git_benchmark_fixture
+    from app.api.v1 import repair as repair_api
+
+    origin_dir = tmp_path / "bench_origin"
+    init_git_benchmark_fixture(origin_dir)
+    # Add a known ZeroDivision defect + regression test onto the benchmark repo
+    (origin_dir / "orders.py").write_text(
+        "def split_amount(total, count):\n"
+        "    return total / count\n",
+        encoding="utf-8",
+    )
+    (origin_dir / "tests").mkdir(exist_ok=True)
+    (origin_dir / "tests" / "test_orders.py").write_text(
+        "from orders import split_amount\n"
+        "from validator import validate_token\n\n"
+        "def test_split_amount_zero_safe():\n"
+        "    assert split_amount(100, 0) == 0\n"
+        "    assert split_amount(100, 2) == 50\n"
+        "    assert validate_token('12345678901234567') is True\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=origin_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Add benchmark orders defect"], cwd=origin_dir, check=True, capture_output=True)
+
+    # 1. Create project via real API pointing at benchmark origin repo
+    create_res = await client.post(
+        "/api/v1/projects/",
+        json={
+            "name": f"Benchmark APR {uuid.uuid4().hex[:6]}",
+            "repository_url": str(origin_dir),
+            "default_branch": "master",
+            "language_framework": "PYTHON_FASTAPI",
+        },
+        headers=dev_headers,
+    )
+    if create_res.status_code != 201:
+        # Check actual branch name of git init (main vs master)
+        branch_name = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=origin_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        pytest.fail(f"Project create failed ({branch_name}): {create_res.status_code} {create_res.text}")
+    proj_id = create_res.json()["id"]
+    scratch_dir = repair_api.SCRATCH_BASE_DIR / proj_id
+
+    try:
+        # Match default_branch to actual repo branch before provisioning
+        branch_name = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=origin_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if branch_name != "master":
+            await client.patch(f"/api/v1/projects/{proj_id}", json={"default_branch": branch_name}, headers=dev_headers)
+
+        assert not scratch_dir.exists()
+        # 2. Product real flow: Code Studio tree provisions SCRATCH_BASE_DIR/{project.id} via GitRepoCloner
+        tree_res = await client.get(f"/api/v1/projects/{proj_id}/code/tree", headers=dev_headers)
+        assert tree_res.status_code == 200, tree_res.text
+        assert (scratch_dir / ".git").exists()
+        assert (scratch_dir / "orders.py").is_file()
+
+        # 3. Record defect and trigger real APR without monkeypatching SCRATCH_BASE_DIR
+        defect = G2Defect(
+            id=uuid.uuid4(),
+            project_id=uuid.UUID(proj_id),
+            defect_key="DEF-BENCH-01",
+            title="ZeroDivisionError in split_amount",
+            description="ZeroDivisionError\nLocation: orders.py:2 in split_amount",
+            severity="MAJOR",
+            priority="P1",
+            status="NEW",
+        )
+        db_session.add(defect)
+        await db_session.commit()
+
+        trig_res = await client.post(f"/api/v1/repair/defects/{defect.id}/trigger", headers=dev_headers)
+        assert trig_res.status_code == 201, trig_res.text
+        assert trig_res.json()["status"] == "COMPLETED", f"failure_reason={trig_res.json().get('failure_reason')} payload={trig_res.json()}"
+
+        cands_res = await client.get(f"/api/v1/repair/defects/{defect.id}/candidates", headers=dev_headers)
+        assert cands_res.status_code == 200
+        cands = cands_res.json()
+        assert len(cands) >= 1
+        assert cands[0]["status"] == "VERIFIED"
+        assert cands[0]["target_file"] == "orders.py"
+    finally:
+        if scratch_dir.exists():
+            shutil.rmtree(scratch_dir, ignore_errors=True)

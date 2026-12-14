@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from engine.analyzer.function_extractor import FunctionContract
 from engine.generator.mock_synthesizer import MockSynthesizer
 from engine.generator.unit_test_synthesizer import UnitTestSynthesizer
-from engine.execution.sandbox_client import SandboxClient
+from engine.execution.sandbox_client import SandboxClient, SandboxUnavailableError
 
 
 @dataclass
@@ -88,6 +88,8 @@ class UnitTestExecutor:
         test_file.write_text(suite_code, encoding="utf-8")
 
         report_json_path = tests_dir / ".report.json"
+        if report_json_path.exists():
+            report_json_path.unlink(missing_ok=True)
 
         # 3. Execute Pytest Command inside isolated Sandbox Runner
         cmd = [

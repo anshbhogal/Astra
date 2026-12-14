@@ -1,4 +1,5 @@
 import asyncio
+import os
 import pytest
 import pytest_asyncio
 from typing import AsyncGenerator
@@ -11,15 +12,33 @@ from app.core.config import settings as _settings
 from app.main import app
 from app.db.session import Base, get_db
 
-# Tests run under per-test function-scoped event loops; avoid pooling asyncpg
-# connections across closed loops while leaving production pooling unchanged.
-_db_session_mod.engine = create_async_engine(
-    _settings.DATABASE_URL,
-    echo=False,
-    future=True,
-    poolclass=NullPool,
-)
-_db_session_mod.AsyncSessionLocal.configure(bind=_db_session_mod.engine)
+# Refuse direct un-overridden session creation against non-test databases during pytest runs.
+_configured_db_name = str(_db_session_mod.engine.url.database or "").lower()
+_allow_dev_db = os.environ.get("ASTRA_ALLOW_DEV_DB_IN_TESTS") == "1"
+if not _allow_dev_db and "test" not in _configured_db_name and "sqlite" not in str(_db_session_mod.engine.url):
+    class _GuardedSessionCtx:
+        async def __aenter__(self):
+            raise RuntimeError(
+                f"Refusing to run against non-test database '{_configured_db_name}'. "
+                "Use the test db_session/client fixtures or a *_test database."
+            )
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    def _blocked_session_factory(*_args, **_kwargs):
+        return _GuardedSessionCtx()
+
+    _db_session_mod.AsyncSessionLocal = _blocked_session_factory  # type: ignore[assignment]
+    _db_session_mod.async_session_factory = _blocked_session_factory  # type: ignore[assignment]
+else:
+    _db_session_mod.engine = create_async_engine(
+        _settings.DATABASE_URL,
+        echo=False,
+        future=True,
+        poolclass=NullPool,
+    )
+    _db_session_mod.AsyncSessionLocal.configure(bind=_db_session_mod.engine)
 from app.core.security import get_password_hash, create_access_token
 from app.models.domain import User, UserRole, Project, LanguageFramework
 
@@ -91,7 +110,8 @@ async def admin_user(db_session: AsyncSession) -> User:
         hashed_password=get_password_hash("AdminSecret123!"),
         full_name="System Admin",
         role=UserRole.ADMIN,
-        is_active=True
+        is_active=True,
+        is_approved=True,
     )
     db_session.add(user)
     await db_session.commit()

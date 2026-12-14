@@ -616,3 +616,101 @@ class TestWS3aHardenedAPR:
             )
         assert report.verified is False
         assert report.tampering_detected is True
+
+
+    @pytest.mark.parametrize(
+        "bad_line",
+        [
+            "    os.system('id')",
+            "    os.popen('id')",
+            "    os.execvp('sh', ['sh'])",
+            "    os.remove('/tmp/x')",
+            "    os.unlink('/tmp/x')",
+            "    os.rmdir('/tmp/x')",
+            "    subprocess.run(['id'])",
+            "    shutil.rmtree('/tmp')",
+            "    socket.socket()",
+            "    ctypes.CDLL(None)",
+            "    importlib.import_module('os')",
+            "    pickle.loads(b'')",
+            "    open('/tmp/pwn', 'w')",
+            "    open('/tmp/pwn', 'a+')",
+            "    open('/tmp/pwn', mode_var)",
+            "    getattr(payload, 'get')",
+            "    setattr(payload, 'x', 1)",
+            "    delattr(payload, 'x')",
+            "    globals()['__builtins__']",
+            "    locals()",
+            "    vars()",
+            "    payload.__class__",
+            "    ().__class__.__bases__[0].__subclasses__()",
+            "    parse_order_items.__globals__",
+        ],
+    )
+    def test_added_line_ast_denylist_when_modules_preimported(self, bad_line):
+        preimported_src = (
+            "import os\n"
+            "import subprocess\n"
+            "import shutil\n"
+            "import socket\n"
+            "import ctypes\n"
+            "import importlib\n"
+            "import pickle\n\n"
+            "def parse_order_items(payload, mode_var='w'):\n"
+            "    items = payload[\"items\"]\n"
+            "    return len(items)\n"
+        )
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(preimported_src, "app/order.py", target_line=10)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -10,1 +10,2 @@\n"
+            f"+{bad_line}\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, preimported_src, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False, f"Expected pre-imported AST rejection for: {bad_line}"
+
+    def test_added_line_open_readonly_allowed(self):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "app/order.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,2 @@\n"
+            "+    f = open('cfg.json', 'r')\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is True, res.rejection_reason
+
+    def test_legitimate_fix_in_app_benchmark_package_allowed(self):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "app/benchmark/calculator.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/benchmark/calculator.py\n"
+            "+++ b/app/benchmark/calculator.py\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-    items = payload[\"items\"]\n"
+            "+    items = payload.get(\"items\", [])\n"
+        )
+        res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is True, res.rejection_reason
+
+    def test_top_level_benchmark_dir_still_blocked(self):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "benchmark/eval.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/benchmark/eval.py\n"
+            "+++ b/benchmark/eval.py\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-    items = payload[\"items\"]\n"
+            "+    items = payload.get(\"items\", [])\n"
+        )
+        res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False

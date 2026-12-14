@@ -1,65 +1,80 @@
-import pytest
+import shutil
 import uuid
-from httpx import AsyncClient, ASGITransport
-from app.main import app
+from pathlib import Path
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.domain import Project, LanguageFramework, User
 
 
 @pytest.mark.asyncio
-async def test_code_studio_editor_flow():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Login as Admin
-        admin_res = await client.post("/api/v1/auth/login", json={"email": "admin@astra.local", "password": "Password123!"})
-        assert admin_res.status_code == 200
-        admin_token = admin_res.json()["access_token"]
-        headers = {"Authorization": f"Bearer {admin_token}"}
+async def test_code_studio_editor_flow(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    admin_user: User,
+    admin_headers: dict,
+):
+    project = Project(
+        id=uuid.uuid4(),
+        owner_id=admin_user.id,
+        name=f"Code Studio Proj {uuid.uuid4().hex[:6]}",
+        language_framework=LanguageFramework.PYTHON_FASTAPI,
+        repository_url="https://invalid.astra.local/offline/code-studio.git",
+    )
+    db_session.add(project)
+    await db_session.commit()
+    project_id = str(project.id)
+    scratch_ws = Path(f"/app/scratch/{project_id}")
 
-        # 2. Get available project
-        projects_res = await client.get("/api/v1/projects/", headers=headers)
+    try:
+        # 1. Verify project visible in test DB
+        projects_res = await client.get("/api/v1/projects/", headers=admin_headers)
         assert projects_res.status_code == 200
-        projects = projects_res.json()["items"]
-        assert len(projects) > 0
-        project_id = projects[0]["id"]
+        assert any(p["id"] == project_id for p in projects_res.json()["items"])
 
-        # 3. Fetch file tree
-        tree_res = await client.get(f"/api/v1/projects/{project_id}/code/tree", headers=headers)
+        # 2. Fetch file tree (scaffolds workspace under /app/scratch/{project_id})
+        tree_res = await client.get(f"/api/v1/projects/{project_id}/code/tree", headers=admin_headers)
         assert tree_res.status_code == 200
         data = tree_res.json()
         assert "tree" in data
         assert isinstance(data["tree"], list)
 
-        # 4. Create a test file
+        # 3. Create a test file
         create_res = await client.post(f"/api/v1/projects/{project_id}/code/file", json={
             "path": "test_sample.py",
             "content": "def test_math():\n    assert 1 + 1 == 2\n",
             "is_directory": False
-        }, headers=headers)
+        }, headers=admin_headers)
         assert create_res.status_code == 201
 
-        # 5. Read file
-        read_res = await client.get(f"/api/v1/projects/{project_id}/code/file?path=test_sample.py", headers=headers)
+        # 4. Read file
+        read_res = await client.get(f"/api/v1/projects/{project_id}/code/file?path=test_sample.py", headers=admin_headers)
         assert read_res.status_code == 200
         assert "assert 1 + 1 == 2" in read_res.json()["content"]
         assert read_res.json()["language"] == "python"
 
-        # 6. Save modified file
+        # 5. Save modified file
         save_res = await client.put(f"/api/v1/projects/{project_id}/code/file", json={
             "path": "test_sample.py",
             "content": "def test_math():\n    assert 2 + 2 == 4\n"
-        }, headers=headers)
+        }, headers=admin_headers)
         assert save_res.status_code == 200
         assert save_res.json()["status"] == "SAVED"
 
-        # 7. Execute test runner from IDE
-        run_res = await client.post(f"/api/v1/projects/{project_id}/code/run-tests", headers=headers)
+        # 6. Execute test runner from IDE
+        run_res = await client.post(f"/api/v1/projects/{project_id}/code/run-tests", headers=admin_headers)
         assert run_res.status_code == 200
         assert "output" in run_res.json()
 
-        # 8. Fetch defects for IDE triage sidebar
-        defects_res = await client.get(f"/api/v1/projects/{project_id}/code/defects", headers=headers)
+        # 7. Fetch defects for IDE triage sidebar
+        defects_res = await client.get(f"/api/v1/projects/{project_id}/code/defects", headers=admin_headers)
         assert defects_res.status_code == 200
         assert isinstance(defects_res.json(), list)
 
-        # 9. Clean up created file
-        del_res = await client.delete(f"/api/v1/projects/{project_id}/code/file?path=test_sample.py", headers=headers)
+        # 8. Clean up created file
+        del_res = await client.delete(f"/api/v1/projects/{project_id}/code/file?path=test_sample.py", headers=admin_headers)
         assert del_res.status_code == 200
+    finally:
+        if scratch_ws.exists():
+            shutil.rmtree(scratch_ws, ignore_errors=True)
