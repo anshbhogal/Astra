@@ -14,7 +14,11 @@ logger = logging.getLogger("astra.sandbox_client")
 
 
 class SandboxUnavailableError(RuntimeError):
-    """Raised when the isolated sandbox runner is unreachable or unhealthy."""
+    """Raised when the isolated sandbox runner is unreachable, unhealthy, or fails internally."""
+
+
+class SandboxRequestError(RuntimeError):
+    """Raised when the isolated sandbox runner rejects the request (HTTP 4xx)."""
 
 
 class SandboxResult(BaseModel):
@@ -24,6 +28,7 @@ class SandboxResult(BaseModel):
     duration_ms: float
     timed_out: bool
     oom_killed: bool
+    infrastructure_error: bool = False
 
 
 class SandboxClient:
@@ -81,20 +86,20 @@ class SandboxClient:
                 resp = client.post(f"{self.runner_url}/execute", json=payload, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json()
-                    return SandboxResult(**data)
+                    result = SandboxResult(**data)
+                    if result.infrastructure_error:
+                        raise SandboxUnavailableError(
+                            result.stderr or "Sandbox runner reported an infrastructure error."
+                        )
+                    return result
                 if resp.status_code >= 500:
                     raise SandboxUnavailableError(
                         f"Sandbox runner unavailable (HTTP {resp.status_code}): {resp.text[:200]}"
                     )
-                return SandboxResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr=f"Sandbox runner HTTP {resp.status_code}: {resp.text}",
-                    duration_ms=0,
-                    timed_out=False,
-                    oom_killed=False
+                raise SandboxRequestError(
+                    f"Sandbox runner rejected request (HTTP {resp.status_code}): {resp.text[:200]}"
                 )
-        except SandboxUnavailableError:
+        except (SandboxUnavailableError, SandboxRequestError):
             raise
         except Exception as exc:
             env_name = (os.environ.get("ENVIRONMENT") or "development").strip().lower()
@@ -167,15 +172,9 @@ class SandboxClient:
                 oom_killed=False
             )
         except Exception as exc:
-            duration_ms = round((time.time() - start) * 1000, 2)
-            return SandboxResult(
-                exit_code=1,
-                stdout="",
-                stderr=f"Execution failed: {exc}",
-                duration_ms=duration_ms,
-                timed_out=False,
-                oom_killed=False
-            )
+            raise SandboxUnavailableError(
+                f"Local unsafe sandbox execution failed: {exc}"
+            ) from exc
 
     def start_mock_server(
         self,
@@ -205,16 +204,23 @@ class SandboxClient:
             "pids_limit": pids_limit,
             "cpu_quota": cpu_quota
         }
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(f"{self.runner_url}/server/start", json=payload, headers=headers)
-            if resp.status_code == 200:
-                return resp.json()
-            error_detail = resp.text
-            try:
-                error_detail = resp.json().get("detail", error_detail)
-            except Exception:
-                pass
-            raise RuntimeError(f"Sandbox runner failed to start mock server: {error_detail}")
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(f"{self.runner_url}/server/start", json=payload, headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+                error_detail = resp.text
+                try:
+                    error_detail = resp.json().get("detail", error_detail)
+                except Exception:
+                    pass
+                if 400 <= resp.status_code < 500:
+                    raise SandboxRequestError(f"Sandbox runner rejected mock server request (HTTP {resp.status_code}): {error_detail}")
+                raise SandboxUnavailableError(f"Sandbox runner failed to start mock server (HTTP {resp.status_code}): {error_detail}")
+        except (SandboxRequestError, SandboxUnavailableError):
+            raise
+        except Exception as exc:
+            raise SandboxUnavailableError(f"Sandbox runner unreachable starting mock server: {exc}") from exc
 
     def get_mock_server_status(self, project_id: str) -> Dict[str, Any]:
         """Queries the sandbox runner for the live status of a project's mock server container."""
