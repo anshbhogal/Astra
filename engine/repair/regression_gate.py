@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from engine.execution.sandbox_client import SandboxUnavailableError
+from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
 from engine.repair.patch_validator import PatchSanityResult, PatchValidator
 from engine.repair.sandbox_executor import ExecutionResult, SandboxExecutor
 
@@ -105,11 +106,19 @@ class ZeroObservedRegressionGate:
     def _hash_conftest_files(worktree_dir: str) -> Dict[str, str]:
         hashes: Dict[str, str] = {}
         root = Path(worktree_dir)
+        max_conftest_bytes = 1_048_576
         for cur_root, dirs, files in os.walk(root):
             dirs[:] = [d for d in sorted(dirs) if d != ".git"]
             for fname in sorted(files):
                 if fname.lower() == "conftest.py":
                     fpath = Path(cur_root) / fname
+                    if fpath.is_symlink() or not fpath.is_file():
+                        continue
+                    size_bytes = fpath.stat().st_size
+                    if size_bytes > max_conftest_bytes:
+                        raise ValueError(
+                            f"conftest.py size {size_bytes} exceeds limit ({max_conftest_bytes} bytes)."
+                        )
                     rel = fpath.relative_to(root).as_posix()
                     hashes[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
         return hashes
@@ -290,7 +299,7 @@ class ZeroObservedRegressionGate:
 
             try:
                 base_res = await sandbox.run_test_command(base_argv)
-            except SandboxUnavailableError as exc:
+            except (SandboxUnavailableError, SandboxRequestError) as exc:
                 return self._fail_report(cand_hash, sanity_result, f"Sandbox runner unavailable: {exc}")
 
             if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
@@ -298,6 +307,14 @@ class ZeroObservedRegressionGate:
                     cand_hash,
                     sanity_result,
                     "Anti-tampering violation: conftest.py modified during base defect test.",
+                    tampering=True,
+                )
+            ok_base_git, base_changed = await sandbox.get_changed_files()
+            if not ok_base_git or base_changed:
+                return self._fail_report(
+                    cand_hash,
+                    sanity_result,
+                    f"Anti-tampering violation: worktree modified during base defect test: {base_changed}.",
                     tampering=True,
                 )
 
@@ -361,13 +378,22 @@ class ZeroObservedRegressionGate:
 
             try:
                 defect_res = await sandbox.run_test_command(patched_argv)
-            except SandboxUnavailableError as exc:
+            except (SandboxUnavailableError, SandboxRequestError) as exc:
                 return self._fail_report(cand_hash, sanity_result, f"Sandbox runner unavailable: {exc}")
             if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
                 return self._fail_report(
                     cand_hash,
                     sanity_result,
                     "Anti-tampering violation: conftest.py altered during patched defect test.",
+                    tampering=True,
+                    defect_ms=defect_res.duration_ms,
+                )
+            ok_patched_git, patched_changed = await sandbox.get_changed_files()
+            if not ok_patched_git or patched_changed != [normalized_target]:
+                return self._fail_report(
+                    cand_hash,
+                    sanity_result,
+                    f"Anti-tampering violation: modified files {patched_changed} != ['{normalized_target}'] after patched defect test.",
                     tampering=True,
                     defect_ms=defect_res.duration_ms,
                 )
@@ -441,7 +467,7 @@ class ZeroObservedRegressionGate:
 
                 try:
                     r_res = await sandbox.run_test_command(r_argv)
-                except SandboxUnavailableError as exc:
+                except (SandboxUnavailableError, SandboxRequestError) as exc:
                     return self._fail_report(
                         cand_hash,
                         sanity_result,
@@ -455,6 +481,17 @@ class ZeroObservedRegressionGate:
                         cand_hash,
                         sanity_result,
                         "Anti-tampering violation: conftest.py altered during regression suite.",
+                        plausible=True,
+                        static_ok=True,
+                        tampering=True,
+                        defect_ms=defect_res.duration_ms,
+                    )
+                ok_reg_git, reg_changed = await sandbox.get_changed_files()
+                if not ok_reg_git or reg_changed != [normalized_target]:
+                    return self._fail_report(
+                        cand_hash,
+                        sanity_result,
+                        f"Anti-tampering violation: modified files {reg_changed} != ['{normalized_target}'] during regression suite.",
                         plausible=True,
                         static_ok=True,
                         tampering=True,
