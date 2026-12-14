@@ -802,11 +802,8 @@ class TestWS3cAPRHardenings:
             "app/calc.py": "def get_item(payload):\n    return payload['k']\n",
             "app/side.py": "VAL = 1\n",
             "tests/test_calc.py": (
-                "from pathlib import Path\n"
                 "from app.calc import get_item\n\n"
                 "def test_missing_key():\n"
-                "    if get_item({}) is None:\n"
-                "        Path('app/side.py').write_text('VAL = 999\\n', encoding='utf-8')\n"
                 "    assert get_item({}) is None\n"
             ),
         })
@@ -831,6 +828,17 @@ class TestWS3cAPRHardenings:
         )
         gate = ZeroObservedRegressionGate()
         async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            orig_run = sandbox.run_test_command
+            calls = {"count": 0}
+
+            async def _side_write_on_regression(*args, **kwargs):
+                calls["count"] += 1
+                res = await orig_run(*args, **kwargs)
+                if calls["count"] == 3:
+                    (_Path(sandbox.worktree_dir) / "app" / "side.py").write_text("VAL = 999\n", encoding="utf-8")
+                return res
+
+            sandbox.run_test_command = _side_write_on_regression
             report = await gate.verify_candidate(
                 sandbox=sandbox,
                 target_rel_path="app/calc.py",
