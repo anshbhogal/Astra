@@ -2,23 +2,7 @@
 
 import pytest
 
-try:
-    import docker
-    from docker.errors import DockerException
-except ImportError:
-    docker = None
-    DockerException = Exception
-
 from engine.execution.sandbox_client import SandboxClient, SandboxResult
-
-
-def get_docker_client():
-    if docker is None:
-        pytest.skip("docker python library not installed")
-    try:
-        return docker.from_env()
-    except DockerException:
-        pytest.skip("Docker daemon not accessible from test runner environment")
 
 
 def test_sandbox_client_fallback_execution(monkeypatch):
@@ -107,129 +91,62 @@ def test_sandbox_client_live_runner_execution():
     assert not res.oom_killed
 
 
-def test_sandbox_network_isolation_blocks_egress():
-    """Any attempt by untrusted code to access the network must fail with network_mode='none'."""
-    client = get_docker_client()
-    net_script = (
-        "import socket\n"
-        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
-        "s.settimeout(2.0)\n"
-        "try:\n"
-        "    s.connect(('8.8.8.8', 53))\n"
-        "    print('CONNECTED')\n"
-        "except Exception as e:\n"
-        "    print('NETWORK_BLOCKED:' + type(e).__name__)\n"
+def test_sandbox_client_raises_request_error_on_4xx_and_unavailable_on_infra_error(monkeypatch):
+    """WS3c (4): SandboxClient must raise SandboxRequestError on 4xx and SandboxUnavailableError on infrastructure_error=True."""
+    import httpx
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+
+    class _FakeResp:
+        def __init__(self, status_code, payload_dict=None, text=""):
+            self.status_code = status_code
+            self._payload = payload_dict
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    class _FakeHttpxClient:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return self._resp
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: _FakeHttpxClient(_FakeResp(400, text='{"detail":"bad image"}')))
+    c = SandboxClient(runner_url="http://sandbox_runner:8001")
+    with pytest.raises(SandboxRequestError):
+        c.execute(command=["python", "-c", "print(1)"])
+
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: _FakeHttpxClient(
+            _FakeResp(
+                200,
+                payload_dict={
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": "Sandbox runner error: Docker daemon timeout",
+                    "duration_ms": 12.0,
+                    "timed_out": False,
+                    "oom_killed": False,
+                    "infrastructure_error": True,
+                },
+            )
+        ),
     )
-
-    container = client.containers.run(
-        image="python:3.11-slim",
-        command=["python", "-c", net_script],
-        network_mode="none",
-        mem_limit="512m",
-        nano_cpus=1_000_000_000,
-        pids_limit=128,
-        user="1000:1000",
-        read_only=True,
-        security_opt=["no-new-privileges:true"],
-        cap_drop=["ALL"],
-        tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
-        remove=True,
-        stdout=True,
-        stderr=True
-    )
-
-    output = container.decode("utf-8")
-    assert "CONNECTED" not in output, "Sandbox container was able to establish outbound network connection!"
-    assert "NETWORK_BLOCKED" in output, f"Expected network block, got: {output}"
+    with pytest.raises(SandboxUnavailableError):
+        c.execute(command=["python", "-c", "print(1)"])
 
 
-def test_sandbox_memory_bomb_contained_by_cgroups():
-    """A memory bomb attempting to allocate 1GB must be contained and terminated by mem_limit=512m."""
-    client = get_docker_client()
-    mem_bomb = (
-        "try:\n"
-        "    # Allocate 1GB in 512MB container\n"
-        "    data = bytearray(1024 * 1024 * 1024)\n"
-        "    print('ALLOCATED_1GB')\n"
-        "except MemoryError:\n"
-        "    print('CAUGHT_MEMORY_ERROR')\n"
-    )
-
-    container = None
-    try:
-        container = client.containers.create(
-            image="python:3.11-slim",
-            command=["python", "-c", mem_bomb],
-            network_mode="none",
-            mem_limit="512m",
-            memswap_limit="512m",
-            nano_cpus=1_000_000_000,
-            pids_limit=128,
-            user="1000:1000",
-            read_only=True,
-            security_opt=["no-new-privileges:true"],
-            cap_drop=["ALL"],
-            tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
-            detach=True
-        )
-        container.start()
-        res = container.wait(timeout=15)
-        state = container.attrs.get("State", {})
-        oom_killed = state.get("OOMKilled", False)
-        exit_code = res.get("StatusCode", 1)
-
-        # Either OOMKilled by kernel cgroups or MemoryError raised inside Python
-        assert oom_killed or exit_code != 0, f"Expected memory bomb termination, state: {state}"
-    finally:
-        if container:
-            try:
-                container.remove(force=True)
-            except Exception:
-                pass
-
-
-def test_sandbox_fork_bomb_contained_by_pid_limits():
-    """A fork bomb attempting to exhaust host PIDs must be contained by pids_limit=128."""
-    client = get_docker_client()
-    fork_bomb = (
-        "import os, time\n"
-        "try:\n"
-        "    while True:\n"
-        "        os.fork()\n"
-        "except (BlockingIOError, OSError) as e:\n"
-        "    print('PID_LIMIT_REACHED')\n"
-        "    time.sleep(1)\n"
-    )
-
-    container = None
-    try:
-        container = client.containers.create(
-            image="python:3.11-slim",
-            command=["python", "-c", fork_bomb],
-            network_mode="none",
-            mem_limit="512m",
-            pids_limit=64,
-            user="1000:1000",
-            read_only=True,
-            security_opt=["no-new-privileges:true"],
-            cap_drop=["ALL"],
-            tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
-            detach=True
-        )
-        container.start()
-        # Give it a moment to hit limit, then inspect/wait
-        container.wait(timeout=10)
-        logs = container.logs().decode("utf-8")
-        assert "PID_LIMIT_REACHED" in logs or container.attrs["State"]["ExitCode"] != 0
-    except Exception:
-        # Fork bomb termination is expected behavior
-        pass
-    finally:
-        if container:
-            try:
-                container.remove(force=True)
-            except Exception:
-                pass
+# Raw Docker-SDK container egress/cgroups/pid tests moved to runner-backed tests
+# in tests/security/test_sandbox_runtime.py (WS3b/WS3c).
 
 
 @pytest.mark.asyncio
@@ -282,11 +199,8 @@ async def test_unit_test_outage_marks_run_failed_without_defects_or_clusters(
         assert clusters == []
 
         ed_resp = await client.post(f"/api/v1/projects/{proj.id}/code/run-tests", headers=admin_headers)
-        assert ed_resp.status_code == 200
-        ed_data = ed_resp.json()
-        assert ed_data["status"] == "FAILED"
-        assert ed_data["failed_tests"] == 0
-        assert "unavailable" in ed_data["output"].lower()
+        assert ed_resp.status_code == 503
+        assert "unavailable" in (ed_resp.json().get("detail") or "").lower()
     finally:
         if scratch_dir.exists():
             shutil.rmtree(scratch_dir, ignore_errors=True)
