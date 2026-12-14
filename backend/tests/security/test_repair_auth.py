@@ -6,7 +6,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import User, UserRole, Project, ProjectMember, LanguageFramework
+from app.models.domain import FailureAnalysisModel, User, UserRole, Project, ProjectMember, LanguageFramework
 from app.models.canonical import G2Defect, G2RepairJob, G2RepairCandidate
 from app.core.security import get_password_hash, create_access_token
 
@@ -52,6 +52,23 @@ async def _create_test_fixture(db_session: AsyncSession):
         created_at=utc_now()
     )
     db_session.add(defect)
+    db_session.add(
+        FailureAnalysisModel(
+            id=defect.id,
+            project_id=project.id,
+            test_result_id="tr-repair-auth",
+            test_case_id="tests/test_metrics.py::test_calculate_metrics",
+            category="APPLICATION_BUG",
+            summary="NullPointer in calculate_metrics",
+            error_message="AttributeError: 'NoneType' object has no attribute 'value'",
+            exception_type="AttributeError",
+            failing_file="app/services/metrics.py",
+            failing_line=3,
+            failing_function="calculate_metrics",
+            fingerprint="fp_repair_auth",
+            status="OPEN",
+        )
+    )
     await db_session.flush()
 
     # 4. Assigned Developer
