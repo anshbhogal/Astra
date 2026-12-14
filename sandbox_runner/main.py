@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 import docker
-from docker.errors import DockerException, NotFound, APIError
+from docker.errors import DockerException, ImageNotFound, NotFound, APIError
 from docker.types import Ulimit
 from fastapi import FastAPI, Header, HTTPException, status, Depends
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -163,6 +163,7 @@ class SandboxExecutionResponse(BaseModel):
     duration_ms: float
     timed_out: bool
     oom_killed: bool
+    infrastructure_error: bool = False
 
 
 _PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9 _.-]{1,80}$")
@@ -365,7 +366,10 @@ def health():
 
 @app.get("/execute/containers", dependencies=[Depends(verify_service_token)])
 def list_active_exec_containers():
-    """Return currently active ephemeral sandbox_exec containers (used by runtime lifecycle verification)."""
+    """Return currently active ephemeral sandbox_exec containers (dev/test verification only)."""
+    env_name = (os.environ.get("ENVIRONMENT") or "development").strip().lower()
+    if env_name not in {"development", "dev", "test", "local"}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     try:
         client = docker.from_env()
     except DockerException as exc:
@@ -440,46 +444,44 @@ def execute_sandbox(payload: SandboxExecutionRequest):
 
     try:
         try:
-            client.images.get(payload.image)
-        except NotFound as exc:
+            container = client.containers.create(
+                image=payload.image,
+                entrypoint=[],
+                command=payload.command,
+                name=f"astra-sandbox-exec-{uuid.uuid4().hex[:12]}",
+                network_mode="none",  # Complete network isolation
+                mem_limit=f"{payload.memory_limit_mb}m",
+                memswap_limit=f"{payload.memory_limit_mb}m",
+                nano_cpus=int(payload.cpu_quota * 1_000_000_000),
+                pids_limit=payload.pids_limit,
+                ulimits=[
+                    Ulimit(name="nofile", soft=256, hard=512),
+                    Ulimit(name="nproc", soft=payload.pids_limit, hard=payload.pids_limit),
+                    Ulimit(name="fsize", soft=50 * 1024 * 1024, hard=50 * 1024 * 1024),
+                ],
+                user="10001:10001",  # Non-root unprivileged execution
+                read_only=True,     # Read-only root filesystem
+                security_opt=["no-new-privileges:true"],
+                cap_drop=["ALL"],
+                tmpfs={
+                    "/tmp": "rw,noexec,nosuid,size=64m",
+                    "/workspace_work": "rw,noexec,nosuid,size=128m",
+                },
+                volumes=volumes,
+                working_dir=working_dir,
+                environment=container_env,
+                labels={
+                    "astra.service": "sandbox_exec",
+                    "astra.ephemeral": "true",
+                    "astra.created_at": str(time.time()),
+                },
+                detach=True
+            )
+        except (ImageNotFound, NotFound) as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Allowlisted image '{payload.image}' is not available locally in Docker.",
             ) from exc
-
-        container = client.containers.create(
-            image=payload.image,
-            entrypoint=[],
-            command=payload.command,
-            name=f"astra-sandbox-exec-{uuid.uuid4().hex[:12]}",
-            network_mode="none",  # Complete network isolation
-            mem_limit=f"{payload.memory_limit_mb}m",
-            memswap_limit=f"{payload.memory_limit_mb}m",
-            nano_cpus=int(payload.cpu_quota * 1_000_000_000),
-            pids_limit=payload.pids_limit,
-            ulimits=[
-                Ulimit(name="nofile", soft=256, hard=512),
-                Ulimit(name="nproc", soft=payload.pids_limit, hard=payload.pids_limit),
-                Ulimit(name="fsize", soft=50 * 1024 * 1024, hard=50 * 1024 * 1024),
-            ],
-            user="10001:10001",  # Non-root unprivileged execution
-            read_only=True,     # Read-only root filesystem
-            security_opt=["no-new-privileges:true"],
-            cap_drop=["ALL"],
-            tmpfs={
-                "/tmp": "rw,noexec,nosuid,size=64m",
-                "/workspace_work": "rw,noexec,nosuid,size=128m",
-            },
-            volumes=volumes,
-            working_dir=working_dir,
-            environment=container_env,
-            labels={
-                "astra.service": "sandbox_exec",
-                "astra.ephemeral": "true",
-                "astra.created_at": str(time.time()),
-            },
-            detach=True
-        )
 
         container.start()
 
@@ -527,7 +529,8 @@ def execute_sandbox(payload: SandboxExecutionRequest):
             stderr=f"Sandbox runner error: {str(exc)}",
             duration_ms=duration_ms,
             timed_out=False,
-            oom_killed=False
+            oom_killed=False,
+            infrastructure_error=True,
         )
 
     finally:
