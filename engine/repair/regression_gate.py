@@ -14,6 +14,7 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
+from engine.execution.sandbox_client import SandboxUnavailableError
 from engine.repair.patch_validator import PatchSanityResult, PatchValidator
 from engine.repair.sandbox_executor import ExecutionResult, SandboxExecutor
 
@@ -265,15 +266,20 @@ class ZeroObservedRegressionGate:
                 tampering=True,
             )
 
-        with tempfile.TemporaryDirectory(prefix="astra_junit_") as outside_dir:
-            outside_path = Path(outside_dir)
-            cache_dir = str(outside_path / "pytest_cache")
+        with tempfile.TemporaryDirectory(prefix="astra_junit_") as fallback_dir:
+            if sandbox.uses_runner and sandbox.junit_out_dir:
+                outside_path = Path(sandbox.junit_out_dir)
+                cache_dir = "/tmp/pytest_cache"
+            else:
+                outside_path = Path(fallback_dir)
+                cache_dir = str(outside_path / "pytest_cache")
 
             # Record conftest.py hashes from clean base commit
             base_conftest_hashes = self._hash_conftest_files(sandbox.worktree_dir)
 
             # Step 0a: Defect test MUST FAIL on base commit (JUnit XML verified)
             base_xml = outside_path / "base_defect.xml"
+            base_xml.unlink(missing_ok=True)
             base_argv = self._build_pytest_junit_argv(defect_test_cmd, str(base_xml), cache_dir)
             if base_argv is None:
                 return self._fail_report(
@@ -282,7 +288,11 @@ class ZeroObservedRegressionGate:
                     "Defect test command must be a verifiable pytest invocation.",
                 )
 
-            base_res = await sandbox.run_test_command(base_argv)
+            try:
+                base_res = await sandbox.run_test_command(base_argv)
+            except SandboxUnavailableError as exc:
+                return self._fail_report(cand_hash, sanity_result, f"Sandbox runner unavailable: {exc}")
+
             if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
                 return self._fail_report(
                     cand_hash,
@@ -340,6 +350,7 @@ class ZeroObservedRegressionGate:
 
             # Step 1: Plausibility Verification (Defect Test on patched code via JUnit XML)
             patched_xml = outside_path / "patched_defect.xml"
+            patched_xml.unlink(missing_ok=True)
             patched_argv = self._build_pytest_junit_argv(defect_test_cmd, str(patched_xml), cache_dir)
             if patched_argv is None:
                 return self._fail_report(
@@ -348,7 +359,10 @@ class ZeroObservedRegressionGate:
                     "Defect test command must be a verifiable pytest invocation.",
                 )
 
-            defect_res = await sandbox.run_test_command(patched_argv)
+            try:
+                defect_res = await sandbox.run_test_command(patched_argv)
+            except SandboxUnavailableError as exc:
+                return self._fail_report(cand_hash, sanity_result, f"Sandbox runner unavailable: {exc}")
             if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
                 return self._fail_report(
                     cand_hash,
@@ -413,6 +427,7 @@ class ZeroObservedRegressionGate:
 
             for idx, r_cmd in enumerate(regression_test_cmds):
                 reg_xml = outside_path / f"regression_{idx}.xml"
+                reg_xml.unlink(missing_ok=True)
                 r_argv = self._build_pytest_junit_argv(r_cmd, str(reg_xml), cache_dir)
                 if r_argv is None:
                     return self._fail_report(
@@ -424,7 +439,17 @@ class ZeroObservedRegressionGate:
                         defect_ms=defect_res.duration_ms,
                     )
 
-                r_res = await sandbox.run_test_command(r_argv)
+                try:
+                    r_res = await sandbox.run_test_command(r_argv)
+                except SandboxUnavailableError as exc:
+                    return self._fail_report(
+                        cand_hash,
+                        sanity_result,
+                        f"Sandbox runner unavailable: {exc}",
+                        plausible=True,
+                        static_ok=True,
+                        defect_ms=defect_res.duration_ms,
+                    )
                 if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
                     return self._fail_report(
                         cand_hash,

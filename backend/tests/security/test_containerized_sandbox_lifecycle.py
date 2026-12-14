@@ -63,9 +63,8 @@ def test_mock_server_startup_and_health_check():
         assert start_res["port"] == port
         assert start_res["container_name"] == f"astra_mock_{proj_id.replace('-', '_')}"
 
-        # 2. Health check probe via internal container network
-        container_name = start_res["container_name"]
-        health_resp = httpx.get(f"http://{container_name}:{port}/health", timeout=5.0)
+        # 2. Health check probe via internal_url (dedicated mock network bound to 127.0.0.1 / host gateway)
+        health_resp = httpx.get(f"{start_res['internal_url']}/health", timeout=5.0)
         assert health_resp.status_code == 200
         data = health_resp.json()
         assert data.get("status") == "healthy"
@@ -142,14 +141,15 @@ async def test_mock_server_service_api_integration(db_session: AsyncSession, dev
         assert res["port"] == port
 
         container_name = res["container_name"]
+        base_url = res.get("internal_url") or f"http://{container_name}:{port}"
 
         # Health probe
-        h_resp = httpx.get(f"http://{container_name}:{port}/health", timeout=5.0)
+        h_resp = httpx.get(f"{base_url}/health", timeout=5.0)
         assert h_resp.status_code == 200
         assert h_resp.json()["status"] == "healthy"
 
         # Dynamic endpoint probe
-        ep_resp = httpx.get(f"http://{container_name}:{port}/api/v1/users/profile", timeout=5.0)
+        ep_resp = httpx.get(f"{base_url}/api/v1/users/profile", timeout=5.0)
         assert ep_resp.status_code == 200
         ep_data = ep_resp.json()
         assert ep_data.get("status") == "success"
@@ -530,7 +530,7 @@ def test_mock_server_template_byte_identical_across_inputs():
     proj_a = f"tpl-a-{uuid.uuid4().hex[:6]}"
     proj_b = f"tpl-b-{uuid.uuid4().hex[:6]}"
     port_a = SandboxServerService.get_suggested_port()
-    client.start_mock_server(
+    res_a = client.start_mock_server(
         project_id=proj_a,
         endpoints=[{"path": "/alpha", "method": "GET", "function_name": "alpha", "parameters": [], "summary": "GET /alpha"}],
         port=port_a,
@@ -538,20 +538,20 @@ def test_mock_server_template_byte_identical_across_inputs():
     )
     try:
         port_b = SandboxServerService.get_suggested_port()
-        client.start_mock_server(
+        res_b = client.start_mock_server(
             project_id=proj_b,
             endpoints=[{"path": "/beta", "method": "POST", "function_name": "beta", "parameters": [], "summary": "POST /beta"}],
             port=port_b,
             project_name="Beta App",
         )
-        ha = httpx.get(f"http://astra_mock_{proj_a.replace('-', '_')}:{port_a}/health", timeout=5.0).json()
-        hb = httpx.get(f"http://astra_mock_{proj_b.replace('-', '_')}:{port_b}/health", timeout=5.0).json()
+        ha = httpx.get(f"{res_a['internal_url']}/health", timeout=5.0).json()
+        hb = httpx.get(f"{res_b['internal_url']}/health", timeout=5.0).json()
         assert ha.get("template_sha256") and len(ha["template_sha256"]) == 64
         assert ha["template_sha256"] == hb["template_sha256"]
 
         # Verify distinct endpoint JSON configs actually serve distinct routes using the same fixed template
-        ra = httpx.get(f"http://astra_mock_{proj_a.replace('-', '_')}:{port_a}/alpha", timeout=5.0)
-        rb = httpx.post(f"http://astra_mock_{proj_b.replace('-', '_')}:{port_b}/beta", timeout=5.0)
+        ra = httpx.get(f"{res_a['internal_url']}/alpha", timeout=5.0)
+        rb = httpx.post(f"{res_b['internal_url']}/beta", timeout=5.0)
         assert ra.status_code == 200 and ra.json()["data"]["project"] == "Alpha App"
         assert rb.status_code == 200 and rb.json()["data"]["project"] == "Beta App"
     finally:

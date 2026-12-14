@@ -7,6 +7,7 @@ read-only test mounts, resource quotas, and deterministic lifecycle cleanup.
 
 import asyncio
 import fnmatch
+import logging
 import os
 import shlex
 import shutil
@@ -22,7 +23,10 @@ try:
 except ImportError:
     resource = None
 
+from engine.execution.sandbox_client import SandboxClient, SandboxUnavailableError
 from engine.repair.patch_validator import PatchValidator
+
+logger = logging.getLogger("astra.apr.sandbox_executor")
 
 
 @dataclass
@@ -45,21 +49,36 @@ class SandboxExecutor:
         base_commit_sha: str = "HEAD",
         timeout_seconds: int = 60,
         network_mode: str = "none",  # Default DENY
-        cpu_quota: float = 2.0,
-        memory_limit_mb: int = 2048,
-        pid_limit: int = 100,
+        cpu_quota: float = 1.0,
+        memory_limit_mb: int = 512,
+        pid_limit: int = 128,
+        job_id: Optional[str] = None,
     ):
         self.repo_path = repo_path
         self.base_commit_sha = base_commit_sha
         self.timeout_seconds = timeout_seconds
         self.network_mode = network_mode
-        self.cpu_quota = cpu_quota
-        self.memory_limit_mb = memory_limit_mb
-        self.pid_limit = pid_limit
+        self.cpu_quota = max(0.1, min(2.0, float(cpu_quota)))
+        self.memory_limit_mb = max(64, min(1024, int(memory_limit_mb)))
+        self.pid_limit = max(16, min(256, int(pid_limit)))
+        self.job_id = (job_id or uuid.uuid4().hex[:12]).replace("-", "_")
 
+        self.job_root_dir: Optional[str] = None
         self.worktree_dir: Optional[str] = None
+        self.base_tests_dir: Optional[str] = None
+        self.junit_out_dir: Optional[str] = None
+        self.ro_overlays: List[str] = []
         self.branch_name: Optional[str] = None
         self.is_git_worktree: bool = False
+        self.uses_runner: bool = False
+
+    @staticmethod
+    def _unsafe_local_allowed() -> bool:
+        env_name = (os.environ.get("ENVIRONMENT") or "development").strip().lower()
+        return (
+            os.environ.get("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION") == "1"
+            and env_name in {"development", "dev", "test", "local"}
+        )
 
     def _build_scrubbed_env(self, env_vars: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         """Build a minimal allowlisted subprocess environment (no host secrets)."""
@@ -118,10 +137,34 @@ class SandboxExecutor:
         return _preexec if os.name == "posix" else None
 
     async def __aenter__(self):
-        """Creates ephemeral Git worktree for branch isolation."""
+        """Creates ephemeral Git worktree under /app/scratch/apr/<job_id> for runner isolation."""
         self.branch_name = f"astra-sandbox-{uuid.uuid4().hex[:10]}"
-        self.worktree_dir = tempfile.mkdtemp(prefix="astra_sb_")
         self.is_git_worktree = False
+        self.ro_overlays = []
+
+        scratch_base = Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch"))
+        if scratch_base.is_dir():
+            apr_root = scratch_base / "apr" / self.job_id
+            apr_root.mkdir(parents=True, exist_ok=True)
+            self.job_root_dir = str(apr_root)
+            self.worktree_dir = str(apr_root / "worktree")
+            self.base_tests_dir = str(apr_root / "base_tests")
+            self.junit_out_dir = str(apr_root / "junit_out")
+            os.makedirs(self.base_tests_dir, exist_ok=True)
+            os.makedirs(self.junit_out_dir, exist_ok=True)
+            try:
+                os.chmod(self.junit_out_dir, 0o777)
+            except OSError:
+                pass
+            self.uses_runner = True
+        else:
+            self.job_root_dir = tempfile.mkdtemp(prefix="astra_apr_")
+            self.worktree_dir = os.path.join(self.job_root_dir, "worktree")
+            self.base_tests_dir = os.path.join(self.job_root_dir, "base_tests")
+            self.junit_out_dir = os.path.join(self.job_root_dir, "junit_out")
+            os.makedirs(self.base_tests_dir, exist_ok=True)
+            os.makedirs(self.junit_out_dir, exist_ok=True)
+            self.uses_runner = False
 
         # Try git worktree add via exec (no shell)
         try:
@@ -140,6 +183,18 @@ class SandboxExecutor:
             await proc.communicate()
             if proc.returncode == 0:
                 self.is_git_worktree = True
+                cfg_proc = await asyncio.create_subprocess_exec(
+                    "git",
+                    "-C",
+                    self.worktree_dir,
+                    "config",
+                    "core.filemode",
+                    "false",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await cfg_proc.communicate()
+                await self._snapshot_base_tests_and_configs()
             else:
                 shutil.rmtree(self.worktree_dir, ignore_errors=True)
                 shutil.copytree(self.repo_path, self.worktree_dir, ignore=shutil.ignore_patterns(".git"))
@@ -148,6 +203,40 @@ class SandboxExecutor:
                 shutil.copytree(self.repo_path, self.worktree_dir, ignore=shutil.ignore_patterns(".git"))
 
         return self
+
+    async def _snapshot_base_tests_and_configs(self) -> None:
+        """Snapshot base-commit test and config files for read-only overlay mounting in runner containers."""
+        if not self.worktree_dir or not self.base_tests_dir or not self.is_git_worktree:
+            return
+        proc_ls = await asyncio.create_subprocess_exec(
+            "git",
+            "-C",
+            self.worktree_dir,
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "HEAD",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        ls_out, _ = await proc_ls.communicate()
+        if proc_ls.returncode != 0:
+            return
+
+        protected = [
+            ln.strip().replace("\\", "/")
+            for ln in ls_out.decode("utf-8", errors="replace").splitlines()
+            if ln.strip() and self._is_test_or_config_path(ln.strip())
+        ]
+        overlays: List[str] = []
+        for rel in protected:
+            src = Path(self.worktree_dir) / rel
+            dst = Path(self.base_tests_dir) / rel
+            if src.is_file() and not src.is_symlink():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                overlays.append(rel)
+        self.ro_overlays = overlays[:64]
 
     async def apply_patch(self, target_rel_path: str, diff_text: str) -> Tuple[bool, str]:
         """
@@ -334,6 +423,63 @@ class SandboxExecutor:
             )
 
         effective_timeout = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
+
+        if self.uses_runner:
+            container_argv = list(argv)
+            if self.junit_out_dir:
+                host_junit_prefix = self.junit_out_dir.replace("\\", "/").rstrip("/") + "/"
+                mapped_argv: List[str] = []
+                for tok in container_argv:
+                    norm_tok = tok.replace("\\", "/")
+                    if norm_tok.startswith(f"--junitxml={host_junit_prefix}"):
+                        rel_xml = norm_tok[len(f"--junitxml={host_junit_prefix}"):]
+                        mapped_argv.append(f"--junitxml=/junit_out/{rel_xml}")
+                    else:
+                        mapped_argv.append(tok)
+                container_argv = mapped_argv
+
+            runner_env: Dict[str, str] = {
+                "PYTHONPATH": "/workspace",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            if env_vars:
+                runner_env.update(env_vars)
+
+            client = SandboxClient()
+            apr_image = os.environ.get("APR_SANDBOX_IMAGE", "astra-sandbox_runner:latest")
+            try:
+                sb_res = await asyncio.to_thread(
+                    client.execute,
+                    command=container_argv,
+                    workspace_path=self.worktree_dir,
+                    timeout_seconds=effective_timeout,
+                    environment=runner_env,
+                    image=apr_image,
+                    memory_limit_mb=self.memory_limit_mb,
+                    pids_limit=self.pid_limit,
+                    cpu_quota=self.cpu_quota,
+                    workspace_writable=True,
+                    overlay_root=self.base_tests_dir if self.ro_overlays else None,
+                    ro_overlays=self.ro_overlays,
+                    output_path=self.junit_out_dir,
+                )
+                return ExecutionResult(
+                    exit_code=sb_res.exit_code,
+                    passed=(sb_res.exit_code == 0 and not sb_res.timed_out),
+                    stdout=sb_res.stdout,
+                    stderr=sb_res.stderr,
+                    duration_ms=sb_res.duration_ms,
+                    timed_out=sb_res.timed_out,
+                )
+            except SandboxUnavailableError:
+                if not self._unsafe_local_allowed():
+                    raise
+                logger.warning(
+                    "SECURITY WARNING: sandbox_runner unavailable for APR; using unsafe host-process fallback under ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1."
+                )
+        elif not self._unsafe_local_allowed():
+            raise SandboxUnavailableError("APR sandbox runner workspace (/app/scratch) is unavailable and unsafe local execution is disabled.")
+
         start_time = asyncio.get_event_loop().time()
         env = self._build_scrubbed_env(env_vars)
         proc = None
@@ -403,7 +549,7 @@ class SandboxExecutor:
             )
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Cleans up worktree and git branch."""
+        """Cleans up worktree, git branch, and APR scratch workspace."""
         if self.worktree_dir and os.path.exists(self.worktree_dir):
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -436,3 +582,5 @@ class SandboxExecutor:
                     pass
 
             shutil.rmtree(self.worktree_dir, ignore_errors=True)
+        if self.job_root_dir and os.path.exists(self.job_root_dir):
+            shutil.rmtree(self.job_root_dir, ignore_errors=True)

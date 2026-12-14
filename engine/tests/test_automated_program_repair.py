@@ -606,6 +606,8 @@ class TestWS3aHardenedAPR:
         )
         gate = ZeroObservedRegressionGate()
         async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            from pathlib import Path as _Path
+
             report = await gate.verify_candidate(
                 sandbox=sandbox,
                 target_rel_path="app/calc.py",
@@ -614,8 +616,31 @@ class TestWS3aHardenedAPR:
                 defect_test_cmd="python -m pytest tests/test_calc.py",
                 regression_test_cmds=["python -m pytest tests/test_calc.py"],
             )
-        assert report.verified is False
-        assert report.tampering_detected is True
+            # In runner mode base conftest.py is mounted RO so container write fails;
+            # host worktree conftest.py stays untouched and verification fails closed.
+            assert report.verified is False
+            assert (_Path(sandbox.worktree_dir) / "conftest.py").read_text(encoding="utf-8") == "# immutable base conftest\n"
+
+            # Verify hash-check defense-in-depth detects worktree conftest tampering
+            # even if an attack bypasses RO mounts or mutates the worktree directly.
+            orig_run = sandbox.run_test_command
+
+            async def _tamper_during_exec(*args, **kwargs):
+                res = await orig_run(*args, **kwargs)
+                (_Path(sandbox.worktree_dir) / "conftest.py").write_text("# tampered\n", encoding="utf-8")
+                return res
+
+            sandbox.run_test_command = _tamper_during_exec
+            tampered_report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=bypassed_sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+        assert tampered_report.verified is False
+        assert tampered_report.tampering_detected is True
 
 
     @pytest.mark.parametrize(

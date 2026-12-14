@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir fastapi==0.114.2 uvicorn==0.30.6 docker==7.1.0 httpx==0.28.1 pydantic==2.13.5
+RUN pip install --no-cache-dir fastapi==0.114.2 uvicorn==0.30.6 docker==7.1.0 httpx==0.28.1 pydantic==2.13.5 pytest==8.3.5
 
 COPY . /app
 

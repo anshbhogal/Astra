@@ -47,13 +47,17 @@ class SandboxClient:
         memory_limit_mb: int = 512,
         pids_limit: int = 128,
         cpu_quota: float = 1.0,
+        workspace_writable: bool = False,
+        overlay_root: Optional[str] = None,
+        ro_overlays: Optional[List[str]] = None,
+        output_path: Optional[str] = None,
     ) -> SandboxResult:
         """Dispatches execution to the sandbox_runner container."""
         headers = {
             "X-Sandbox-Token": self.service_token,
             "Content-Type": "application/json"
         }
-        payload = {
+        payload: Dict[str, Any] = {
             "command": command,
             "workspace_path": workspace_path,
             "timeout_seconds": timeout_seconds,
@@ -63,6 +67,14 @@ class SandboxClient:
             "pids_limit": pids_limit,
             "cpu_quota": cpu_quota
         }
+        if workspace_writable:
+            payload["workspace_writable"] = True
+        if overlay_root is not None:
+            payload["overlay_root"] = overlay_root
+        if ro_overlays:
+            payload["ro_overlays"] = list(ro_overlays)
+        if output_path is not None:
+            payload["output_path"] = output_path
 
         try:
             with httpx.Client(timeout=timeout_seconds + 10) as client:

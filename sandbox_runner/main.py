@@ -5,29 +5,83 @@ and manages isolated mock-server containers for project API testing.
 Runs on an internal isolated Docker network; communicates with Docker daemon via mounted socket.
 """
 
+from contextlib import asynccontextmanager
 import hmac
 import json
 import logging
 import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import socket
 import time
+import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 import docker
 from docker.errors import DockerException, NotFound, APIError
+from docker.types import Ulimit
 from fastapi import FastAPI, Header, HTTPException, status, Depends
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import httpx
 
 
+logger = logging.getLogger("astra.sandbox_runner")
+
+ALLOWED_IMAGES = {
+    img.strip()
+    for img in os.environ.get("ALLOWED_IMAGES", "python:3.11-slim,astra-sandbox_runner:latest").split(",")
+    if img.strip()
+}
+SANDBOX_SCRATCH_ROOT = os.path.realpath(os.environ.get("SANDBOX_SCRATCH_ROOT", "/app/scratch"))
+SANDBOX_MOCK_NETWORK = os.environ.get("SANDBOX_MOCK_NETWORK", "astra_sandbox_net").strip()
+SANDBOX_MOCK_BIND_HOST = os.environ.get("SANDBOX_MOCK_BIND_HOST", "127.0.0.1").strip()
+_HOST_SCRATCH_ROOT_CACHE: Optional[str] = None
+
+
+def _sweep_orphaned_containers() -> int:
+    """Remove orphaned sandbox execution containers and dead/expired mock servers."""
+    cleaned = 0
+    try:
+        client = docker.from_env()
+        exec_orphans = client.containers.list(all=True, filters={"label": "astra.service=sandbox_exec"})
+        for c in exec_orphans:
+            try:
+                c.remove(force=True)
+                cleaned += 1
+            except Exception:
+                pass
+
+        mock_containers = client.containers.list(all=True, filters={"label": "astra.service=mock_server"})
+        now = time.time()
+        for c in mock_containers:
+            try:
+                labels = c.labels or {}
+                created_at = float(labels.get("astra.created_at", now))
+                timeout_s = float(labels.get("astra.timeout_seconds", 1800))
+                if c.status != "running" or (now - created_at) > timeout_s:
+                    c.stop(timeout=1)
+                    c.remove(force=True)
+                    cleaned += 1
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.warning("Orphan container sweep skipped: %s", exc)
+    return cleaned
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _sweep_orphaned_containers()
+    yield
+    _sweep_orphaned_containers()
+
+
 app = FastAPI(
     title="ASTRA Sandbox Runner",
     version="2.0.0",
-    description="Internal isolated execution service for untrusted test, repository, and mock server execution"
+    description="Internal isolated execution service for untrusted test, repository, and mock server execution",
+    lifespan=_lifespan,
 )
-
-logger = logging.getLogger("astra.sandbox_runner")
 
 DEFAULT_SERVICE_TOKEN = "astra_sandbox_runner_internal_token_2026"
 SERVICE_TOKEN = os.environ.get("SANDBOX_SERVICE_TOKEN", DEFAULT_SERVICE_TOKEN)
@@ -86,8 +140,14 @@ def verify_service_token(x_sandbox_token: Optional[str] = Header(None, alias="X-
 
 
 class SandboxExecutionRequest(BaseModel):
-    command: List[str] = Field(..., description="Structured argv list, never shell string")
-    workspace_path: Optional[str] = Field(None, description="Host workspace directory to mount read-only")
+    model_config = ConfigDict(extra="forbid")
+
+    command: List[str] = Field(..., min_length=1, max_length=64, description="Structured argv list, never shell string")
+    workspace_path: Optional[str] = Field(None, description="Scratch workspace directory strictly under /app/scratch")
+    workspace_writable: bool = Field(False, description="Mount workspace_path read-write (used only for isolated APR worktrees)")
+    overlay_root: Optional[str] = Field(None, description="Scratch base-test snapshot directory strictly under /app/scratch")
+    ro_overlays: List[str] = Field(default_factory=list, max_length=64, description="Relative paths under overlay_root to mount RO into /workspace")
+    output_path: Optional[str] = Field(None, description="Scratch directory strictly under /app/scratch mounted RW at /junit_out")
     timeout_seconds: int = Field(30, ge=1, le=120, description="Hard timeout in seconds")
     environment: Optional[Dict[str, str]] = Field(None, description="Container environment variables")
     image: str = Field("python:3.11-slim", description="Base container execution image")
@@ -222,17 +282,116 @@ class MockServerStatusResponse(BaseModel):
     error: Optional[str] = None
 
 
+def _get_host_scratch_root(client: docker.DockerClient) -> str:
+    """Resolve host bind source corresponding to /app/scratch for Docker-out-of-Docker mounts."""
+    global _HOST_SCRATCH_ROOT_CACHE
+    if _HOST_SCRATCH_ROOT_CACHE:
+        return _HOST_SCRATCH_ROOT_CACHE
+    explicit = (os.environ.get("SANDBOX_HOST_SCRATCH_DIR") or "").strip()
+    if explicit:
+        _HOST_SCRATCH_ROOT_CACHE = explicit
+        return explicit
+    try:
+        self_c = client.containers.get(socket.gethostname())
+        for m in self_c.attrs.get("Mounts") or []:
+            if m.get("Destination") == "/app/scratch" and m.get("Source"):
+                _HOST_SCRATCH_ROOT_CACHE = str(m["Source"])
+                return _HOST_SCRATCH_ROOT_CACHE
+    except Exception:
+        pass
+    return SANDBOX_SCRATCH_ROOT
+
+
+def _resolve_scratch_subpath(raw_path: str, client: docker.DockerClient) -> Tuple[Path, str]:
+    """
+    Strictly jail a path under SANDBOX_SCRATCH_ROOT, rejecting '..', symlinks, and root itself.
+    Returns (container_path, host_bind_source_path).
+    """
+    if not raw_path or "\x00" in raw_path:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid scratch path.")
+
+    normalized = raw_path.replace("\\", "/").strip()
+    if ".." in Path(normalized).parts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path traversal '..' is forbidden in workspace_path.")
+
+    root_p = Path(SANDBOX_SCRATCH_ROOT)
+    candidate_p = Path(normalized)
+    if not candidate_p.is_absolute():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="workspace_path must be an absolute path inside /app/scratch.")
+
+    try:
+        rel_parts = candidate_p.relative_to(root_p).parts
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="workspace_path must reside strictly inside /app/scratch.")
+
+    if not rel_parts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="workspace_path cannot be the scratch root itself.")
+
+    # Reject any symlink component from scratch root down to target
+    cur = root_p
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Symlinks are forbidden in sandbox workspace_path.")
+
+    real_target = Path(os.path.realpath(str(candidate_p)))
+    try:
+        real_rel = real_target.relative_to(root_p)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resolved workspace_path escapes /app/scratch.")
+    if not real_rel.parts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="workspace_path cannot resolve to scratch root.")
+    if not real_target.exists():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="workspace_path does not exist inside /app/scratch.")
+
+    host_root = _get_host_scratch_root(client)
+    if ":" in host_root or "\\" in host_root:
+        host_bind = str(PureWindowsPath(host_root).joinpath(*real_rel.parts))
+    else:
+        host_bind = str(PurePosixPath(host_root).joinpath(*real_rel.parts))
+    return real_target, host_bind
+
+
 @app.get("/health")
 def health():
-    return {"status": "healthy", "service": "astra_sandbox_runner"}
+    return {
+        "status": "healthy",
+        "service": "astra_sandbox_runner",
+        "socket_proxy_mode": bool(os.environ.get("DOCKER_HOST")),
+        "mock_network": SANDBOX_MOCK_NETWORK,
+        "allowed_images": sorted(ALLOWED_IMAGES),
+    }
+
+
+@app.get("/execute/containers", dependencies=[Depends(verify_service_token)])
+def list_active_exec_containers():
+    """Return currently active ephemeral sandbox_exec containers (used by runtime lifecycle verification)."""
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Docker daemon connection failed: {exc}")
+    containers = client.containers.list(all=True, filters={"label": "astra.service=sandbox_exec"})
+    return {
+        "active_containers": [
+            {"id": c.id[:12], "name": c.name, "status": c.status}
+            for c in containers
+        ]
+    }
 
 
 @app.post("/execute", response_model=SandboxExecutionResponse, dependencies=[Depends(verify_service_token)])
 def execute_sandbox(payload: SandboxExecutionRequest):
     """
     Spawns an ephemeral, resource-constrained container to execute the provided command.
-    Enforces non-root, network isolation, PID limits, memory limits, and hard execution timeouts.
+    Enforces image allowlist, scratch-jailed non-symlink mounts, entrypoint=[], network_mode=none,
+    non-root user, read-only rootfs, dropped capabilities, ulimits, and hard timeout removal.
     """
+    if payload.image not in ALLOWED_IMAGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Image '{payload.image}' is not in ALLOWED_IMAGES.",
+        )
+
     try:
         client = docker.from_env()
     except DockerException as exc:
@@ -241,12 +400,35 @@ def execute_sandbox(payload: SandboxExecutionRequest):
             detail=f"Docker daemon connection failed: {exc}"
         )
 
-    volumes = {}
+    volumes: Dict[str, Dict[str, str]] = {}
     working_dir = "/workspace_work"
 
-    if payload.workspace_path and os.path.exists(payload.workspace_path):
-        volumes[payload.workspace_path] = {"bind": "/workspace", "mode": "ro"}
+    if payload.workspace_path is not None:
+        _, host_ws = _resolve_scratch_subpath(payload.workspace_path, client)
+        ws_mode = "rw" if payload.workspace_writable else "ro"
+        volumes[host_ws] = {"bind": "/workspace", "mode": ws_mode}
         working_dir = "/workspace"
+
+    if payload.ro_overlays:
+        if payload.overlay_root is None or payload.workspace_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="overlay_root and workspace_path are required when ro_overlays are specified.",
+            )
+        overlay_container_root, _ = _resolve_scratch_subpath(payload.overlay_root, client)
+        for rel_raw in payload.ro_overlays:
+            rel_norm = rel_raw.replace("\\", "/").strip().lstrip("/")
+            if not rel_norm or ".." in Path(rel_norm).parts or "\x00" in rel_norm:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid ro_overlay relative path.")
+            overlay_item = overlay_container_root / rel_norm
+            if overlay_item.is_symlink() or not overlay_item.exists():
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid overlay path '{rel_norm}'.")
+            _, host_overlay = _resolve_scratch_subpath(str(overlay_item), client)
+            volumes[host_overlay] = {"bind": f"/workspace/{rel_norm}", "mode": "ro"}
+
+    if payload.output_path is not None:
+        _, host_out = _resolve_scratch_subpath(payload.output_path, client)
+        volumes[host_out] = {"bind": "/junit_out", "mode": "rw"}
 
     container_env = payload.environment.copy() if payload.environment else {}
     container_env["PYTHONUNBUFFERED"] = "1"
@@ -259,28 +441,43 @@ def execute_sandbox(payload: SandboxExecutionRequest):
     try:
         try:
             client.images.get(payload.image)
-        except NotFound:
-            client.images.pull(payload.image)
+        except NotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Allowlisted image '{payload.image}' is not available locally in Docker.",
+            ) from exc
 
         container = client.containers.create(
             image=payload.image,
+            entrypoint=[],
             command=payload.command,
+            name=f"astra-sandbox-exec-{uuid.uuid4().hex[:12]}",
             network_mode="none",  # Complete network isolation
             mem_limit=f"{payload.memory_limit_mb}m",
             memswap_limit=f"{payload.memory_limit_mb}m",
             nano_cpus=int(payload.cpu_quota * 1_000_000_000),
             pids_limit=payload.pids_limit,
+            ulimits=[
+                Ulimit(name="nofile", soft=256, hard=512),
+                Ulimit(name="nproc", soft=payload.pids_limit, hard=payload.pids_limit),
+                Ulimit(name="fsize", soft=50 * 1024 * 1024, hard=50 * 1024 * 1024),
+            ],
             user="10001:10001",  # Non-root unprivileged execution
             read_only=True,     # Read-only root filesystem
             security_opt=["no-new-privileges:true"],
             cap_drop=["ALL"],
             tmpfs={
                 "/tmp": "rw,noexec,nosuid,size=64m",
-                "/workspace_work": "rw,size=128m"
+                "/workspace_work": "rw,noexec,nosuid,size=128m",
             },
             volumes=volumes,
             working_dir=working_dir,
             environment=container_env,
+            labels={
+                "astra.service": "sandbox_exec",
+                "astra.ephemeral": "true",
+                "astra.created_at": str(time.time()),
+            },
             detach=True
         )
 
@@ -320,6 +517,8 @@ def execute_sandbox(payload: SandboxExecutionRequest):
             oom_killed=oom_killed
         )
 
+    except HTTPException:
+        raise
     except Exception as exc:
         duration_ms = round((time.time() - start_time) * 1000, 2)
         return SandboxExecutionResponse(
@@ -343,27 +542,25 @@ def execute_sandbox(payload: SandboxExecutionRequest):
 # Containerized Mock Server Lifecycle Endpoints (P0.5)
 # ==============================================================================
 
-def _resolve_mock_network(client: docker.DockerClient) -> str:
-    """Resolve the Docker network this sandbox_runner container belongs to."""
-    explicit = os.environ.get("SANDBOX_DOCKER_NETWORK")
-    if explicit:
-        return explicit
-    try:
-        self_container = client.containers.get(socket.gethostname())
-        nets = list((self_container.attrs.get("NetworkSettings", {}).get("Networks") or {}).keys())
-        if nets:
-            return nets[0]
-    except Exception:
-        pass
-    return "astra_default"
+def _probe_host_for_mock_bind() -> str:
+    if SANDBOX_MOCK_BIND_HOST in {"127.0.0.1", "0.0.0.0", "localhost"}:
+        return "host.docker.internal"
+    return SANDBOX_MOCK_BIND_HOST
 
 
 @app.post("/server/start", response_model=MockServerStatusResponse, dependencies=[Depends(verify_service_token)])
 def start_mock_server(payload: MockServerStartRequest):
     """
-    Spawns an isolated, non-root, resource-constrained container running the generated mock server.
-    Ensures zero host-side execution.
+    Spawns an isolated, non-root, resource-constrained container running the baked mock server template.
+    Uses dedicated SANDBOX_MOCK_NETWORK and binds published ports to SANDBOX_MOCK_BIND_HOST (127.0.0.1 default).
     """
+    mock_image = "astra-sandbox_runner:latest"
+    if mock_image not in ALLOWED_IMAGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Mock server image '{mock_image}' is not allowlisted.",
+        )
+
     try:
         client = docker.from_env()
     except DockerException as exc:
@@ -394,7 +591,8 @@ def start_mock_server(payload: MockServerStartRequest):
     })
     try:
         container = client.containers.create(
-            image="astra-sandbox_runner:latest",
+            image=mock_image,
+            entrypoint=[],
             command=["python", "/app/mock_template.py", str(payload.port)],
             environment={
                 "ASTRA_MOCK_CONFIG": mock_config_json,
@@ -410,13 +608,19 @@ def start_mock_server(payload: MockServerStartRequest):
             memswap_limit=f"{payload.memory_limit_mb}m",
             pids_limit=payload.pids_limit,
             nano_cpus=int(payload.cpu_quota * 1_000_000_000),
-            ports={f"{payload.port}/tcp": ("0.0.0.0", payload.port)},
-            network=_resolve_mock_network(client),
+            ulimits=[
+                Ulimit(name="nofile", soft=256, hard=512),
+                Ulimit(name="nproc", soft=payload.pids_limit, hard=payload.pids_limit),
+                Ulimit(name="fsize", soft=50 * 1024 * 1024, hard=50 * 1024 * 1024),
+            ],
+            ports={f"{payload.port}/tcp": (SANDBOX_MOCK_BIND_HOST, payload.port)},
+            network=SANDBOX_MOCK_NETWORK,
             labels={
                 "astra.service": "mock_server",
                 "astra.project_id": payload.project_id,
                 "astra.port": str(payload.port),
                 "astra.mode": payload.mode,
+                "astra.network": SANDBOX_MOCK_NETWORK,
                 "astra.created_at": str(time.time()),
                 "astra.timeout_seconds": str(payload.timeout_seconds),
             },
@@ -435,10 +639,11 @@ def start_mock_server(payload: MockServerStartRequest):
             detail=f"Failed to spawn mock server container: {exc}"
         )
 
-    # 3. Wait for readiness probe via container internal network
+    # 3. Wait for readiness probe via host-bound loopback/gateway
+    probe_host = _probe_host_for_mock_bind()
     ready = False
     start_wait = time.time()
-    health_url = f"http://{container_name}:{payload.port}/health"
+    health_url = f"http://{probe_host}:{payload.port}/health"
 
     while (time.time() - start_wait) < 5.0:
         container.reload()
@@ -473,8 +678,8 @@ def start_mock_server(payload: MockServerStartRequest):
         port=payload.port,
         container_id=container.id[:12],
         container_name=container_name,
-        base_url=f"http://localhost:{payload.port}",
-        internal_url=f"http://{container_name}:{payload.port}",
+        base_url=f"http://{SANDBOX_MOCK_BIND_HOST}:{payload.port}",
+        internal_url=f"http://{probe_host}:{payload.port}",
         mode=payload.mode,
         started_at=datetime.now(timezone.utc).isoformat(),
         uptime_seconds=round(time.time() - start_wait, 1)
@@ -540,6 +745,7 @@ def get_mock_server_status(project_id: str):
 
     uptime = round(time.time() - created_at, 1)
     started_at_str = datetime.fromtimestamp(created_at, timezone.utc).isoformat()
+    probe_host = _probe_host_for_mock_bind()
 
     return MockServerStatusResponse(
         project_id=project_id,
@@ -547,8 +753,8 @@ def get_mock_server_status(project_id: str):
         port=port,
         container_id=container.id[:12],
         container_name=container_name,
-        base_url=f"http://localhost:{port}" if port else None,
-        internal_url=f"http://{container_name}:{port}" if port else None,
+        base_url=f"http://{SANDBOX_MOCK_BIND_HOST}:{port}" if port else None,
+        internal_url=f"http://{probe_host}:{port}" if port else None,
         mode=mode,
         started_at=started_at_str,
         uptime_seconds=uptime
