@@ -4,10 +4,13 @@ Interface used by backend services, Celery workers, and test execution adapters
 to execute repository code in isolated, ephemeral sandbox containers.
 """
 
+import logging
 import os
 from typing import Dict, List, Optional, Any
 import httpx
 from pydantic import BaseModel
+
+logger = logging.getLogger("astra.sandbox_client")
 
 
 class SandboxResult(BaseModel):
@@ -72,7 +75,29 @@ class SandboxClient:
                     oom_killed=False
                 )
         except Exception as exc:
-            # Fallback if sandbox_runner container is not running (e.g. during local offline test)
+            env_name = (os.environ.get("ENVIRONMENT") or "development").strip().lower()
+            allow_unsafe = (
+                os.environ.get("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION") == "1"
+                and env_name in {"development", "dev", "test", "local"}
+            )
+            if not allow_unsafe:
+                logger.error(
+                    "Sandbox runner unavailable (%s); unsafe local execution fallback is disabled.",
+                    type(exc).__name__,
+                )
+                return SandboxResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr="Sandbox runner unavailable and unsafe local execution fallback is disabled.",
+                    duration_ms=0.0,
+                    timed_out=False,
+                    oom_killed=False,
+                )
+            logger.warning(
+                "SECURITY WARNING: Sandbox runner unreachable (%s); executing locally under ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1 in '%s' environment.",
+                type(exc).__name__,
+                env_name,
+            )
             return self._local_isolated_execute(command, workspace_path, timeout_seconds, environment)
 
     def _local_isolated_execute(
@@ -86,9 +111,15 @@ class SandboxClient:
         import time
 
         start = time.time()
-        env = os.environ.copy()
-        if environment:
-            env.update(environment)
+        env: Dict[str, str] = {}
+        if "PATH" in os.environ:
+            env["PATH"] = os.environ["PATH"]
+        if "LANG" in os.environ:
+            env["LANG"] = os.environ["LANG"]
+        if environment and environment.get("PYTHONPATH"):
+            env["PYTHONPATH"] = environment["PYTHONPATH"]
+        elif os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
 
         try:
             proc = subprocess.run(

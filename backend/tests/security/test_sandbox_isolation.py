@@ -21,8 +21,10 @@ def get_docker_client():
         pytest.skip("Docker daemon not accessible from test runner environment")
 
 
-def test_sandbox_client_fallback_execution():
-    """Verify SandboxClient successfully executes command in isolated fallback mode."""
+def test_sandbox_client_fallback_execution(monkeypatch):
+    """Verify SandboxClient executes local fallback ONLY when ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1 in dev/test."""
+    monkeypatch.setenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", "1")
+    monkeypatch.setenv("ENVIRONMENT", "test")
     client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
     res = client.execute(command=["python", "-c", "print('ASTRA_SANDBOX_OK')"])
     assert res.exit_code == 0
@@ -31,13 +33,61 @@ def test_sandbox_client_fallback_execution():
     assert not res.oom_killed
 
 
-def test_sandbox_client_timeout_containment():
-    """Verify SandboxClient enforces timeout when command exceeds timeout limit."""
+def test_sandbox_client_timeout_containment(monkeypatch):
+    """Verify SandboxClient enforces timeout when command exceeds timeout limit under explicit unsafe fallback."""
+    monkeypatch.setenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", "1")
+    monkeypatch.setenv("ENVIRONMENT", "test")
     client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
     res = client.execute(command=["python", "-c", "import time; time.sleep(10)"], timeout_seconds=2)
     assert res.exit_code == 124
     assert res.timed_out is True
     assert "TIMEOUT" in res.stderr
+
+
+def test_sandbox_client_fails_closed_without_unsafe_flag(monkeypatch):
+    """WS3a (3.1): SandboxClient must fail closed when runner is unreachable and ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION is unset."""
+    monkeypatch.delenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
+    res = client.execute(command=["python", "-c", "print('SHOULD_NOT_RUN')"])
+    assert res.exit_code != 0
+    assert "SHOULD_NOT_RUN" not in res.stdout
+    assert "disabled" in res.stderr.lower() or "unavailable" in res.stderr.lower()
+
+
+def test_sandbox_client_unsafe_fallback_blocked_in_production(monkeypatch):
+    """WS3a (3.1): Unsafe local fallback must NEVER run in production even when ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1."""
+    monkeypatch.setenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", "1")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
+    res = client.execute(command=["python", "-c", "print('SHOULD_NOT_RUN_PROD')"])
+    assert res.exit_code != 0
+    assert "SHOULD_NOT_RUN_PROD" not in res.stdout
+
+
+def test_sandbox_client_unsafe_fallback_scrubs_env_and_logs_warning(monkeypatch, caplog):
+    """WS3a (3.1): Explicit unsafe fallback emits a loud WARNING and passes only allowlisted env vars."""
+    import logging
+
+    monkeypatch.setenv("ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION", "1")
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setenv("JWT_SECRET", "top_secret_jwt_value_12345")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret:pw@postgres/db")
+
+    caplog.set_level(logging.WARNING)
+    client = SandboxClient(runner_url="http://non-existent-sandbox-host:9999")
+    res = client.execute(
+        command=[
+            "python",
+            "-c",
+            "import os; print(os.environ.get('JWT_SECRET', 'NONE'), os.environ.get('DATABASE_URL', 'NONE'), sorted(os.environ.keys()))",
+        ]
+    )
+    assert res.exit_code == 0
+    assert "top_secret_jwt_value_12345" not in res.stdout
+    assert "postgresql://" not in res.stdout
+    assert "NONE NONE" in res.stdout
+    assert any("UNSAFE" in r.getMessage().upper() or "SANDBOX" in r.getMessage().upper() for r in caplog.records)
 
 
 def test_sandbox_client_live_runner_execution():
