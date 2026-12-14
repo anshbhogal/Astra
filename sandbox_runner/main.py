@@ -6,16 +6,18 @@ Runs on an internal isolated Docker network; communicates with Docker daemon via
 """
 
 import hmac
+import json
 import logging
 import os
+import re
 import socket
 import time
 from datetime import datetime, timezone
-from typing import Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 import docker
 from docker.errors import DockerException, NotFound, APIError
 from fastapi import FastAPI, Header, HTTPException, status, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import httpx
 
 
@@ -103,17 +105,39 @@ class SandboxExecutionResponse(BaseModel):
     oom_killed: bool
 
 
+_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9 _.-]{1,80}$")
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 # Mock Server Lifecycle Models
 class MockServerStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     project_id: str
-    server_code: str
-    port: int
+    endpoints: List[Dict[str, Any]] = Field(default_factory=list)
+    port: int = Field(..., ge=1, le=65535)
     project_name: Optional[str] = "Project"
     mode: str = "HYBRID"
     timeout_seconds: int = Field(1800, ge=1, le=7200, description="Maximum lifespan before automated cleanup")
     memory_limit_mb: int = Field(512, ge=64, le=1024)
     pids_limit: int = Field(64, ge=16, le=128)
     cpu_quota: float = Field(1.0, ge=0.1, le=2.0)
+
+    @field_validator("project_id")
+    @classmethod
+    def _validate_project_id(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not _PROJECT_ID_RE.match(cleaned):
+            raise ValueError("Invalid project_id format")
+        return cleaned
+
+    @field_validator("project_name")
+    @classmethod
+    def _validate_project_name(cls, value: Optional[str]) -> str:
+        cleaned = (value or "Project").strip()
+        if not _PROJECT_NAME_RE.match(cleaned):
+            raise ValueError("project_name contains disallowed characters")
+        return cleaned
 
 
 class MockServerStatusResponse(BaseModel):
@@ -293,12 +317,21 @@ def start_mock_server(payload: MockServerStartRequest):
     except Exception:
         pass
 
-    # 2. Spawn isolated mock server container
+    # 2. Spawn isolated mock server container using baked immutable template
     container = None
+    mock_config_json = json.dumps({
+        "project_name": payload.project_name or "Project",
+        "endpoints": payload.endpoints,
+        "mode": payload.mode,
+    })
     try:
         container = client.containers.create(
             image="astra-sandbox_runner:latest",
-            command=["python", "-c", payload.server_code, str(payload.port)],
+            command=["python", "/app/mock_template.py", str(payload.port)],
+            environment={
+                "ASTRA_MOCK_CONFIG": mock_config_json,
+                "PYTHONUNBUFFERED": "1",
+            },
             name=container_name,
             user="10001:10001",  # Strict non-root execution
             read_only=True,      # Read-only root filesystem

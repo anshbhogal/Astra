@@ -6,6 +6,7 @@ Guarantees zero host-side execution of untrusted mock scripts.
 
 import asyncio
 import os
+import re
 import socket
 import uuid
 from datetime import datetime, timezone
@@ -147,15 +148,15 @@ class SandboxServerService:
             for ep in endpoints
         ]
 
-        # 4. Generate mock server code
-        server_code = cls._generate_mock_server_code(project.name, endpoints_data)
+        # 4. Validate project_name strictly and pass structured endpoint data only (zero code generation)
+        safe_project_name = cls.validate_project_name(project.name)
 
         # 5. Dispatch container launch to isolated sandbox runner
         return cls._get_client().start_mock_server(
             project_id=pid_str,
-            server_code=server_code,
             port=target_port,
-            project_name=project.name,
+            project_name=safe_project_name,
+            endpoints=endpoints_data,
             mode=chosen_mode,
             timeout_seconds=1800,  # 30-minute automated expiry
             memory_limit_mb=512,
@@ -163,84 +164,12 @@ class SandboxServerService:
             cpu_quota=1.0,
         )
 
-    @staticmethod
-    def _generate_mock_server_code(project_name: str, endpoints: List[Dict[str, Any]]) -> str:
-        """Generates self-contained FastAPI mock server Python code."""
-        code_lines = [
-            "import json",
-            "import sys",
-            "import uvicorn",
-            "from fastapi import FastAPI, Request, Response",
-            "from fastapi.responses import JSONResponse",
-            "from fastapi.middleware.cors import CORSMiddleware",
-            "",
-            "app = FastAPI(",
-            f'    title="Astra Dynamic Sandbox - {project_name}",',
-            '    version="1.0.0",',
-            '    docs_url="/docs"',
-            ")",
-            "",
-            "app.add_middleware(",
-            "    CORSMiddleware,",
-            "    allow_origins=['*'],",
-            "    allow_credentials=True,",
-            "    allow_methods=['*'],",
-            "    allow_headers=['*'],",
-            ")",
-            "",
-            f"REGISTERED_ENDPOINTS = {repr(endpoints)}",
-            "",
-            "@app.get('/health')",
-            "async def health_check():",
-            f"    return {{'status': 'healthy', 'service': '{project_name}', 'registered_routes': len(REGISTERED_ENDPOINTS)}}",
-            "",
-            "@app.get('/')",
-            "async def root_index():",
-            f"    return {{'message': 'Welcome to {project_name} Sandbox API', 'status': 'operational'}}",
-            "",
-            "@app.api_route('/{path:path}', methods=['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'])",
-            "async def handle_dynamic_route(request: Request, path: str):",
-            "    norm_path = '/' + path.strip('/')",
-            "    method = request.method.upper()",
-            "",
-            "    # Special case: direct health",
-            "    if norm_path == '/health':",
-            "        return {'status': 'healthy', 'uptime': 'active'}",
-            "",
-            "    # Find matching endpoint",
-            "    matched = None",
-            "    for ep in REGISTERED_ENDPOINTS:",
-            "        ep_path = ep['path'].strip('/')",
-            "        if ep['method'].upper() == method and (norm_path == '/' + ep_path or path.startswith(ep_path)):",
-            "            matched = ep",
-            "            break",
-            "",
-            "    # Auth check simulation if endpoint requires authentication and request lacks Authorization",
-            "    if matched and matched.get('auth_required'):",
-            "        auth_hdr = request.headers.get('authorization')",
-            "        if not auth_hdr:",
-            "            return JSONResponse(",
-            "                status_code=401,",
-            "                content={'detail': 'Authentication credentials were not provided.'}",
-            "            )",
-            "",
-            "    # Default realistic JSON response",
-            "    return JSONResponse(",
-            "        status_code=200,",
-            "        content={",
-            "            'status': 'success',",
-            "            'endpoint': norm_path,",
-            "            'method': method,",
-            "            'data': {",
-            "                'id': 'test_sandbox_123',",
-            "                'simulated': True,",
-            "                'project': '" + project_name + "'",
-            "            }",
-            "        }",
-            "    )",
-            "",
-            "if __name__ == '__main__':",
-            "    port_val = int(sys.argv[1]) if len(sys.argv) > 1 else 5000",
-            "    uvicorn.run(app, host='0.0.0.0', port=port_val, log_level='warning')",
-        ]
-        return "\n".join(code_lines)
+    PROJECT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9 _.-]{1,80}$")
+
+    @classmethod
+    def validate_project_name(cls, project_name: Optional[str]) -> str:
+        """Validate project name against strict safe character allowlist before mock dispatch."""
+        cleaned = (project_name or "").strip()
+        if not cleaned or not cls.PROJECT_NAME_PATTERN.match(cleaned):
+            raise ValueError("Invalid project_name: only alphanumeric characters, spaces, '_', '.', and '-' (max 80 chars) are allowed.")
+        return cleaned

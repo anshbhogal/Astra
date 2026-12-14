@@ -47,28 +47,13 @@ def test_mock_server_startup_and_health_check():
     client = SandboxClient(runner_url=RUNNER_URL, service_token=SERVICE_TOKEN)
     proj_id = f"test-p05-{uuid.uuid4().hex[:8]}"
     port = SandboxServerService.get_suggested_port()
-
-    server_code = f"""
-import sys
-import uvicorn
-from fastapi import FastAPI
-
-app = FastAPI(title="Test P0.5 App")
-
-@app.get("/health")
-def health():
-    return {{"status": "healthy", "service": "p05_test", "mock": True}}
-
-if __name__ == "__main__":
-    p = int(sys.argv[1]) if len(sys.argv) > 1 else {port}
-    uvicorn.run(app, host="0.0.0.0", port=p)
-"""
+    endpoints = [{"path": "/items", "method": "GET", "function_name": "list_items", "parameters": [], "summary": "GET /items"}]
 
     try:
         # 1. Startup
         start_res = client.start_mock_server(
             project_id=proj_id,
-            server_code=server_code,
+            endpoints=endpoints,
             port=port,
             project_name="P05 Test",
             mode="HYBRID",
@@ -282,7 +267,7 @@ def test_mock_server_unauthorized_token_rejected():
     proj_id = f"unauth-{uuid.uuid4().hex[:6]}"
 
     # No token
-    r_start = httpx.post(f"{RUNNER_URL}/server/start", json={"project_id": proj_id, "server_code": "pass", "port": 7100})
+    r_start = httpx.post(f"{RUNNER_URL}/server/start", json={"project_id": proj_id, "endpoints": [], "port": 7100})
     assert r_start.status_code == 401
     assert "Invalid or missing X-Sandbox-Token" in r_start.text
 
@@ -306,30 +291,29 @@ def test_mock_server_unauthorized_token_rejected():
 # ------------------------------------------------------------------------------
 
 def test_mock_server_cleanup_following_startup_failure():
-    """Crashing or invalid server code must fail cleanly and automatically destroy the container."""
+    """Startup failure (e.g. host port conflict on container start) must fail cleanly and leave no stray container."""
     client = SandboxClient(runner_url=RUNNER_URL, service_token=SERVICE_TOKEN)
+    holder_id = f"hold-{uuid.uuid4().hex[:8]}"
     proj_id = f"crash-{uuid.uuid4().hex[:8]}"
     port = SandboxServerService.get_suggested_port()
 
-    # Python code that crashes immediately on launch
-    broken_code = """
-import sys
-raise SystemExit("Fatal deliberate crash on mock server launch")
-"""
+    try:
+        client.start_mock_server(project_id=holder_id, endpoints=[], port=port, timeout_seconds=60)
+        with pytest.raises(RuntimeError) as exc_info:
+            client.start_mock_server(
+                project_id=proj_id,
+                endpoints=[],
+                port=port,
+                timeout_seconds=60
+            )
 
-    with pytest.raises(RuntimeError) as exc_info:
-        client.start_mock_server(
-            project_id=proj_id,
-            server_code=broken_code,
-            port=port,
-            timeout_seconds=60
-        )
+        assert "crashed" in str(exc_info.value).lower() or "500" in str(exc_info.value) or "failed" in str(exc_info.value).lower()
 
-    assert "crashed" in str(exc_info.value).lower() or "500" in str(exc_info.value) or "failed" in str(exc_info.value).lower()
-
-    # Verify no container was left running
-    status = client.get_mock_server_status(proj_id)
-    assert status["status"] == "STOPPED"
+        # Verify no container was left running
+        status = client.get_mock_server_status(proj_id)
+        assert status["status"] == "STOPPED"
+    finally:
+        client.stop_mock_server(holder_id)
 
 
 # ------------------------------------------------------------------------------
@@ -342,20 +326,10 @@ def test_mock_server_automatic_cleanup_after_timeout():
     proj_id = f"expire-{uuid.uuid4().hex[:8]}"
     port = SandboxServerService.get_suggested_port()
 
-    server_code = f"""
-import sys, uvicorn
-from fastapi import FastAPI
-app = FastAPI()
-@app.get('/health')
-def health(): return {{'status': 'healthy'}}
-if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port={port})
-"""
-
     # Start with 2-second timeout
     res = client.start_mock_server(
         project_id=proj_id,
-        server_code=server_code,
+        endpoints=[],
         port=port,
         timeout_seconds=2
     )
@@ -383,20 +357,10 @@ def test_mock_server_security_isolation_labels_and_config():
     proj_id = f"sec-{uuid.uuid4().hex[:8]}"
     port = SandboxServerService.get_suggested_port()
 
-    server_code = f"""
-import sys, uvicorn
-from fastapi import FastAPI
-app = FastAPI()
-@app.get('/health')
-def health(): return {{'status': 'healthy'}}
-if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port={port})
-"""
-
     try:
         start_res = client.start_mock_server(
             project_id=proj_id,
-            server_code=server_code,
+            endpoints=[],
             port=port,
             memory_limit_mb=512,
             pids_limit=64,
@@ -478,24 +442,14 @@ def test_mock_server_idempotent_restart():
     proj_id = f"idempotent-{uuid.uuid4().hex[:8]}"
     port1 = SandboxServerService.get_suggested_port()
 
-    server_code = f"""
-import sys, uvicorn
-from fastapi import FastAPI
-app = FastAPI()
-@app.get('/health')
-def health(): return {{'status': 'v1'}}
-if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port={port1})
-"""
-
     try:
         # Launch v1
-        res1 = client.start_mock_server(project_id=proj_id, server_code=server_code, port=port1)
+        res1 = client.start_mock_server(project_id=proj_id, endpoints=[], port=port1)
         assert res1["status"] == "RUNNING"
         cid1 = res1["container_id"]
 
         # Launch v2 with same project_id and same port (re-launch)
-        res2 = client.start_mock_server(project_id=proj_id, server_code=server_code, port=port1)
+        res2 = client.start_mock_server(project_id=proj_id, endpoints=[], port=port1)
         assert res2["status"] == "RUNNING"
         cid2 = res2["container_id"]
 
@@ -519,18 +473,8 @@ def test_allocated_ports_tracking():
     proj_id = f"ports-{uuid.uuid4().hex[:8]}"
     port = SandboxServerService.get_suggested_port()
 
-    server_code = f"""
-import sys, uvicorn
-from fastapi import FastAPI
-app = FastAPI()
-@app.get('/health')
-def health(): return {{'status': 'healthy'}}
-if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port={port})
-"""
-
     try:
-        client.start_mock_server(project_id=proj_id, server_code=server_code, port=port)
+        client.start_mock_server(project_id=proj_id, endpoints=[], port=port)
         allocated = client.get_allocated_ports()
         assert port in allocated, f"Port {port} not found in allocated ports list: {allocated}"
 
@@ -542,3 +486,74 @@ if __name__ == '__main__':
         client.stop_mock_server(proj_id)
         allocated_after = client.get_allocated_ports()
         assert port not in allocated_after
+
+
+# ------------------------------------------------------------------------------
+# 11. WS3a (3.3): Fixed Template, No server_code Accepted, project_name Hardening
+# ------------------------------------------------------------------------------
+
+def test_mock_server_project_name_injection_attack_blocked():
+    """Round-2 code injection via project_name must be rejected cleanly with zero code generation."""
+    evil_name = 'x", version="1"); __import__("os").system("echo pwn"); _d=dict(a="'
+
+    # Backend must not dynamically generate Python server code strings
+    assert not hasattr(SandboxServerService, "_generate_mock_server_code")
+    with pytest.raises(ValueError):
+        SandboxServerService.validate_project_name(evil_name)
+
+    # Runner must also reject injected project_name with 422
+    headers = {"X-Sandbox-Token": SERVICE_TOKEN, "Content-Type": "application/json"}
+    r = httpx.post(
+        f"{RUNNER_URL}/server/start",
+        json={"project_id": f"evil-{uuid.uuid4().hex[:6]}", "endpoints": [], "port": 5199, "project_name": evil_name},
+        headers=headers,
+        timeout=5.0,
+    )
+    assert r.status_code == 422
+
+
+def test_mock_server_runner_rejects_server_code_field():
+    """Runner /server/start must refuse any raw server_code payload (422)."""
+    headers = {"X-Sandbox-Token": SERVICE_TOKEN, "Content-Type": "application/json"}
+    r = httpx.post(
+        f"{RUNNER_URL}/server/start",
+        json={"project_id": f"code-{uuid.uuid4().hex[:6]}", "server_code": "print('pwn')", "endpoints": [], "port": 5198},
+        headers=headers,
+        timeout=5.0,
+    )
+    assert r.status_code == 422
+
+
+def test_mock_server_template_byte_identical_across_inputs():
+    """Baked mock_template.py SHA-256 and execution argv must remain identical across different project configs."""
+    client = SandboxClient(runner_url=RUNNER_URL, service_token=SERVICE_TOKEN)
+    proj_a = f"tpl-a-{uuid.uuid4().hex[:6]}"
+    proj_b = f"tpl-b-{uuid.uuid4().hex[:6]}"
+    port_a = SandboxServerService.get_suggested_port()
+    client.start_mock_server(
+        project_id=proj_a,
+        endpoints=[{"path": "/alpha", "method": "GET", "function_name": "alpha", "parameters": [], "summary": "GET /alpha"}],
+        port=port_a,
+        project_name="Alpha App",
+    )
+    try:
+        port_b = SandboxServerService.get_suggested_port()
+        client.start_mock_server(
+            project_id=proj_b,
+            endpoints=[{"path": "/beta", "method": "POST", "function_name": "beta", "parameters": [], "summary": "POST /beta"}],
+            port=port_b,
+            project_name="Beta App",
+        )
+        ha = httpx.get(f"http://astra_mock_{proj_a.replace('-', '_')}:{port_a}/health", timeout=5.0).json()
+        hb = httpx.get(f"http://astra_mock_{proj_b.replace('-', '_')}:{port_b}/health", timeout=5.0).json()
+        assert ha.get("template_sha256") and len(ha["template_sha256"]) == 64
+        assert ha["template_sha256"] == hb["template_sha256"]
+
+        # Verify distinct endpoint JSON configs actually serve distinct routes using the same fixed template
+        ra = httpx.get(f"http://astra_mock_{proj_a.replace('-', '_')}:{port_a}/alpha", timeout=5.0)
+        rb = httpx.post(f"http://astra_mock_{proj_b.replace('-', '_')}:{port_b}/beta", timeout=5.0)
+        assert ra.status_code == 200 and ra.json()["data"]["project"] == "Alpha App"
+        assert rb.status_code == 200 and rb.json()["data"]["project"] == "Beta App"
+    finally:
+        client.stop_mock_server(proj_a)
+        client.stop_mock_server(proj_b)

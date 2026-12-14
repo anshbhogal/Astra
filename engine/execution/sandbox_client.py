@@ -163,9 +163,9 @@ class SandboxClient:
     def start_mock_server(
         self,
         project_id: str,
-        server_code: str,
         port: int,
         project_name: str = "Project",
+        endpoints: Optional[List[Dict[str, Any]]] = None,
         mode: str = "HYBRID",
         timeout_seconds: int = 1800,
         memory_limit_mb: int = 512,
@@ -179,7 +179,7 @@ class SandboxClient:
         }
         payload = {
             "project_id": str(project_id),
-            "server_code": server_code,
+            "endpoints": endpoints or [],
             "port": port,
             "project_name": project_name,
             "mode": mode,
