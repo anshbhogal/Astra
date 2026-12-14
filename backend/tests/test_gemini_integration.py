@@ -222,12 +222,35 @@ async def test_deterministic_first_repair_does_not_invoke_gemini(tmp_path):
     target_file.parent.mkdir(parents=True, exist_ok=True)
     target_file.write_text(SAMPLE_FAULTY_CODE, encoding="utf-8")
 
+    test_file = tmp_path / "tests" / "test_item_processor.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "from types import SimpleNamespace\n"
+        "from services.item_processor import process_item\n\n"
+        "def test_process_item_handles_none_and_valid():\n"
+        "    assert process_item(None) is None\n"
+        "    assert process_item(SimpleNamespace(value=5)) == 10\n",
+        encoding="utf-8",
+    )
+
+    import subprocess
+    from dataclasses import replace
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@astra.local"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+    real_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    context = replace(context, commit_sha=real_sha)
+
     result = await service.execute_repair(
         repair_context=context,
         original_source=SAMPLE_FAULTY_CODE,
         repo_path=str(tmp_path),
-        defect_test_cmd="python -c \"import sys; sys.exit(0)\"",
-        regression_test_cmds=["python -c \"import sys; sys.exit(0)\""],
+        defect_test_cmd="python -m pytest tests/test_item_processor.py",
+        regression_test_cmds=["python -m pytest tests/test_item_processor.py"],
         severity="MAJOR",
     )
 

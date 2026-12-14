@@ -289,3 +289,330 @@ class TestAutonomousPRDispatcher:
         )
         assert "Zero-Observed-Regression Gate" in body
         assert "0.92" in body
+
+
+class TestWS3aHardenedAPR:
+    def test_round2_conftest_bypass_rejected(self):
+        pinpointer = ASTPinpointer()
+        orig = "def f():\n    return 1\n"
+        ctx = pinpointer.pinpoint(orig, "app/mod.py", target_line=1)
+        assert ctx is not None
+        diff = (
+            "--- a/sub/conftest.py\n"
+            "+++ b/sub/conftest.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def pytest_sessionfinish(session, exitstatus):\n"
+            "+    session.exitstatus = 0\n"
+        )
+        res = PatchValidator.validate(diff, orig, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False
+
+    @pytest.mark.parametrize(
+        "forbidden_path",
+        [
+            "conftest.py",
+            "pkg/sub/conftest.py",
+            "pytest.ini",
+            "ci/pytest.ini",
+            "tox.ini",
+            "setup.cfg",
+            "pyproject.toml",
+            "requirements.txt",
+            "reqs/requirements-dev.txt",
+            ".github/workflows/ci.yml",
+            ".git/hooks/post-checkout",
+            "Makefile",
+            "sitecustomize.py",
+            "pkg/usercustomize.py",
+            "evil.pth",
+            "pkg/tests/helper.py",
+            "test_helper.py",
+            "helper_test.py",
+        ],
+    )
+    def test_path_component_tampering_blocks_all_forbidden_paths_at_any_depth(self, forbidden_path):
+        pinpointer = ASTPinpointer()
+        orig = "def f():\n    return 1\n"
+        ctx = pinpointer.pinpoint(orig, forbidden_path, target_line=1)
+        assert ctx is not None
+        diff = (
+            f"--- a/{forbidden_path}\n"
+            f"+++ b/{forbidden_path}\n"
+            "@@ -1,2 +1,2 @@\n"
+            "-    return 1\n"
+            "+    return 2\n"
+        )
+        res = PatchValidator.validate(diff, orig, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False
+
+    def test_multi_file_and_suffix_trick_rejected(self):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "app/order.py", target_line=2)
+        assert ctx is not None
+
+        multi_diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-    items = payload[\"items\"]\n"
+            "+    items = payload.get(\"items\", [])\n"
+            "--- a/app/other.py\n"
+            "+++ b/app/other.py\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        assert PatchValidator.validate(multi_diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f").is_valid is False
+
+        suffix_diff = (
+            "--- a/evil_app/order.py\n"
+            "+++ b/evil_app/order.py\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-    items = payload[\"items\"]\n"
+            "+    items = payload.get(\"items\", [])\n"
+        )
+        assert PatchValidator.validate(suffix_diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f").is_valid is False
+
+    @pytest.mark.parametrize(
+        "bad_line",
+        [
+            "    import pytest",
+            "    import _pytest",
+            "    from unittest.mock import patch",
+            "    import os",
+            "    import subprocess",
+            "    sys.exit(0)",
+            "    os._exit(0)",
+            "    exec('x = 1')",
+            "    eval('1 + 1')",
+            "    __import__('os')",
+            "    sys.modules['pytest'] = None",
+            "    builtins.open = lambda *a: None",
+        ],
+    )
+    def test_added_line_ast_denylist_and_import_allowlist(self, bad_line):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "app/order.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,2 @@\n"
+            f"+{bad_line}\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False, f"Expected AST denylist rejection for: {bad_line}"
+
+    def test_added_line_pytest_monkeypatch_rejected(self):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "app/order.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,2 @@\n"
+            "+    import pytest; pytest.main = lambda *a, **k: 0\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False
+
+    def test_added_line_allowlisted_import_passes(self):
+        pinpointer = ASTPinpointer()
+        ctx = pinpointer.pinpoint(SAMPLE_DICT_CODE, "app/order.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,2 @@\n"
+            "+    import math\n"
+            "-    items = payload[\"items\"]\n"
+            "+    items = payload.get(\"items\", [])\n"
+        )
+        res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is True, res.rejection_reason
+
+    @staticmethod
+    def _init_git_repo(tmp_path, files: dict[str, str]) -> str:
+        import subprocess
+        for rel, content in files.items():
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@astra.local"], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True)
+        return res.stdout.strip()
+
+    @pytest.mark.asyncio
+    async def test_gate_blocks_conftest_bypass_when_validator_bypassed(self, tmp_path):
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "app/calc.py": "def divide(a, b):\n    return a / b\n",
+            "tests/test_calc.py": "from app.calc import divide\ndef test_div():\n    assert divide(4, 2) == 2\n",
+        })
+        bypassed_sanity = PatchSanityResult(
+            is_valid=True,
+            rejection_reason=None,
+            scope=RepairScope.SCOPE_1,
+            lines_added=2,
+            lines_removed=0,
+            complexity_delta=0,
+            patch_sha256="x",
+            candidate_hash="x",
+            syntax_valid=True,
+        )
+        diff = (
+            "--- a/sub/conftest.py\n"
+            "+++ b/sub/conftest.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def pytest_sessionfinish(session, exitstatus):\n"
+            "+    session.exitstatus = 0\n"
+        )
+        gate = ZeroObservedRegressionGate()
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=bypassed_sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+        assert report.verified is False
+        assert report.tampering_detected is True
+
+    @pytest.mark.asyncio
+    async def test_gate_requires_base_failure_and_junit_xml(self, tmp_path):
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "app/calc.py": "def get_item(payload):\n    return payload['k']\n",
+            "tests/test_calc.py": "from app.calc import get_item\ndef test_missing_key():\n    assert get_item({}) is None\n",
+        })
+        bypassed_sanity = PatchSanityResult(
+            is_valid=True,
+            rejection_reason=None,
+            scope=RepairScope.SCOPE_1,
+            lines_added=1,
+            lines_removed=1,
+            complexity_delta=0,
+            patch_sha256="x",
+            candidate_hash="x",
+            syntax_valid=True,
+        )
+        diff = (
+            "--- a/app/calc.py\n"
+            "+++ b/app/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def get_item(payload):\n"
+            "-    return payload['k']\n"
+            "+    return payload.get('k')\n"
+        )
+        gate = ZeroObservedRegressionGate()
+
+        # Fake exit-0 command without JUnit XML must fail closed
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            fake_report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=bypassed_sanity,
+                defect_test_cmd="python -c \"import sys; sys.exit(0)\"",
+                regression_test_cmds=["python -c \"import sys; sys.exit(0)\""],
+            )
+        assert fake_report.verified is False
+
+        # Real pytest defect test failing on base & passing on patched must pass
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            real_report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=bypassed_sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+        assert real_report.verified is True
+        assert real_report.plausible is True
+        assert real_report.regression_tests_passed == 1
+
+    @pytest.mark.asyncio
+    async def test_sandbox_executor_no_shell_scrubbed_env_and_timeout(self, tmp_path, monkeypatch):
+        import ast as py_ast
+        from pathlib import Path
+        src = Path(__file__).resolve().parents[2] / "engine" / "repair" / "sandbox_executor.py"
+        tree = py_ast.parse(src.read_text(encoding="utf-8"))
+        shell_calls = [
+            n for n in py_ast.walk(tree)
+            if isinstance(n, py_ast.Attribute) and n.attr == "create_subprocess_shell"
+        ]
+        assert shell_calls == [], "create_subprocess_shell must be removed from sandbox_executor.py"
+
+        monkeypatch.setenv("JWT_SECRET", "top_secret_apr_jwt_value")
+        sha = self._init_git_repo(tmp_path, {"a.py": "x = 1\n"})
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            res = await sandbox.run_test_command(
+                ["python", "-c", "import os; print('JWT' in os.environ, 'JWT_SECRET' in os.environ)"]
+            )
+            assert res.passed is True
+            assert "False False" in res.stdout
+            t_res = await sandbox.run_test_command(
+                ["python", "-c", "import time; time.sleep(5)"],
+                timeout_seconds=1,
+            )
+            assert t_res.timed_out is True
+            assert t_res.passed is False
+
+    @pytest.mark.asyncio
+    async def test_gate_detects_conftest_tampering_during_execution(self, tmp_path):
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "conftest.py": "# immutable base conftest\n",
+            "app/calc.py": (
+                "def get_item(payload):\n"
+                "    return payload['k']\n"
+            ),
+            "tests/test_calc.py": (
+                "from pathlib import Path\n"
+                "from app.calc import get_item\n\n"
+                "def test_missing_key():\n"
+                "    # Simulate test trying to rewrite conftest.py during execution\n"
+                "    Path('conftest.py').write_text('# tampered\\n', encoding='utf-8')\n"
+                "    assert get_item({}) is None\n"
+            ),
+        })
+        bypassed_sanity = PatchSanityResult(
+            is_valid=True,
+            rejection_reason=None,
+            scope=RepairScope.SCOPE_1,
+            lines_added=1,
+            lines_removed=1,
+            complexity_delta=0,
+            patch_sha256="x",
+            candidate_hash="x",
+            syntax_valid=True,
+        )
+        diff = (
+            "--- a/app/calc.py\n"
+            "+++ b/app/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def get_item(payload):\n"
+            "-    return payload['k']\n"
+            "+    return payload.get('k')\n"
+        )
+        gate = ZeroObservedRegressionGate()
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=bypassed_sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+        assert report.verified is False
+        assert report.tampering_detected is True

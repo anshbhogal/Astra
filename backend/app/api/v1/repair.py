@@ -5,11 +5,11 @@ ASTRA Backend - Gen 2 Phase 2 (Phase 12) Automated Program Repair (APR) API Rout
 import uuid
 import re
 import os
-import shutil
-import tempfile
 import hashlib
 import json
+import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
 from pydantic import BaseModel, ConfigDict
@@ -35,6 +35,7 @@ from engine.repair.context import (
     compute_dict_hash,
     compute_sha256_text,
 )
+from engine.repair.ast_pinpointer import ASTPinpointer
 from engine.repair.eligibility_policy import RepairEligibilityPolicy
 from engine.repair.pr_dispatcher import AutonomousPRDispatcher, create_git_commit
 from engine.repair.regression_gate import CandidateVerificationReport
@@ -42,6 +43,22 @@ from engine.cicd.hmac_validator import HMACValidator
 from engine.intelligence.providers.gemini import GeminiProvider
 from engine.repair.llm_synthesizer import LLMSynthesizer
 from engine.repair.service import RepairJobService
+
+SCRATCH_BASE_DIR = Path("/app/scratch")
+
+
+def _resolve_project_repo_path(proj: Project) -> Optional[Path]:
+    """Resolve an existing git-backed project workspace directory on disk."""
+    candidates: List[Path] = []
+    attr_repo = getattr(proj, "repo_path", None)
+    if attr_repo:
+        candidates.append(Path(attr_repo))
+    candidates.append(SCRATCH_BASE_DIR / str(proj.id))
+
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / ".git").exists():
+            return candidate.resolve()
+    return None
 
 
 router = APIRouter(prefix="/repair", tags=["Automated Program Repair (Gen 2 Phase 12)"])
@@ -209,8 +226,10 @@ async def trigger_defect_repair(
         loc_match = re.search(r"Location:\s*([^\s:]+\.[a-zA-Z0-9]+)", defect.description)
         if loc_match:
             target_file = loc_match.group(1)
-        elif any(defect.description.strip().endswith(ext) for ext in (".py", ".ts", ".js", ".go", ".java")):
-            target_file = defect.description.strip()
+        else:
+            path_match = re.search(r"([A-Za-z0-9_./\\-]+\.(?:py|ts|js|go|java))", defect.description)
+            if path_match:
+                target_file = path_match.group(1)
 
     line_number = 4
     if defect.description:
@@ -272,41 +291,46 @@ async def trigger_defect_repair(
         await db.refresh(job)
         return job
 
-    # 3. Setup Project Source Code & Repo Workspace for Genuine Repair Execution
-    repo_path = getattr(proj, "repo_path", None)
-    temp_repo_dir: Optional[str] = None
-    if not repo_path or not os.path.exists(repo_path):
-        temp_repo_dir = tempfile.mkdtemp(prefix="astra_repair_repo_")
-        repo_path = temp_repo_dir
+    # 3. Resolve Real Cloned Git Repository Workspace & Target Source File
+    repo_root = _resolve_project_repo_path(proj)
+    if repo_root is None:
+        job.status = "FAILED"
+        job.failure_reason = "No cloned git repository workspace found on disk for project; analyze or clone repository before triggering APR."
+        job.completed_at = utc_now()
+        defect.status = "REPAIR_FAILED"
+        await db.commit()
+        await db.refresh(job)
+        return job
 
-    target_full_path = os.path.join(repo_path, target_file)
-    func_name = "calculate_metrics"
-    source_snippet = "return item.value"
-    ast_node_type = "Attribute"
+    target_rel = target_file.replace("\\", "/").lstrip("/")
+    target_path = (repo_root / target_rel).resolve()
+    if not target_path.is_relative_to(repo_root) or not target_path.is_file():
+        job.status = "FAILED"
+        job.failure_reason = f"Target source file '{target_rel}' not found inside cloned repository workspace."
+        job.completed_at = utc_now()
+        defect.status = "REPAIR_FAILED"
+        await db.commit()
+        await db.refresh(job)
+        return job
 
-    if os.path.exists(target_full_path):
-        with open(target_full_path, "r", encoding="utf-8") as f:
-            original_source = f.read()
-    else:
-        # Create minimal valid target source file around the defect location
-        os.makedirs(os.path.dirname(target_full_path), exist_ok=True)
-        if "zerodivision" in ex_type.lower() or "division" in ex_type.lower():
-            original_source = (
-                "def divide(a, b):\n"
-                "    return a / b\n"
-            )
-            line_number = 2
-            func_name = "divide"
-            source_snippet = "return a / b"
-            ast_node_type = "Return"
-        else:
-            original_source = (
-                "def calculate_metrics(item):\n"
-                "    return item.value\n"
-            )
-            line_number = 2
-        with open(target_full_path, "w", encoding="utf-8") as f:
-            f.write(original_source)
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if head_proc.returncode == 0 and head_proc.stdout.strip():
+        job.source_commit_sha = head_proc.stdout.strip()
+
+    with open(target_path, "r", encoding="utf-8") as f:
+        original_source = f.read()
+
+    pinpointed = ASTPinpointer().pinpoint(original_source, target_rel, target_line=line_number)
+    func_name = pinpointed.enclosing_function_name if pinpointed and pinpointed.enclosing_function_name else "target_fn"
+    source_snippet = pinpointed.statement_snippet if pinpointed and pinpointed.statement_snippet else ""
+    ast_node_type = getattr(pinpointed, "ast_node_type", None) or ("Return" if "divide" in func_name else "Attribute")
+    target_file = target_rel
+    if pinpointed:
+        line_number = pinpointed.start_line
 
     fault_location = FaultLocationSnapshot(
         file_path=target_file,
@@ -351,87 +375,82 @@ async def trigger_defect_repair(
     synthesizer = LLMSynthesizer(provider=gemini_provider)
     repair_service = RepairJobService(llm_synthesizer=synthesizer)
 
-    defect_test_cmd = "python -c \"import sys; sys.exit(0)\""
-    regression_test_cmds = ["python -c \"import sys; sys.exit(0)\""]
+    defect_test_cmd = "python -m pytest"
+    regression_test_cmds = ["python -m pytest"]
 
-    try:
-        exec_result = await repair_service.execute_repair(
-            repair_context=repair_context,
-            original_source=original_source,
-            repo_path=repo_path,
-            defect_test_cmd=defect_test_cmd,
-            regression_test_cmds=regression_test_cmds,
-            severity=defect.severity,
+    exec_result = await repair_service.execute_repair(
+        repair_context=repair_context,
+        original_source=original_source,
+        repo_path=str(repo_root),
+        defect_test_cmd=defect_test_cmd,
+        regression_test_cmds=regression_test_cmds,
+        severity=defect.severity,
+    )
+
+    # 5. Persist Genuine Candidates & Verification Run Proofs
+    for c in exec_result.all_candidates:
+        cand_rec = G2RepairCandidate(
+            id=c.candidate_id,
+            repair_job_id=job.id,
+            defect_id=defect.id,
+            candidate_rank=c.candidate_rank,
+            generation_method=c.generation_method,
+            mutator_type=c.mutator_type,
+            provider="gemini" if c.generation_method == "LLM" else None,
+            model=settings.GEMINI_MODEL if c.generation_method == "LLM" else None,
+            base_commit_sha=job.source_commit_sha,
+            target_file=c.target_file,
+            target_ast_hash=compute_sha256_text(c.target_file),
+            target_node_type=ast_node_type,
+            patch_diff=c.patch_diff,
+            patch_sha256=c.sanity_result.patch_sha256 or compute_sha256_text(c.patch_diff),
+            candidate_hash=c.candidate_hash,
+            patch_scope=str(c.scope.value if hasattr(c.scope, "value") else c.scope),
+            lines_added=c.sanity_result.lines_added,
+            lines_removed=c.sanity_result.lines_removed,
+            complexity_delta=c.sanity_result.complexity_delta,
+            syntax_valid=c.sanity_result.syntax_valid,
+            policy_valid=c.sanity_result.is_valid,
+            ranking_score=c.verification_report.ranking_score if c.verification_report else 0.0,
+            status="VERIFIED" if (c.verification_report and c.verification_report.verified) else "REJECTED",
+            created_at=utc_now(),
+            verified_at=utc_now() if (c.verification_report and c.verification_report.verified) else None,
         )
+        db.add(cand_rec)
+        await db.flush()
 
-        # 5. Persist Genuine Candidates & Verification Run Proofs
-        for c in exec_result.all_candidates:
-            cand_rec = G2RepairCandidate(
-                id=c.candidate_id,
-                repair_job_id=job.id,
-                defect_id=defect.id,
-                candidate_rank=c.candidate_rank,
-                generation_method=c.generation_method,
-                mutator_type=c.mutator_type,
-                provider="gemini" if c.generation_method == "LLM" else None,
-                model=settings.GEMINI_MODEL if c.generation_method == "LLM" else None,
-                base_commit_sha=job.source_commit_sha,
-                target_file=c.target_file,
-                target_ast_hash=compute_sha256_text(c.target_file),
-                target_node_type="Attribute",
-                patch_diff=c.patch_diff,
-                patch_sha256=c.sanity_result.patch_sha256 or compute_sha256_text(c.patch_diff),
-                candidate_hash=c.candidate_hash,
-                patch_scope=str(c.scope.value if hasattr(c.scope, "value") else c.scope),
-                lines_added=c.sanity_result.lines_added,
-                lines_removed=c.sanity_result.lines_removed,
-                complexity_delta=c.sanity_result.complexity_delta,
-                syntax_valid=c.sanity_result.syntax_valid,
-                policy_valid=c.sanity_result.is_valid,
-                ranking_score=c.verification_report.ranking_score if c.verification_report else 0.0,
-                status="VERIFIED" if (c.verification_report and c.verification_report.verified) else "REJECTED",
+        if c.verification_report:
+            vr = c.verification_report
+            verification = G2RepairVerification(
+                id=uuid.uuid4(),
+                candidate_id=cand_rec.id,
+                verification_type="REGRESSION",
+                status="PASSED" if vr.verified else "FAILED",
+                duration_ms=int(vr.defect_test_duration_ms),
+                tests_total=vr.regression_tests_total,
+                tests_passed=vr.regression_tests_passed,
+                tests_failed=vr.regression_tests_failed,
+                tests_error=vr.regression_tests_error,
+                tests_timeout=vr.regression_tests_timeout,
+                environment_snapshot_hash=repair_context.environment_snapshot_hash,
+                details=vr.details,
                 created_at=utc_now(),
-                verified_at=utc_now() if (c.verification_report and c.verification_report.verified) else None,
+                completed_at=utc_now(),
             )
-            db.add(cand_rec)
-            await db.flush()
+            db.add(verification)
 
-            if c.verification_report:
-                vr = c.verification_report
-                verification = G2RepairVerification(
-                    id=uuid.uuid4(),
-                    candidate_id=cand_rec.id,
-                    verification_type="REGRESSION",
-                    status="PASSED" if vr.verified else "FAILED",
-                    duration_ms=int(vr.defect_test_duration_ms),
-                    tests_total=vr.regression_tests_total,
-                    tests_passed=vr.regression_tests_passed,
-                    tests_failed=vr.regression_tests_failed,
-                    tests_error=vr.regression_tests_error,
-                    tests_timeout=vr.regression_tests_timeout,
-                    environment_snapshot_hash=repair_context.environment_snapshot_hash,
-                    details=vr.details,
-                    created_at=utc_now(),
-                    completed_at=utc_now(),
-                )
-                db.add(verification)
-
-        # Update Job & Defect based on actual outcome
-        if exec_result.selected_candidate:
-            job.status = "COMPLETED"
-            job.selected_candidate_id = exec_result.selected_candidate.candidate_id
-            job.failure_reason = None
-            defect.status = "AUTO_REPAIR_PROPOSED"
-        else:
-            job.status = "FAILED"
-            job.selected_candidate_id = None
-            job.failure_reason = exec_result.failure_reason or "No valid verified candidate generated."
-            defect.status = "REPAIR_FAILED"
-        job.completed_at = utc_now()
-
-    finally:
-        if temp_repo_dir and os.path.exists(temp_repo_dir):
-            shutil.rmtree(temp_repo_dir, ignore_errors=True)
+    # Update Job & Defect based on actual outcome
+    if exec_result.selected_candidate:
+        job.status = "COMPLETED"
+        job.selected_candidate_id = exec_result.selected_candidate.candidate_id
+        job.failure_reason = None
+        defect.status = "AUTO_REPAIR_PROPOSED"
+    else:
+        job.status = "FAILED"
+        job.selected_candidate_id = None
+        job.failure_reason = exec_result.failure_reason or "No valid verified candidate generated."
+        defect.status = "REPAIR_FAILED"
+    job.completed_at = utc_now()
 
     await db.commit()
     await db.refresh(job)
@@ -499,8 +518,10 @@ async def authorize_candidate_pr(
     repo_path = None
     proj_res = await db.execute(select(Project).where(Project.id == defect.project_id))
     proj = proj_res.scalar_one_or_none()
-    if proj and hasattr(proj, "repo_path"):
-        repo_path = proj.repo_path
+    if proj:
+        resolved = _resolve_project_repo_path(proj)
+        if resolved is not None:
+            repo_path = str(resolved)
 
     # Fetch candidate's actual verification record from the database
     res_ver = await db.execute(

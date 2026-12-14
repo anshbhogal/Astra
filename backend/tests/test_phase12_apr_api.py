@@ -12,7 +12,9 @@ from app.models.domain import Project, LanguageFramework, User
 
 
 @pytest.mark.asyncio
-async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncSession, dev_user: User, dev_headers: dict):
+async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncSession, dev_user: User, dev_headers: dict, tmp_path, monkeypatch):
+    import subprocess
+    from app.api.v1 import repair as repair_api
     # 1. Setup workspace & project & defect
     workspace = Workspace(
         id=uuid.uuid4(),
@@ -45,6 +47,28 @@ async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncS
     )
     db_session.add(defect)
     await db_session.commit()
+
+    repo_dir = tmp_path / str(project.id)
+    (repo_dir / "app" / "services").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "app" / "services" / "user_service.py").write_text(
+        "\n\ndef get_settings(item):\n    return item.value\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_user_service.py").write_text(
+        "from types import SimpleNamespace\n"
+        "from app.services.user_service import get_settings\n\n"
+        "def test_get_settings():\n"
+        "    assert get_settings(None) is None\n"
+        "    assert get_settings(SimpleNamespace(value=42)) == 42\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@astra.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    monkeypatch.setattr(repair_api, "SCRATCH_BASE_DIR", tmp_path)
 
     # 2. Trigger repair job
     res = await client.post(f"/api/v1/repair/defects/{defect.id}/trigger", headers=dev_headers)

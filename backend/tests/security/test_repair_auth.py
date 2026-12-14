@@ -203,9 +203,33 @@ async def test_repair_unassigned_developer_blocked(client: AsyncClient, db_sessi
 
 
 @pytest.mark.asyncio
-async def test_repair_assigned_developer_succeeds(client: AsyncClient, db_session: AsyncSession):
+async def test_repair_assigned_developer_succeeds(client: AsyncClient, db_session: AsyncSession, tmp_path, monkeypatch):
     """An assigned developer must be able to trigger repair, view candidates, and authorize PR."""
-    _, defect, assigned_dev, _, _ = await _create_test_fixture(db_session)
+    import subprocess
+    from app.api.v1 import repair as repair_api
+    project, defect, assigned_dev, _, _ = await _create_test_fixture(db_session)
+    repo_dir = tmp_path / str(project.id)
+    (repo_dir / "app" / "services").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "app" / "services" / "metrics.py").write_text(
+        "\n\ndef calculate_metrics(item):\n    return item.value\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_metrics.py").write_text(
+        "from types import SimpleNamespace\n"
+        "from app.services.metrics import calculate_metrics\n\n"
+        "def test_calculate_metrics():\n"
+        "    assert calculate_metrics(None) is None\n"
+        "    assert calculate_metrics(SimpleNamespace(value=10)) == 10\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@astra.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    monkeypatch.setattr(repair_api, "SCRATCH_BASE_DIR", tmp_path)
+
     token = create_access_token(subject=assigned_dev.id)
     headers = {"Authorization": f"Bearer {token}"}
 

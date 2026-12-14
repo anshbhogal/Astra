@@ -10,14 +10,31 @@ from app.models.canonical import Workspace, G2Defect
 from app.models.domain import Project, LanguageFramework, User, FailureAnalysisModel
 
 
+def _init_project_git_repo(base_dir, project_id, files: dict[str, str]):
+    import subprocess
+    repo_dir = base_dir / str(project_id)
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@astra.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+
 @pytest.mark.asyncio
 async def test_failure_analysis_defect_can_trigger_program_repair(
     client: AsyncClient,
     db_session: AsyncSession,
     dev_user: User,
-    dev_headers: dict
+    dev_headers: dict,
+    tmp_path,
+    monkeypatch,
 ):
     """Defects discovered in FailureAnalysisModel must be repairable via APR without returning 404."""
+    from app.api.v1 import repair as repair_api
     # 1. Setup Workspace & Project
     ws = Workspace(
         id=uuid.uuid4(),
@@ -62,6 +79,18 @@ async def test_failure_analysis_defect_can_trigger_program_repair(
     db_session.add(fa_defect)
     await db_session.commit()
 
+    _init_project_git_repo(tmp_path, project.id, {
+        "app/services/user_service.py": ("\n" * 40) + "def get_user_profile(user):\n    return user.value\n",
+        "tests/test_user_service.py": (
+            "from types import SimpleNamespace\n"
+            "from app.services.user_service import get_user_profile\n\n"
+            "def test_get_user_profile():\n"
+            "    assert get_user_profile(None) is None\n"
+            "    assert get_user_profile(SimpleNamespace(value='ok')) == 'ok'\n"
+        ),
+    })
+    monkeypatch.setattr(repair_api, "SCRATCH_BASE_DIR", tmp_path)
+
     # Verify G2Defect does not yet have this defect
     res = await db_session.execute(select(G2Defect).where(G2Defect.id == fa_defect.id))
     assert res.scalar_one_or_none() is None
@@ -91,9 +120,12 @@ async def test_authorize_candidate_pr_produces_honest_commit(
     client: AsyncClient,
     db_session: AsyncSession,
     dev_user: User,
-    dev_headers: dict
+    dev_headers: dict,
+    tmp_path,
+    monkeypatch,
 ):
     """Verifies that authorizing a repair candidate generates an honest commit SHA without c0ffee or fake PRs."""
+    from app.api.v1 import repair as repair_api
     # 1. Setup Workspace & Project
     ws = Workspace(
         id=uuid.uuid4(),
@@ -130,6 +162,17 @@ async def test_authorize_candidate_pr_produces_honest_commit(
     )
     db_session.add(defect)
     await db_session.commit()
+
+    _init_project_git_repo(tmp_path, project.id, {
+        "app/calc.py": ("\n" * 8) + "def divide(a, b):\n    return a / b\n",
+        "tests/test_calc.py": (
+            "from app.calc import divide\n\n"
+            "def test_divide():\n"
+            "    assert divide(4, 0) == 0\n"
+            "    assert divide(8, 2) == 4\n"
+        ),
+    })
+    monkeypatch.setattr(repair_api, "SCRATCH_BASE_DIR", tmp_path)
 
     # 3. Trigger repair to generate candidates
     trigger_res = await client.post(

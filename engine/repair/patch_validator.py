@@ -6,9 +6,10 @@ forbidden file paths, anti-tampering guards, and no-op/comment-only diff detecti
 """
 
 import ast
+import fnmatch
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import FrozenSet, List, Optional, Set, Tuple
 
 from engine.repair.ast_pinpointer import ASTTargetContext
 from engine.repair.context import (
@@ -35,37 +36,206 @@ class PatchSanityResult:
 class PatchValidator:
     """Enforces strict static safety policies on candidate diffs."""
 
-    FORBIDDEN_FILE_PATTERNS = [
-        r"^\.github/",
-        r".*dockerfile.*",
-        r".*docker-compose.*",
-        r"^package\.json$",
-        r"^package-lock\.json$",
-        r"^yarn\.lock$",
-        r"^pnpm-lock\.yaml$",
-        r"^requirements\.txt$",
-        r"^pipfile.*",
-        r"^pyproject\.toml$",
-        r"^setup\.py$",
-        r"^go\.mod$",
-        r"^go\.sum$",
-        r"^pom\.xml$",
-        r"^build\.gradle$",
-        r"^makefile$",
-        r".*\.sh$",
-        r".*\.ps1$",
-        r".*\.env.*",
-        r".*secret.*",
-    ]
+    FORBIDDEN_BASENAMES: FrozenSet[str] = frozenset({
+        "pyproject.toml",
+        "setup.cfg",
+        "setup.py",
+        "tox.ini",
+        "makefile",
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "go.mod",
+        "go.sum",
+        "pom.xml",
+        "build.gradle",
+    })
 
-    TEST_TAMPERING_PATTERNS = [
-        r"^tests?/",
-        r"^spec/",
-        r"^fixtures?/",
-        r"^benchmark/",
-        r".*_test\.py$",
-        r"^test_.*\.py$",
-    ]
+    ANTI_TAMPERING_BASENAMES: FrozenSet[str] = frozenset({
+        "conftest.py",
+        "pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+        "pyproject.toml",
+        "sitecustomize.py",
+        "usercustomize.py",
+    })
+
+    ANTI_TAMPERING_DIR_COMPONENTS: FrozenSet[str] = frozenset({
+        "test",
+        "tests",
+        "spec",
+        "specs",
+        "fixture",
+        "fixtures",
+        "benchmark",
+        "benchmarks",
+    })
+
+    FORBIDDEN_DIR_COMPONENTS: FrozenSet[str] = frozenset({
+        ".github",
+        ".git",
+    })
+
+    SAFE_ADDED_IMPORT_ALLOWLIST: FrozenSet[str] = frozenset({
+        "typing",
+        "math",
+        "re",
+        "json",
+        "datetime",
+        "decimal",
+        "collections",
+        "itertools",
+        "functools",
+        "dataclasses",
+        "uuid",
+        "enum",
+        "logging",
+        "copy",
+        "fastapi",
+        "starlette",
+    })
+
+    DENIED_ADDED_MODULES: FrozenSet[str] = frozenset({
+        "pytest",
+        "_pytest",
+        "unittest",
+        "sys",
+        "os",
+        "subprocess",
+        "shutil",
+        "socket",
+        "http",
+        "urllib",
+        "ctypes",
+        "importlib",
+        "builtins",
+        "pickle",
+        "marshal",
+        "pty",
+        "fcntl",
+        "resource",
+        "signal",
+    })
+
+    @classmethod
+    def _classify_forbidden_path(cls, raw_path: str) -> Optional[Tuple[str, bool]]:
+        """
+        Inspect path components (case-insensitive) at any depth.
+        Returns (reason, is_anti_tampering) or None if allowed.
+        """
+        cleaned = raw_path.replace("\\", "/").strip()
+        if not cleaned or cleaned.startswith("/"):
+            return "Invalid or absolute target path is forbidden.", True
+        parts = [p for p in cleaned.split("/") if p]
+        if not parts or any(p in {".", ".."} for p in parts):
+            return "Path traversal component '..' is forbidden.", True
+
+        lower_parts = [p.lower() for p in parts]
+        dirs = lower_parts[:-1]
+        base = lower_parts[-1]
+
+        if any(d in cls.FORBIDDEN_DIR_COMPONENTS for d in dirs):
+            return f"Patch targets forbidden VCS/CI directory component in '{raw_path}'.", True
+        if any(d in cls.ANTI_TAMPERING_DIR_COMPONENTS for d in dirs):
+            return "Anti-tampering violation: Patch attempts to modify test suite or test fixtures.", True
+
+        if base in cls.ANTI_TAMPERING_BASENAMES:
+            return f"Anti-tampering violation: Patch targets protected test/runtime file '{base}'.", True
+        if base.endswith(".pth") or (base.startswith("requirements") and base.endswith(".txt")):
+            return f"Anti-tampering violation: Patch targets protected dependency/path file '{base}'.", True
+        if fnmatch.fnmatch(base, "test_*.py") or fnmatch.fnmatch(base, "*_test.py"):
+            return "Anti-tampering violation: Patch attempts to modify test file.", True
+
+        if base in cls.FORBIDDEN_BASENAMES or base.startswith("pipfile"):
+            return f"Target file '{base}' is a forbidden infrastructure/build manifest.", False
+        if (
+            "dockerfile" in cleaned.lower()
+            or "docker-compose" in cleaned.lower()
+            or base.endswith((".sh", ".ps1"))
+            or ".env" in base
+            or "secret" in base
+        ):
+            return f"Target file '{raw_path}' matches forbidden infrastructure/secret policy.", False
+
+        return None
+
+    @staticmethod
+    def _extract_added_line_numbers(diff_text: str) -> Set[int]:
+        """Compute exact 1-based line numbers in patched_source for '+' lines."""
+        hunk_header_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+        added_lines: Set[int] = set()
+        new_lineno = 0
+        in_hunk = False
+
+        for raw_line in diff_text.splitlines():
+            if raw_line.startswith("@@"):
+                m = hunk_header_re.match(raw_line)
+                if m:
+                    new_lineno = int(m.group(1))
+                    in_hunk = True
+                else:
+                    in_hunk = False
+            elif in_hunk:
+                if raw_line.startswith("+") and not raw_line.startswith("+++"):
+                    added_lines.add(new_lineno)
+                    new_lineno += 1
+                elif raw_line.startswith(" ") or raw_line == "":
+                    new_lineno += 1
+                elif raw_line.startswith("-") or raw_line.startswith("\\"):
+                    pass
+                else:
+                    in_hunk = False
+        return added_lines
+
+    @classmethod
+    def _check_added_ast_safety(cls, patched_tree: ast.AST, added_lines: Set[int]) -> Optional[str]:
+        """Inspect AST nodes residing on added lines against deny-list and import allowlist."""
+        if not added_lines:
+            return None
+
+        for node in ast.walk(patched_tree):
+            lineno = getattr(node, "lineno", None)
+            if lineno is None or lineno not in added_lines:
+                continue
+
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in cls.DENIED_ADDED_MODULES:
+                        return f"Anti-tampering AST policy rejected forbidden import '{alias.name}' on line {lineno}."
+                    if root not in cls.SAFE_ADDED_IMPORT_ALLOWLIST:
+                        return f"AST import allowlist rejected non-allowlisted import '{alias.name}' on line {lineno}."
+
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                root = mod.split(".")[0] if mod else ""
+                if root in cls.DENIED_ADDED_MODULES or any(a.name.split(".")[0] in cls.DENIED_ADDED_MODULES for a in node.names):
+                    return f"Anti-tampering AST policy rejected forbidden import from '{mod}' on line {lineno}."
+                if not root or root not in cls.SAFE_ADDED_IMPORT_ALLOWLIST:
+                    return f"AST import allowlist rejected non-allowlisted import from '{mod}' on line {lineno}."
+
+            elif isinstance(node, ast.Name):
+                if node.id in {"pytest", "_pytest", "builtins", "__builtins__", "exec", "eval", "__import__", "compile"}:
+                    return f"Anti-tampering AST policy rejected forbidden symbol reference '{node.id}' on line {lineno}."
+
+            elif isinstance(node, ast.Attribute):
+                if node.attr in {"pytest", "_pytest", "builtins", "__builtins__", "__import__"}:
+                    return f"Anti-tampering AST policy rejected forbidden attribute '{node.attr}' on line {lineno}."
+                if isinstance(node.value, ast.Name):
+                    if node.value.id == "sys" and node.attr in {"modules", "exit"}:
+                        return f"Anti-tampering AST policy rejected forbidden 'sys.{node.attr}' access on line {lineno}."
+                    if node.value.id == "os" and node.attr in {"_exit", "system", "popen", "execv", "execve", "spawn"}:
+                        return f"Anti-tampering AST policy rejected forbidden 'os.{node.attr}' access on line {lineno}."
+                    if node.value.id == "unittest" and node.attr == "mock":
+                        return f"Anti-tampering AST policy rejected forbidden 'unittest.mock' reference on line {lineno}."
+
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval", "__import__", "compile"}:
+                    return f"Anti-tampering AST policy rejected forbidden call '{node.func.id}()' on line {lineno}."
+
+        return None
 
     @classmethod
     def apply_diff_to_source(cls, original_source: str, diff_text: str) -> Tuple[bool, str, Optional[str]]:
@@ -193,20 +363,41 @@ class PatchValidator:
                 syntax_valid=False,
             )
 
-        # 2. Extract affected file paths from diff headers (--- a/path, +++ b/path)
+        # 2. Extract affected file paths from diff headers (--- a/path, +++ b/path, diff --git a/path b/path)
         file_targets: List[str] = []
         for line in diff_text.splitlines():
             if line.startswith("--- a/") or line.startswith("+++ b/"):
                 file_targets.append(line[6:].strip())
+            elif line.startswith("--- ") or line.startswith("+++ "):
+                raw = line[4:].strip()
+                if raw == "/dev/null":
+                    return PatchSanityResult(
+                        is_valid=False,
+                        rejection_reason="File creation or deletion via /dev/null is forbidden.",
+                        scope=RepairScope.OUT_OF_SCOPE,
+                        lines_added=0,
+                        lines_removed=0,
+                        complexity_delta=0,
+                        patch_sha256=patch_sha256,
+                        candidate_hash=cand_hash,
+                        syntax_valid=False,
+                    )
+                file_targets.append(raw)
+            elif line.startswith("diff --git "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    a_path = parts[2][2:] if parts[2].startswith("a/") else parts[2]
+                    b_path = parts[3][2:] if parts[3].startswith("b/") else parts[3]
+                    file_targets.extend([a_path.strip(), b_path.strip()])
 
-        normalized_target_file = target_context.file_path.replace("\\", "/").lstrip("/")
+        normalized_target_file = target_context.file_path.replace("\\", "/").strip()
+        normalized_headers = {f.replace("\\", "/").strip() for f in file_targets if f}
 
         # Check multi-file modifications
-        unique_files = set(f.lstrip("/") for f in file_targets if f and f != "/dev/null")
-        if len(unique_files) > 1:
+        if len(normalized_headers) > 1:
             return PatchSanityResult(
                 is_valid=False,
-                rejection_reason=f"Multi-file diff detected ({len(unique_files)} files). Single-file repair required.",
+                rejection_reason=f"Multi-file diff detected ({len(normalized_headers)} files). Single-file repair required.",
                 scope=RepairScope.SCOPE_5,
                 lines_added=0,
                 lines_removed=0,
@@ -216,10 +407,10 @@ class PatchValidator:
                 syntax_valid=False,
             )
 
-        if unique_files and not any(f.endswith(normalized_target_file) or normalized_target_file.endswith(f) for f in unique_files):
+        if normalized_headers and next(iter(normalized_headers)) != normalized_target_file:
             return PatchSanityResult(
                 is_valid=False,
-                rejection_reason=f"Diff modifies '{list(unique_files)[0]}', which does not match target file '{target_context.file_path}'.",
+                rejection_reason=f"Diff modifies '{next(iter(normalized_headers))}', which does not match target file '{target_context.file_path}'.",
                 scope=RepairScope.OUT_OF_SCOPE,
                 lines_added=0,
                 lines_removed=0,
@@ -229,27 +420,14 @@ class PatchValidator:
                 syntax_valid=False,
             )
 
-        # 3. Forbidden file check
-        for pattern in cls.FORBIDDEN_FILE_PATTERNS:
-            if re.search(pattern, normalized_target_file, re.IGNORECASE):
+        # 3 & 4. Path-component forbidden file & anti-tampering checks at any depth
+        for candidate_path in [normalized_target_file, *sorted(normalized_headers)]:
+            verdict = cls._classify_forbidden_path(candidate_path)
+            if verdict is not None:
+                reason_msg, _ = verdict
                 return PatchSanityResult(
                     is_valid=False,
-                    rejection_reason=f"Target file matches forbidden infrastructure pattern: {pattern}",
-                    scope=RepairScope.OUT_OF_SCOPE,
-                    lines_added=0,
-                    lines_removed=0,
-                    complexity_delta=0,
-                    patch_sha256=patch_sha256,
-                    candidate_hash=cand_hash,
-                    syntax_valid=False,
-                )
-
-        # 4. Anti-tampering check
-        for pattern in cls.TEST_TAMPERING_PATTERNS:
-            if re.search(pattern, normalized_target_file, re.IGNORECASE):
-                return PatchSanityResult(
-                    is_valid=False,
-                    rejection_reason="Anti-tampering violation: Patch attempts to modify test suite or test fixtures.",
+                    rejection_reason=reason_msg,
                     scope=RepairScope.OUT_OF_SCOPE,
                     lines_added=0,
                     lines_removed=0,
@@ -346,6 +524,23 @@ class PatchValidator:
                 lines_added=lines_added,
                 lines_removed=lines_removed,
                 complexity_delta=0,
+                patch_sha256=patch_sha256,
+                candidate_hash=cand_hash,
+                syntax_valid=True,
+                patched_source=patched_source,
+            )
+
+        # 7b. Added-line AST deny-list & import allowlist
+        added_line_numbers = cls._extract_added_line_numbers(diff_text)
+        ast_violation = cls._check_added_ast_safety(patched_tree, added_line_numbers)
+        if ast_violation:
+            return PatchSanityResult(
+                is_valid=False,
+                rejection_reason=ast_violation,
+                scope=RepairScope.OUT_OF_SCOPE,
+                lines_added=lines_added,
+                lines_removed=lines_removed,
+                complexity_delta=lines_added - lines_removed,
                 patch_sha256=patch_sha256,
                 candidate_hash=cand_hash,
                 syntax_valid=True,
