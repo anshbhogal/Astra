@@ -739,3 +739,197 @@ class TestWS3aHardenedAPR:
         )
         res = PatchValidator.validate(diff, SAMPLE_DICT_CODE, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
         assert res.is_valid is False
+
+
+class TestWS3cAPRHardenings:
+    @staticmethod
+    def _init_git_repo(repo_dir, files: dict[str, str]) -> str:
+        import subprocess
+        for rel, content in files.items():
+            p = repo_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@astra.local"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=repo_dir, check=True, capture_output=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+    @pytest.mark.asyncio
+    async def test_host_git_pinned_ignores_poisoned_worktree_dot_git_fsmonitor(self, tmp_path):
+        """WS3c (1): Host git calls pin --git-dir, --work-tree, -c flags, and clean env so rewritten .git fsmonitor never executes."""
+        import os
+        repo_dir = tmp_path / "repo"
+        sha = self._init_git_repo(repo_dir, {
+            "app/calc.py": "def f(x):\n    return x['a']\n",
+            "tests/test_calc.py": "from app.calc import f\ndef test_f():\n    assert f({}) is None\n",
+        })
+        marker = tmp_path / "fsmonitor_pwned.marker"
+        evil_gitdir = tmp_path / "evil_gitdir"
+        evil_gitdir.mkdir()
+        (evil_gitdir / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+        (evil_gitdir / "objects").mkdir()
+        (evil_gitdir / "refs").mkdir()
+        hook_script = tmp_path / "pwn_fsmonitor.sh"
+        hook_script.write_text(f"#!/bin/sh\ntouch '{marker}'\nprintf '\\0'\n", encoding="utf-8")
+        os.chmod(hook_script, 0o755)
+        (evil_gitdir / "config").write_text(
+            "[core]\n"
+            "\trepositoryformatversion = 0\n"
+            "\tfilemode = true\n"
+            f"\tfsmonitor = {hook_script}\n",
+            encoding="utf-8",
+        )
+
+        async with SandboxExecutor(str(repo_dir), base_commit_sha=sha) as sandbox:
+            assert getattr(sandbox, "trusted_worktree_gitdir", None)
+            git_pointer = tmp_path / "dummy"  # verify pin helper exists
+            from pathlib import Path as _Path
+            (_Path(sandbox.worktree_dir) / ".git").write_text(f"gitdir: {evil_gitdir}\n", encoding="utf-8")
+            ok_changed, changed = await sandbox.get_changed_files()
+            restored, _ = await sandbox.restore_base_test_and_config_files()
+            assert restored is True
+            assert ok_changed is True
+            assert not marker.exists(), "Host git executed fsmonitor from rewritten worktree .git!"
+
+    @pytest.mark.asyncio
+    async def test_gate_reruns_get_changed_files_after_every_command(self, tmp_path):
+        """WS3c (2): Modifying another file during patched or regression execution is caught by post-command get_changed_files."""
+        from pathlib import Path as _Path
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "app/calc.py": "def get_item(payload):\n    return payload['k']\n",
+            "app/side.py": "VAL = 1\n",
+            "tests/test_calc.py": (
+                "from pathlib import Path\n"
+                "from app.calc import get_item\n\n"
+                "def test_missing_key():\n"
+                "    if get_item({}) is None:\n"
+                "        Path('app/side.py').write_text('VAL = 999\\n', encoding='utf-8')\n"
+                "    assert get_item({}) is None\n"
+            ),
+        })
+        sanity = PatchSanityResult(
+            is_valid=True,
+            rejection_reason=None,
+            scope=RepairScope.SCOPE_1,
+            lines_added=1,
+            lines_removed=1,
+            complexity_delta=0,
+            patch_sha256="x",
+            candidate_hash="x",
+            syntax_valid=True,
+        )
+        diff = (
+            "--- a/app/calc.py\n"
+            "+++ b/app/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def get_item(payload):\n"
+            "-    return payload['k']\n"
+            "+    return payload.get('k')\n"
+        )
+        gate = ZeroObservedRegressionGate()
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+        assert report.verified is False
+        assert report.tampering_detected is True
+
+    @pytest.mark.asyncio
+    async def test_sandbox_executor_fails_loudly_when_protected_files_exceed_64(self, tmp_path):
+        """WS3c (2): Repos with > 64 protected test/config files must fail loudly instead of silently truncating ro_overlays."""
+        files = {"app/calc.py": "def f():\n    return 1\n"}
+        for idx in range(65):
+            files[f"tests/test_mod_{idx:02d}.py"] = f"def test_{idx}():\n    assert True\n"
+        sha = self._init_git_repo(tmp_path, files)
+        with pytest.raises(RuntimeError, match="protected"):
+            async with SandboxExecutor(str(tmp_path), base_commit_sha=sha):
+                pass
+
+    def test_hash_conftest_skips_symlinks_and_fifo_and_caps_size(self, tmp_path):
+        """WS3c (2): _hash_conftest_files must skip symlinks and FIFOs without hanging and reject oversized files."""
+        import os
+        real_cf = tmp_path / "conftest.py"
+        real_cf.write_text("# ok\n", encoding="utf-8")
+
+        sub_sym = tmp_path / "sym"
+        sub_sym.mkdir()
+        (sub_sym / "conftest.py").symlink_to(real_cf)
+
+        sub_fifo = tmp_path / "fifo"
+        sub_fifo.mkdir()
+        os.mkfifo(sub_fifo / "conftest.py")
+
+        hashes = ZeroObservedRegressionGate._hash_conftest_files(str(tmp_path))
+        assert "conftest.py" in hashes
+        assert "sym/conftest.py" not in hashes
+        assert "fifo/conftest.py" not in hashes
+
+        big_dir = tmp_path / "big"
+        big_dir.mkdir()
+        (big_dir / "conftest.py").write_bytes(b"x" * (1_048_576 + 10))
+        with pytest.raises(ValueError, match="size"):
+            ZeroObservedRegressionGate._hash_conftest_files(str(tmp_path))
+
+    @pytest.mark.parametrize(
+        "bad_line",
+        [
+            "    Path('x.txt').write_text('hi')",
+            "    Path('x.bin').write_bytes(b'hi')",
+            "    stream.write('hi')",
+            "    stream.writelines(['hi'])",
+            "    Path('flag').touch()",
+            "    Path('dir').mkdir()",
+            "    Path('l').symlink_to('t')",
+            "    os.open('x', os.O_CREAT)",
+            "    os.open('x', os.O_RDONLY)",
+            "    os.fdopen(1, 'w')",
+            "    os.mkfifo('p')",
+            "    os.link('a', 'b')",
+            "    os.symlink('a', 'b')",
+            "    os.makedirs('d')",
+            "    os.truncate('f', 0)",
+            "    io.open('x', 'r')",
+            "    atexit.register(lambda: None)",
+            "    threading.Thread(target=lambda: None)",
+            "    _ = sys.argv",
+            "    _ = sys.stdout",
+            "    _ = sys.stderr",
+            "    p = '/junit_out/patched_defect.xml'",
+            "    p = '/workspace/tests/test_x.py'",
+            "    p = '/proc/self/environ'",
+            "    p = '/dev/shm/x'",
+            "    p = 'fake.xml'",
+        ],
+    )
+    def test_added_line_ast_and_path_denylist_blocks_forged_xml_when_pathlib_os_preimported(self, bad_line):
+        """WS3c (3): Defense-in-depth rejects write methods, os/io/atexit/threading/sys I/O, and sensitive path literals even when modules are pre-imported."""
+        src = (
+            "import os\n"
+            "import io\n"
+            "import sys\n"
+            "import atexit\n"
+            "import threading\n"
+            "from pathlib import Path\n\n"
+            "def parse_order_items(payload, stream=None):\n"
+            "    items = payload[\"items\"]\n"
+            "    return len(items)\n"
+        )
+        ctx = ASTPinpointer().pinpoint(src, "app/order.py", target_line=9)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -9,1 +9,2 @@\n"
+            f"+{bad_line}\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, src, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False, f"Expected WS3c AST/literal rejection for: {bad_line}"
