@@ -63,13 +63,29 @@ def test_containers_create_kwargs_never_allow_privileged_cap_add_or_host_network
 
         def create(self, **kwargs):
             captured_calls.append(kwargs)
-            return _FakeContainer()
+            c = _FakeContainer()
+            c._kw_name = kwargs.get("name", "")
+            return c
 
     class _FakeClient:
         containers = _FakeContainers()
 
     monkeypatch.setattr(docker, "from_env", lambda: _FakeClient())
-    monkeypatch.setattr(runner_main.httpx, "get", lambda *_a, **_kw: type("R", (), {"status_code": 200})())
+
+    class _FakeHttpxClient:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_a, **_k):
+            return type("R", (), {"status_code": 200})()
+
+    monkeypatch.setattr(runner_main.httpx, "Client", _FakeHttpxClient)
 
     resp = runner_main.execute_sandbox(
         runner_main.SandboxExecutionRequest(
