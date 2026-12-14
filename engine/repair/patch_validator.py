@@ -120,6 +120,9 @@ class PatchValidator:
         "fcntl",
         "resource",
         "signal",
+        "io",
+        "atexit",
+        "threading",
     })
 
     @classmethod
@@ -215,12 +218,41 @@ class PatchValidator:
         "globals",
         "locals",
         "vars",
+        "io",
+        "atexit",
+        "threading",
+    })
+
+    DENIED_ATTR_NAMES: FrozenSet[str] = frozenset({
+        "pytest",
+        "_pytest",
+        "builtins",
+        "__builtins__",
+        "__import__",
+        "write_text",
+        "write_bytes",
+        "write",
+        "writelines",
+        "touch",
+        "mkdir",
+        "symlink_to",
+        "hardlink_to",
+        "unlink",
+        "rmdir",
     })
 
     DENIED_OS_ATTRS: FrozenSet[str] = frozenset({
         "_exit",
         "system",
         "popen",
+        "open",
+        "fdopen",
+        "mkfifo",
+        "link",
+        "symlink",
+        "makedirs",
+        "mkdir",
+        "truncate",
         "remove",
         "unlink",
         "rmdir",
@@ -231,6 +263,14 @@ class PatchValidator:
         "chown",
         "kill",
     })
+
+    DENIED_LITERAL_SUBSTRINGS: Tuple[str, ...] = (
+        "/junit_out",
+        "/workspace",
+        "/proc",
+        "/dev",
+        ".xml",
+    )
 
     @classmethod
     def _check_added_ast_safety(cls, patched_tree: ast.AST, added_lines: Set[int]) -> Optional[str]:
@@ -259,6 +299,12 @@ class PatchValidator:
                 if not root or root not in cls.SAFE_ADDED_IMPORT_ALLOWLIST:
                     return f"AST import allowlist rejected non-allowlisted import from '{mod}' on line {lineno}."
 
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                lowered = node.value.lower()
+                for forbidden_sub in cls.DENIED_LITERAL_SUBSTRINGS:
+                    if forbidden_sub in lowered:
+                        return f"Anti-tampering AST policy rejected sensitive path/artifact literal '{forbidden_sub}' on line {lineno}."
+
             elif isinstance(node, ast.Name):
                 if node.id in cls.DENIED_ADDED_NAMES:
                     return f"Anti-tampering AST policy rejected forbidden symbol reference '{node.id}' on line {lineno}."
@@ -266,16 +312,18 @@ class PatchValidator:
             elif isinstance(node, ast.Attribute):
                 if node.attr.startswith("__") and node.attr.endswith("__"):
                     return f"Anti-tampering AST policy rejected dunder attribute access '.{node.attr}' on line {lineno}."
-                if node.attr in cls.DENIED_ADDED_NAMES:
+                if node.attr in cls.DENIED_ADDED_NAMES or node.attr in cls.DENIED_ATTR_NAMES:
                     return f"Anti-tampering AST policy rejected forbidden attribute '{node.attr}' on line {lineno}."
                 if isinstance(node.value, ast.Name):
-                    if node.value.id == "sys" and node.attr in {"modules", "exit"}:
+                    if node.value.id == "sys" and node.attr in {"modules", "exit", "argv", "stdout", "stderr"}:
                         return f"Anti-tampering AST policy rejected forbidden 'sys.{node.attr}' access on line {lineno}."
                     if node.value.id == "os" and (
                         node.attr in cls.DENIED_OS_ATTRS
                         or node.attr.startswith(("exec", "spawn"))
                     ):
                         return f"Anti-tampering AST policy rejected forbidden 'os.{node.attr}' access on line {lineno}."
+                    if node.value.id == "io" and node.attr == "open":
+                        return f"Anti-tampering AST policy rejected forbidden 'io.open' reference on line {lineno}."
                     if node.value.id == "unittest" and node.attr == "mock":
                         return f"Anti-tampering AST policy rejected forbidden 'unittest.mock' reference on line {lineno}."
 
