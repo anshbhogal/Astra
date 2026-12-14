@@ -228,7 +228,7 @@ async def test_runtime_apr_runs_through_runner_ro_tests_and_junit_out(tmp_path):
         assert sandbox.worktree_dir == f"{sandbox.job_root_dir}/worktree"
         assert sandbox.junit_out_dir == f"{sandbox.job_root_dir}/junit_out"
         assert "conftest.py" in sandbox.ro_overlays
-        assert "tests/test_calc.py" in sandbox.ro_overlays
+        assert "tests" in sandbox.ro_overlays
 
         probe = (
             "import os\n"

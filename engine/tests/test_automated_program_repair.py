@@ -852,10 +852,10 @@ class TestWS3cAPRHardenings:
 
     @pytest.mark.asyncio
     async def test_sandbox_executor_fails_loudly_when_protected_files_exceed_64(self, tmp_path):
-        """WS3c (2): Repos with > 64 protected test/config files must fail loudly instead of silently truncating ro_overlays."""
+        """WS3c/WS3d: Repos requiring > 64 distinct protected overlay mounts fail loudly instead of truncating ro_overlays."""
         files = {"app/calc.py": "def f():\n    return 1\n"}
         for idx in range(65):
-            files[f"tests/test_mod_{idx:02d}.py"] = f"def test_{idx}():\n    assert True\n"
+            files[f"pkg_{idx:02d}/test_mod.py"] = f"def test_{idx}():\n    assert True\n"
         sha = self._init_git_repo(tmp_path, files)
         with pytest.raises(RuntimeError, match="protected"):
             async with SandboxExecutor(str(tmp_path), base_commit_sha=sha):
@@ -941,3 +941,234 @@ class TestWS3cAPRHardenings:
         )
         res = PatchValidator.validate(diff, src, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
         assert res.is_valid is False, f"Expected WS3c AST/literal rejection for: {bad_line}"
+
+
+class TestWS3dHardenings:
+    @staticmethod
+    def _init_git_repo(repo_dir, files: dict[str, str]) -> str:
+        import subprocess
+        for rel, content in files.items():
+            p = repo_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@astra.local"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=repo_dir, check=True, capture_output=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+    @pytest.mark.asyncio
+    async def test_get_changed_files_flags_pycache_and_untracked_files_with_nul(self, tmp_path):
+        """WS3d (1): get_changed_files uses -z output and flags both app/x__pycache__.py and __pycache__/evil.pyc."""
+        from pathlib import Path as _Path
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "app/calc.py": "def f(payload):\n    return payload['k']\n",
+            "tests/test_calc.py": "from app.calc import f\ndef test_f():\n    assert f({}) is None\n",
+        })
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            wt = _Path(sandbox.worktree_dir)
+            (wt / "app" / "x__pycache__.py").write_text("# sneaky\n", encoding="utf-8")
+            (wt / "__pycache__").mkdir(exist_ok=True)
+            (wt / "__pycache__" / "evil.pyc").write_bytes(b"sneaky")
+            ok_git, changed = await sandbox.get_changed_files()
+            assert ok_git is True
+            assert "app/x__pycache__.py" in changed
+            assert "__pycache__/evil.pyc" in changed
+
+    @pytest.mark.asyncio
+    async def test_sandbox_executor_mounts_whole_test_dir_for_200_test_files(self, tmp_path):
+        """WS3d (3): Repos with 200 test files mount the test directory whole (ro) instead of failing on >64 files."""
+        files = {"app/calc.py": "def f(x):\n    return x\n"}
+        for idx in range(200):
+            files[f"tests/test_m_{idx:03d}.py"] = f"def test_{idx}():\n    assert True\n"
+        sha = self._init_git_repo(tmp_path, files)
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            assert sandbox.ro_overlays == ["tests"]
+            if sandbox.uses_runner:
+                res = await sandbox.run_test_command(["python", "-m", "pytest", "-q"])
+                assert res.exit_code == 0, res.stderr
+
+    @pytest.mark.asyncio
+    async def test_worktree_limits_exceeded_and_uid10001_cleanup(self, tmp_path):
+        """WS3d (4): Post-command worktree size/file limits reject hostile growth and __aexit__ removes uid-10001 locked files."""
+        from pathlib import Path as _Path
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "app/calc.py": "def get_item(payload):\n    return payload['k']\n",
+            "tests/test_calc.py": (
+                "from pathlib import Path\n"
+                "from app.calc import get_item\n\n"
+                "def test_missing_key():\n"
+                "    d = Path('/workspace/hostile_uid10001')\n"
+                "    d.mkdir(exist_ok=True)\n"
+                "    for i in range(6):\n"
+                "        (d / f'f_{i}.bin').write_bytes(b'A' * 65536)\n"
+                "    try:\n"
+                "        d.chmod(0o555)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    assert get_item({}) is None\n"
+            ),
+        })
+        sanity = PatchSanityResult(
+            is_valid=True, rejection_reason=None, scope=RepairScope.SCOPE_1,
+            lines_added=1, lines_removed=1, complexity_delta=0,
+            patch_sha256="x", candidate_hash="x", syntax_valid=True,
+        )
+        diff = (
+            "--- a/app/calc.py\n"
+            "+++ b/app/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def get_item(payload):\n"
+            "-    return payload['k']\n"
+            "+    return payload.get('k')\n"
+        )
+        gate = ZeroObservedRegressionGate()
+        async with SandboxExecutor(
+            str(tmp_path),
+            base_commit_sha=sha,
+            max_worktree_bytes=100_000,
+            max_worktree_files=20,
+        ) as sandbox:
+            job_root = _Path(sandbox.job_root_dir)
+            if sandbox.worktree_dir:
+                try:
+                    os.chmod(sandbox.worktree_dir, 0o777)
+                except OSError:
+                    pass
+            report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+            assert report.verified is False
+            assert report.tampering_detected is True
+        assert not job_root.exists(), f"Hostile uid-10001 workspace left behind at {job_root}"
+
+    @pytest.mark.parametrize(
+        "allowed_line",
+        [
+            "    p = '/process'",
+            "    p = '/process/status'",
+            "    p = '/devices'",
+            "    p = '/developers'",
+            "    p = '/workspaces'",
+            "    p = '/workspaces/demo'",
+            "    p = 'xml_parser'",
+        ],
+    )
+    def test_patch_validator_allows_non_boundary_paths_like_process_and_workspaces(self, allowed_line):
+        """WS3d (5): Sensitive path denial matches component boundaries only (/process, /devices, /developers, /workspaces allowed)."""
+        src = (
+            "def parse_order_items(payload):\n"
+            "    items = payload[\"items\"]\n"
+            "    return len(items)\n"
+        )
+        ctx = ASTPinpointer().pinpoint(src, "app/order.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,2 @@\n"
+            f"+{allowed_line}\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, src, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is True, f"False positive for allowed literal {allowed_line}: {res.rejection_reason}"
+
+    @pytest.mark.parametrize(
+        "blocked_line",
+        [
+            "    p = '/junit_out'",
+            "    p = '/junit_out/x.txt'",
+            "    p = '/workspace'",
+            "    p = '/workspace/tests/test_a.py'",
+            "    p = '/proc'",
+            "    p = '/proc/self/environ'",
+            "    p = '/dev'",
+            "    p = '/dev/null'",
+            "    p = 'fake.xml'",
+        ],
+    )
+    def test_patch_validator_rejects_component_boundary_and_xml_suffix(self, blocked_line):
+        """WS3d (5): Exact component boundaries for /junit_out, /workspace, /proc, /dev and .xml suffix are rejected."""
+        src = (
+            "def parse_order_items(payload):\n"
+            "    items = payload[\"items\"]\n"
+            "    return len(items)\n"
+        )
+        ctx = ASTPinpointer().pinpoint(src, "app/order.py", target_line=2)
+        assert ctx is not None
+        diff = (
+            "--- a/app/order.py\n"
+            "+++ b/app/order.py\n"
+            "@@ -2,1 +2,2 @@\n"
+            f"+{blocked_line}\n"
+            "     items = payload[\"items\"]\n"
+        )
+        res = PatchValidator.validate(diff, src, ctx, "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1f")
+        assert res.is_valid is False, f"Expected literal rejection for {blocked_line}"
+
+    @pytest.mark.asyncio
+    async def test_gate_returns_tampering_report_when_conftest_oversized(self, tmp_path):
+        """WS3d (6): Oversized conftest.py triggers tampering _fail_report instead of uncaught ValueError."""
+        from engine.repair.patch_validator import PatchSanityResult
+        sha = self._init_git_repo(tmp_path, {
+            "conftest.py": "x = '" + ("a" * 1_048_600) + "'\n",
+            "app/calc.py": "def get_item(payload):\n    return payload['k']\n",
+            "tests/test_calc.py": "def test_x():\n    assert True\n",
+        })
+        sanity = PatchSanityResult(
+            is_valid=True, rejection_reason=None, scope=RepairScope.SCOPE_1,
+            lines_added=1, lines_removed=1, complexity_delta=0,
+            patch_sha256="x", candidate_hash="x", syntax_valid=True,
+        )
+        diff = (
+            "--- a/app/calc.py\n"
+            "+++ b/app/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def get_item(payload):\n"
+            "-    return payload['k']\n"
+            "+    return payload.get('k')\n"
+        )
+        gate = ZeroObservedRegressionGate()
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            report = await gate.verify_candidate(
+                sandbox=sandbox,
+                target_rel_path="app/calc.py",
+                diff_text=diff,
+                sanity_result=sanity,
+                defect_test_cmd="python -m pytest tests/test_calc.py",
+                regression_test_cmds=["python -m pytest tests/test_calc.py"],
+            )
+        assert report.verified is False
+        assert report.tampering_detected is True
+        assert "size" in (report.rejection_reason or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_symlink_test_dir_cannot_write_outside_worktree_on_restore(self, tmp_path, tmp_path_factory):
+        """WS3d (7): Replacing tests/ with a symlink before restore_base_test_and_config_files refuses git checkout and protects outside files."""
+        import shutil
+        from pathlib import Path as _Path
+        outside = tmp_path_factory.mktemp("outside_restore")
+        victim = outside / "test_calc.py"
+        victim.write_text("# OUTSIDE SENTINEL DO NOT OVERWRITE\n", encoding="utf-8")
+
+        sha = self._init_git_repo(tmp_path, {
+            "app/calc.py": "def f():\n    return 1\n",
+            "tests/test_calc.py": "def test_orig():\n    assert True\n",
+        })
+        async with SandboxExecutor(str(tmp_path), base_commit_sha=sha) as sandbox:
+            tests_dir = _Path(sandbox.worktree_dir) / "tests"
+            shutil.rmtree(tests_dir)
+            tests_dir.symlink_to(outside, target_is_directory=True)
+
+            ok, msg = await sandbox.restore_base_test_and_config_files()
+            assert ok is False
+            assert "symlink" in msg.lower()
+            assert victim.read_text(encoding="utf-8") == "# OUTSIDE SENTINEL DO NOT OVERWRITE\n"

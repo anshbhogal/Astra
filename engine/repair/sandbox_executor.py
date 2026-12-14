@@ -28,6 +28,9 @@ from engine.repair.patch_validator import PatchValidator
 
 logger = logging.getLogger("astra.apr.sandbox_executor")
 MAX_RO_OVERLAYS = 64
+DEFAULT_MAX_BASE_TESTS_BYTES = 50 * 1024 * 1024
+DEFAULT_MAX_WORKTREE_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_WORKTREE_FILES = 5000
 
 
 @dataclass
@@ -54,6 +57,9 @@ class SandboxExecutor:
         memory_limit_mb: int = 512,
         pid_limit: int = 128,
         job_id: Optional[str] = None,
+        max_worktree_bytes: int = DEFAULT_MAX_WORKTREE_BYTES,
+        max_worktree_files: int = DEFAULT_MAX_WORKTREE_FILES,
+        max_base_tests_bytes: int = DEFAULT_MAX_BASE_TESTS_BYTES,
     ):
         self.repo_path = repo_path
         self.base_commit_sha = base_commit_sha
@@ -63,6 +69,9 @@ class SandboxExecutor:
         self.memory_limit_mb = max(64, min(1024, int(memory_limit_mb)))
         self.pid_limit = max(16, min(256, int(pid_limit)))
         self.job_id = (job_id or uuid.uuid4().hex[:12]).replace("-", "_")
+        self.max_worktree_bytes = max(1024, int(max_worktree_bytes))
+        self.max_worktree_files = max(1, int(max_worktree_files))
+        self.max_base_tests_bytes = max(1024, int(max_base_tests_bytes))
 
         self.job_root_dir: Optional[str] = None
         self.worktree_dir: Optional[str] = None
@@ -281,12 +290,20 @@ class SandboxExecutor:
 
         return self
 
+    @staticmethod
+    def _parse_nul_paths(raw: bytes) -> List[str]:
+        return [
+            item.replace("\\", "/")
+            for item in raw.decode("utf-8", errors="replace").split("\x00")
+            if item
+        ]
+
     async def _snapshot_base_tests_and_configs(self) -> None:
-        """Snapshot base-commit test and config files for read-only overlay mounting in runner containers."""
+        """Snapshot protected test directories whole and individual config files with size/mount caps."""
         if not self.worktree_dir or not self.base_tests_dir or not self.is_git_worktree:
             return
         proc_ls = await asyncio.create_subprocess_exec(
-            *self._worktree_git_cmd("ls-tree", "-r", "--name-only", "HEAD"),
+            *self._worktree_git_cmd("ls-tree", "-r", "-z", "--name-only", "HEAD"),
             env=self._git_clean_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -295,24 +312,86 @@ class SandboxExecutor:
         if proc_ls.returncode != 0:
             return
 
-        protected = [
-            ln.strip().replace("\\", "/")
-            for ln in ls_out.decode("utf-8", errors="replace").splitlines()
-            if ln.strip() and self._is_test_or_config_path(ln.strip())
+        test_dir_names = {"test", "tests", "spec", "specs", "fixture", "fixtures", "benchmark", "benchmarks"}
+        all_files = self._parse_nul_paths(ls_out)
+
+        dir_mounts_set = set()
+        config_files: List[str] = []
+        for rel in all_files:
+            parts = [p for p in rel.split("/") if p]
+            if not parts:
+                continue
+            matched_dir = None
+            for idx, comp in enumerate(parts[:-1]):
+                if comp.lower() in test_dir_names:
+                    matched_dir = "/".join(parts[: idx + 1])
+                    break
+            if matched_dir:
+                dir_mounts_set.add(matched_dir)
+            elif self._is_test_or_config_path(rel):
+                config_files.append(rel)
+
+        # Remove any nested directory already covered by an ancestor directory mount
+        sorted_dirs = sorted(dir_mounts_set, key=lambda p: (len(p.split("/")), p))
+        collapsed_dirs: List[str] = []
+        for d in sorted_dirs:
+            if not any(d == anc or d.startswith(anc + "/") for anc in collapsed_dirs):
+                collapsed_dirs.append(d)
+
+        filtered_configs = [
+            f for f in sorted(set(config_files))
+            if not any(f.startswith(d + "/") for d in collapsed_dirs)
         ]
-        if len(protected) > MAX_RO_OVERLAYS:
+
+        overlays = collapsed_dirs + filtered_configs
+        if len(overlays) > MAX_RO_OVERLAYS:
             raise RuntimeError(
-                f"Repository contains {len(protected)} protected test/config files exceeding MAX_RO_OVERLAYS={MAX_RO_OVERLAYS}; failing loudly."
+                f"Repository requires {len(overlays)} protected overlay mounts exceeding MAX_RO_OVERLAYS={MAX_RO_OVERLAYS}; failing loudly."
             )
-        overlays: List[str] = []
-        for rel in protected:
-            src = Path(self.worktree_dir) / rel
-            dst = Path(self.base_tests_dir) / rel
+
+        total_bytes = 0
+        final_overlays: List[str] = []
+        wt_root = Path(self.worktree_dir)
+        bt_root = Path(self.base_tests_dir)
+
+        for rel_dir in collapsed_dirs:
+            src_dir = wt_root / rel_dir
+            dst_dir = bt_root / rel_dir
+            if src_dir.is_symlink() or not src_dir.is_dir():
+                continue
+            for cur_root, dirs, files in os.walk(src_dir, followlinks=False):
+                cur_p = Path(cur_root)
+                rel_sub = cur_p.relative_to(wt_root)
+                (bt_root / rel_sub).mkdir(parents=True, exist_ok=True)
+                # Refuse symlinks inside protected test directories
+                dirs[:] = [d for d in sorted(dirs) if not (cur_p / d).is_symlink()]
+                for fn in sorted(files):
+                    sf = cur_p / fn
+                    if sf.is_symlink() or not sf.is_file():
+                        continue
+                    total_bytes += sf.stat().st_size
+                    if total_bytes > self.max_base_tests_bytes:
+                        raise RuntimeError(
+                            f"Protected test/config total size exceeds cap ({self.max_base_tests_bytes} bytes)."
+                        )
+                    shutil.copy2(sf, bt_root / rel_sub / fn)
+            if dst_dir.exists():
+                final_overlays.append(rel_dir)
+
+        for rel in filtered_configs:
+            src = wt_root / rel
+            dst = bt_root / rel
             if src.is_file() and not src.is_symlink():
+                total_bytes += src.stat().st_size
+                if total_bytes > self.max_base_tests_bytes:
+                    raise RuntimeError(
+                        f"Protected test/config total size exceeds cap ({self.max_base_tests_bytes} bytes)."
+                    )
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-                overlays.append(rel)
-        self.ro_overlays = overlays
+                final_overlays.append(rel)
+
+        self.ro_overlays = final_overlays
 
     async def apply_patch(self, target_rel_path: str, diff_text: str) -> Tuple[bool, str]:
         """
@@ -355,12 +434,12 @@ class SandboxExecutor:
             return False, f"Exception while applying patch: {e}"
 
     async def get_changed_files(self) -> Tuple[bool, List[str]]:
-        """Return (is_valid_git_repo, sorted list of changed/untracked paths relative to worktree)."""
+        """Return (is_valid_git_repo, sorted list of all modified or untracked paths via -z NUL output)."""
         if not self.worktree_dir or not self.is_git_worktree or not self.trusted_worktree_gitdir:
             return False, []
         try:
             proc_diff = await asyncio.create_subprocess_exec(
-                *self._worktree_git_cmd("diff", "--name-only", "HEAD"),
+                *self._worktree_git_cmd("diff", "--name-only", "-z", "HEAD"),
                 env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -370,7 +449,7 @@ class SandboxExecutor:
                 return False, []
 
             proc_untracked = await asyncio.create_subprocess_exec(
-                *self._worktree_git_cmd("ls-files", "--others", "--exclude-standard"),
+                *self._worktree_git_cmd("ls-files", "--others", "--exclude-standard", "-z"),
                 cwd=self.worktree_dir,
                 env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
@@ -380,24 +459,41 @@ class SandboxExecutor:
             if proc_untracked.returncode != 0:
                 return False, []
 
-            changed = {
-                line.strip().replace("\\", "/")
-                for line in (stdout_d.decode("utf-8", errors="replace") + "\n" + stdout_u.decode("utf-8", errors="replace")).splitlines()
-                if line.strip()
-                and "__pycache__" not in line
-                and ".pytest_cache" not in line
-            }
+            changed = set(self._parse_nul_paths(stdout_d)) | set(self._parse_nul_paths(stdout_u))
             return True, sorted(changed)
         except Exception:
             return False, []
 
+    async def check_worktree_limits(self) -> Tuple[bool, str]:
+        """Enforce post-command total size and file count caps inside worktree (excluding .git)."""
+        if not self.worktree_dir or not os.path.exists(self.worktree_dir):
+            return False, "Worktree directory missing."
+        total_bytes = 0
+        total_files = 0
+        root = Path(self.worktree_dir)
+        for cur_root, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if d != ".git" and not (Path(cur_root) / d).is_symlink()]
+            for fn in files:
+                fp = Path(cur_root) / fn
+                total_files += 1
+                if total_files > self.max_worktree_files:
+                    return False, f"Anti-tampering violation: worktree file count exceeded cap ({total_files} > {self.max_worktree_files})."
+                if not fp.is_symlink():
+                    try:
+                        total_bytes += fp.lstat().st_size
+                    except OSError:
+                        pass
+                    if total_bytes > self.max_worktree_bytes:
+                        return False, f"Anti-tampering violation: worktree total size exceeded cap ({total_bytes} > {self.max_worktree_bytes} bytes)."
+        return True, ""
+
     async def restore_base_test_and_config_files(self) -> Tuple[bool, str]:
-        """Restore test and pytest/build config files from base commit and remove added test/config files."""
+        """Restore test and pytest/build config files from base commit after verifying no symlinks in protected paths."""
         if not self.worktree_dir or not self.is_git_worktree or not self.trusted_worktree_gitdir:
             return False, "Sandbox is not backed by an isolated git worktree."
         try:
             proc_ls = await asyncio.create_subprocess_exec(
-                *self._worktree_git_cmd("ls-tree", "-r", "--name-only", "HEAD"),
+                *self._worktree_git_cmd("ls-tree", "-r", "-z", "--name-only", "HEAD"),
                 env=self._git_clean_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -406,8 +502,17 @@ class SandboxExecutor:
             if proc_ls.returncode != 0:
                 return False, f"Failed to list base files: {ls_err.decode('utf-8', errors='replace')}"
 
-            base_files = [ln.strip() for ln in ls_out.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            base_files = self._parse_nul_paths(ls_out)
             protected = [f for f in base_files if self._is_test_or_config_path(f)]
+            wt_root = Path(self.worktree_dir)
+            for rel in protected:
+                cur = wt_root
+                for comp in rel.split("/"):
+                    if not comp:
+                        continue
+                    cur = cur / comp
+                    if cur.is_symlink():
+                        return False, f"Anti-tampering violation: symlink detected in protected path '{rel}'."
             if protected:
                 proc_co = await asyncio.create_subprocess_exec(
                     *self._worktree_git_cmd("checkout", "HEAD", "--", *protected),
@@ -643,6 +748,25 @@ class SandboxExecutor:
                 except Exception:
                     pass
 
-            shutil.rmtree(self.worktree_dir, ignore_errors=True)
+            def _chmod_onerror(_fn, p, _exc_info):
+                try:
+                    os.chmod(p, 0o700)
+                    _fn(p)
+                except Exception:
+                    pass
+
+            shutil.rmtree(self.worktree_dir, onerror=_chmod_onerror)
         if self.job_root_dir and os.path.exists(self.job_root_dir):
-            shutil.rmtree(self.job_root_dir, ignore_errors=True)
+            def _chmod_job_onerror(_fn, p, _exc_info):
+                try:
+                    os.chmod(p, 0o700)
+                    _fn(p)
+                except Exception:
+                    pass
+
+            shutil.rmtree(self.job_root_dir, onerror=_chmod_job_onerror)
+        if self.uses_runner and self.job_root_dir and os.path.exists(self.job_root_dir):
+            try:
+                SandboxClient().cleanup_apr_scratch(self.job_id)
+            except Exception as exc:
+                logger.warning("Failed remote scratch cleanup for job %s: %s", self.job_id, exc)

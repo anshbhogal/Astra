@@ -10,7 +10,10 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -91,66 +94,153 @@ class UnitTestExecutor:
         if report_json_path.exists():
             report_json_path.unlink(missing_ok=True)
 
-        # 3. Execute Pytest Command inside isolated Sandbox Runner
-        cmd = [
-            "python", "-m", "pytest",
-            str(test_file),
-            f"--json-report-file={report_json_path}",
-            "--json-report",
-            "-v",
-            "--tb=short",
-            "--timeout=5"
-        ]
+        rel_test_file = "tests/generated/astra/test_unit_astra.py"
+        try:
+            rel_test_file = test_file.relative_to(root_path).as_posix()
+        except ValueError:
+            pass
 
-        env = {
-            "PYTHONPATH": f"{root_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-        }
-
-        start_time = time.time()
-        sandbox_client = SandboxClient()
-        sandbox_res = sandbox_client.execute(
-            command=cmd,
-            workspace_path=str(root_path),
-            timeout_seconds=45,
-            environment=env
-        )
-
-        raw_stdout = sandbox_res.stdout or sandbox_res.stderr or ""
-        exit_code = sandbox_res.exit_code
-        if sandbox_res.timed_out:
-            raw_stdout += "\n\n[ASTRA TIMEOUT] Suite execution exceeded 45s sandbox limit. Process terminated gracefully."
-
-        duration_ms = sandbox_res.duration_ms or round((time.time() - start_time) * 1000, 2)
-
-        total = 0
-        passed = 0
-        failed = 0
-        skipped = 0
-        outcomes = []
-
-        if report_json_path.exists():
+        scratch_base = Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch"))
+        in_runner_scratch = scratch_base.is_dir() and root_path.is_relative_to(scratch_base.resolve())
+        unit_job_id = f"unit_{uuid.uuid4().hex[:10]}"
+        temp_fallback_dir: Optional[str] = None
+        if scratch_base.is_dir():
+            junit_out_dir = scratch_base / "apr" / unit_job_id
+            junit_out_dir.mkdir(parents=True, exist_ok=True)
             try:
-                rep_data = json.loads(report_json_path.read_text(encoding="utf-8"))
-                summary = rep_data.get("summary", {})
-                total = summary.get("total", 0)
-                passed = summary.get("passed", 0)
-                failed = summary.get("failed", 0)
-                skipped = summary.get("skipped", 0)
-
-                for t in rep_data.get("tests", []):
-                    outcomes.append({
-                        "nodeid": t.get("nodeid"),
-                        "outcome": t.get("outcome"),
-                        "duration": t.get("duration", 0),
-                        "crash_message": t.get("call", {}).get("crash", {}).get("message")
-                    })
-            except Exception:
+                os.chmod(junit_out_dir, 0o777)
+            except OSError:
                 pass
+        else:
+            temp_fallback_dir = tempfile.mkdtemp(prefix="astra_unit_junit_")
+            junit_out_dir = Path(temp_fallback_dir)
 
-        if total == 0:
-            total = passed + failed
+        junit_xml_host = junit_out_dir / "unit_report.xml"
+        sandbox_client = SandboxClient()
 
-        pass_rate = (passed / max(1, total)) * 100.0
+        try:
+            # 3. Execute Pytest inside isolated Sandbox Runner using stdlib JUnit XML output
+            if in_runner_scratch:
+                cmd = [
+                    "python", "-m", "pytest",
+                    rel_test_file,
+                    "--junitxml=/junit_out/unit_report.xml",
+                    "-o", "cache_dir=/tmp/pytest_cache",
+                    "-v", "--tb=long",
+                ]
+                env = {
+                    "PYTHONPATH": "/workspace",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                output_arg: Optional[str] = str(junit_out_dir)
+            else:
+                cmd = [
+                    "python", "-m", "pytest",
+                    str(test_file),
+                    f"--junitxml={junit_xml_host}",
+                    "-o", f"cache_dir={junit_out_dir / 'pytest_cache'}",
+                    "-v", "--tb=long",
+                ]
+                env = {
+                    "PYTHONPATH": f"{root_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                output_arg = None
+
+            start_time = time.time()
+            sandbox_res = sandbox_client.execute(
+                command=cmd,
+                workspace_path=str(root_path),
+                timeout_seconds=45,
+                environment=env,
+                image=os.environ.get("UNIT_SANDBOX_IMAGE", "astra-sandbox_runner:latest"),
+                output_path=output_arg,
+            )
+
+            raw_stdout = sandbox_res.stdout or sandbox_res.stderr or ""
+            exit_code = sandbox_res.exit_code
+            if sandbox_res.timed_out:
+                raw_stdout += "\n\n[ASTRA TIMEOUT] Suite execution exceeded 45s sandbox limit. Process terminated gracefully."
+
+            duration_ms = sandbox_res.duration_ms or round((time.time() - start_time) * 1000, 2)
+
+            total = 0
+            passed = 0
+            failed = 0
+            skipped = 0
+            outcomes: List[Dict[str, Any]] = []
+
+            if junit_xml_host.exists() and junit_xml_host.stat().st_size > 0:
+                try:
+                    tree = ET.parse(junit_xml_host)
+                    root_el = tree.getroot()
+                    suites = [root_el] if root_el.tag == "testsuite" else list(root_el.findall("testsuite"))
+                    for suite_el in suites:
+                        for tc in suite_el.findall("testcase"):
+                            tc_name = tc.attrib.get("name", "")
+                            dur = float(tc.attrib.get("time", "0") or 0)
+                            fail_el = tc.find("failure")
+                            err_el = tc.find("error")
+                            skip_el = tc.find("skipped")
+                            nodeid = f"{rel_test_file}::{tc_name}" if tc_name else rel_test_file
+                            if fail_el is not None or err_el is not None:
+                                target_el = fail_el if fail_el is not None else err_el
+                                msg = (target_el.attrib.get("message") or "").strip()
+                                body = (target_el.text or "").strip()
+                                crash_msg = f"{msg}\n{body}".strip() if body else msg
+                                outcomes.append({
+                                    "nodeid": nodeid,
+                                    "outcome": "failed",
+                                    "duration": dur,
+                                    "crash_message": crash_msg or "Test failed",
+                                })
+                                failed += 1
+                            elif skip_el is not None:
+                                outcomes.append({"nodeid": nodeid, "outcome": "skipped", "duration": dur, "crash_message": None})
+                                skipped += 1
+                            else:
+                                outcomes.append({"nodeid": nodeid, "outcome": "passed", "duration": dur, "crash_message": None})
+                                passed += 1
+                            total += 1
+                except Exception:
+                    pass
+            elif report_json_path.exists():
+                try:
+                    rep_data = json.loads(report_json_path.read_text(encoding="utf-8"))
+                    summary = rep_data.get("summary", {})
+                    total = summary.get("total", 0)
+                    passed = summary.get("passed", 0)
+                    failed = summary.get("failed", 0)
+                    skipped = summary.get("skipped", 0)
+
+                    for t in rep_data.get("tests", []):
+                        outcomes.append({
+                            "nodeid": t.get("nodeid"),
+                            "outcome": t.get("outcome"),
+                            "duration": t.get("duration", 0),
+                            "crash_message": t.get("call", {}).get("crash", {}).get("message")
+                        })
+                except Exception:
+                    pass
+
+            if total == 0:
+                total = passed + failed
+
+            pass_rate = (passed / max(1, total)) * 100.0
+        finally:
+            def _rm_onerror(_fn, p, _exc):
+                try:
+                    os.chmod(p, 0o700)
+                    _fn(p)
+                except Exception:
+                    pass
+
+            shutil.rmtree(junit_out_dir, onerror=_rm_onerror)
+            if scratch_base.is_dir() and junit_out_dir.exists():
+                try:
+                    sandbox_client.cleanup_apr_scratch(unit_job_id)
+                except Exception:
+                    pass
 
         return UnitTestExecutionResult(
             total_tests=total,

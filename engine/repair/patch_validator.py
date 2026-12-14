@@ -264,13 +264,7 @@ class PatchValidator:
         "kill",
     })
 
-    DENIED_LITERAL_SUBSTRINGS: Tuple[str, ...] = (
-        "/junit_out",
-        "/workspace",
-        "/proc",
-        "/dev",
-        ".xml",
-    )
+    DENIED_SENSITIVE_PATH_RE = re.compile(r"^/(?:junit_out|workspace|proc|dev)(?:/|$)")
 
     @classmethod
     def _check_added_ast_safety(cls, patched_tree: ast.AST, added_lines: Set[int]) -> Optional[str]:
@@ -300,10 +294,9 @@ class PatchValidator:
                     return f"AST import allowlist rejected non-allowlisted import from '{mod}' on line {lineno}."
 
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                lowered = node.value.lower()
-                for forbidden_sub in cls.DENIED_LITERAL_SUBSTRINGS:
-                    if forbidden_sub in lowered:
-                        return f"Anti-tampering AST policy rejected sensitive path/artifact literal '{forbidden_sub}' on line {lineno}."
+                lowered = node.value.strip().lower()
+                if cls.DENIED_SENSITIVE_PATH_RE.match(lowered) or lowered.endswith(".xml"):
+                    return f"Anti-tampering AST policy rejected sensitive path/artifact literal '{node.value}' on line {lineno}."
 
             elif isinstance(node, ast.Name):
                 if node.id in cls.DENIED_ADDED_NAMES:

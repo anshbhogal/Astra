@@ -1,4 +1,6 @@
+import os
 import uuid
+from pathlib import Path
 from typing import Tuple, List, Optional
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -187,6 +189,12 @@ async def get_analysis_functions(
         kg["functions"] = func_dicts
         kg["function_count"] = len(func_dicts)
         analysis.knowledge_graph = kg
+        await db.flush()
+        if exec_result.failed_tests > 0 or exec_result.exit_code != 0:
+            from app.services.analysis_service import FailureAnalysisService
+            fa_service = FailureAnalysisService(db)
+            await fa_service.analyze_run_failures(project.id, test_run.id)
+
         await db.commit()
 
     return func_dicts
@@ -230,6 +238,34 @@ async def run_project_unit_tests(
     analysis = await get_latest_project_analysis(db, project_id, current_user)
     try:
         exec_result = UnitTestExecutor.execute_for_repo(repo_dir, contracts)
+        # Commit generated unit tests inside scratch git repo so APR worktrees include the failing test nodeid
+        repo_path_obj = Path(repo_dir)
+        dot_git_dir = repo_path_obj / ".git"
+        if dot_git_dir.is_dir():
+            import subprocess as _sub
+            clean_git_env = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "LANG": os.environ.get("LANG", "C.UTF-8"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null" if os.name != "nt" else os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            base_git = [
+                "git",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "protocol.ext.allow=never",
+                f"--git-dir={dot_git_dir}",
+                f"--work-tree={repo_path_obj}",
+            ]
+            _sub.run(
+                [*base_git, "add", "--", "tests/generated/astra/conftest.py", "tests/generated/astra/test_unit_astra.py"],
+                capture_output=True, env=clean_git_env,
+            )
+            _sub.run(
+                [*base_git, "-c", "user.name=ASTRA Unit", "-c", "user.email=astra@local", "commit", "-m", "Add ASTRA generated unit test suite"],
+                capture_output=True, env=clean_git_env,
+            )
     except (SandboxUnavailableError, SandboxRequestError) as exc:
         from app.models.domain import TestSuite, TestRun, TestRunStatus, utc_now
 
@@ -357,6 +393,12 @@ async def run_project_unit_tests(
                 error_message=t.get("crash_message")
             )
             db.add(result_rec)
+
+        await db.flush()
+        if exec_result.failed_tests > 0 or exec_result.exit_code != 0:
+            from app.services.analysis_service import FailureAnalysisService
+            fa_service = FailureAnalysisService(db)
+            await fa_service.analyze_run_failures(project.id, test_run.id)
 
         await db.commit()
     except Exception as e:

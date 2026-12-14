@@ -284,3 +284,13 @@ class SandboxClient:
         except Exception:
             pass
         return []
+
+    def cleanup_apr_scratch(self, job_id: str) -> None:
+        """Ask the root-owned sandbox_runner to remove uid-10001 APR scratch files cleanly."""
+        headers = {"X-Sandbox-Token": self.service_token}
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(f"{self.runner_url}/execute/scratch/{job_id}/cleanup", headers=headers)
+            if resp.status_code >= 400:
+                raise SandboxUnavailableError(
+                    f"Sandbox scratch cleanup failed (HTTP {resp.status_code}): {resp.text[:200]}"
+                )

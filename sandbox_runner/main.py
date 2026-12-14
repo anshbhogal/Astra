@@ -38,9 +38,66 @@ SANDBOX_MOCK_BIND_HOST = os.environ.get("SANDBOX_MOCK_BIND_HOST", "127.0.0.1").s
 _HOST_SCRATCH_ROOT_CACHE: Optional[str] = None
 
 
+def _rmtree_force_owned(target: Path) -> None:
+    """Safely remove an APR scratch subtree containing uid-10001 read-only files without following symlinks."""
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return
+    for cur_root, dirs, files in os.walk(target, topdown=False, followlinks=False):
+        cur_p = Path(cur_root)
+        try:
+            os.chmod(cur_p, 0o700)
+        except OSError:
+            pass
+        for fn in files:
+            fp = cur_p / fn
+            try:
+                if not fp.is_symlink():
+                    os.chmod(fp, 0o600)
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for dn in dirs:
+            dp = cur_p / dn
+            try:
+                if dp.is_symlink():
+                    dp.unlink(missing_ok=True)
+                else:
+                    os.chmod(dp, 0o700)
+                    dp.rmdir()
+            except OSError:
+                pass
+    try:
+        os.chmod(target, 0o700)
+        target.rmdir()
+    except OSError:
+        pass
+
+
+def _reap_stale_apr_scratch(max_age_seconds: int = 1800) -> int:
+    """Startup/maintenance reaper deleting /app/scratch/apr/* entries older than 30 minutes."""
+    apr_root = Path(SANDBOX_SCRATCH_ROOT) / "apr"
+    if not apr_root.is_dir() or apr_root.is_symlink():
+        return 0
+    reaped = 0
+    now = time.time()
+    for entry in list(apr_root.iterdir()):
+        try:
+            st = entry.lstat()
+            if (now - st.st_mtime) > max_age_seconds:
+                _rmtree_force_owned(entry)
+                reaped += 1
+        except OSError:
+            pass
+    return reaped
+
+
 def _sweep_orphaned_containers() -> int:
-    """Remove orphaned sandbox execution containers and dead/expired mock servers."""
+    """Remove orphaned sandbox execution containers, dead/expired mock servers, and stale APR scratch."""
     cleaned = 0
+    cleaned += _reap_stale_apr_scratch()
     try:
         client = docker.from_env()
         exec_orphans = client.containers.list(all=True, filters={"label": "astra.service=sandbox_exec"})
@@ -364,6 +421,40 @@ def health():
     }
 
 
+def _has_symlink_recursive(root: Path) -> bool:
+    if root.is_symlink():
+        return True
+    if not root.is_dir():
+        return False
+    for cur_root, dirs, files in os.walk(root, followlinks=False):
+        cur_p = Path(cur_root)
+        if any((cur_p / d).is_symlink() for d in dirs) or any((cur_p / f).is_symlink() for f in files):
+            return True
+    return False
+
+
+_APR_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+@app.post("/execute/scratch/{job_id}/cleanup", dependencies=[Depends(verify_service_token)])
+def cleanup_apr_scratch_dir(job_id: str):
+    """Remove an APR scratch job directory (including uid-10001 container-owned files)."""
+    if not _APR_JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid job_id.")
+    apr_root = Path(SANDBOX_SCRATCH_ROOT) / "apr"
+    target = apr_root / job_id
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return {"status": "cleaned", "job_id": job_id}
+    if target.exists():
+        real_t = Path(os.path.realpath(str(target)))
+        real_apr = Path(os.path.realpath(str(apr_root)))
+        if not real_t.is_relative_to(real_apr) or real_t == real_apr:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Scratch cleanup path escapes /app/scratch/apr.")
+        _rmtree_force_owned(real_t)
+    return {"status": "cleaned", "job_id": job_id}
+
+
 @app.get("/execute/containers", dependencies=[Depends(verify_service_token)])
 def list_active_exec_containers():
     """Return currently active ephemeral sandbox_exec containers (dev/test verification only)."""
@@ -425,7 +516,7 @@ def execute_sandbox(payload: SandboxExecutionRequest):
             if not rel_norm or ".." in Path(rel_norm).parts or "\x00" in rel_norm:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid ro_overlay relative path.")
             overlay_item = overlay_container_root / rel_norm
-            if overlay_item.is_symlink() or not overlay_item.exists():
+            if overlay_item.is_symlink() or not overlay_item.exists() or _has_symlink_recursive(overlay_item):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid overlay path '{rel_norm}'.")
             _, host_overlay = _resolve_scratch_subpath(str(overlay_item), client)
             volumes[host_overlay] = {"bind": f"/workspace/{rel_norm}", "mode": "ro"}

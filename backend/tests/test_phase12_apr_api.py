@@ -320,3 +320,90 @@ async def test_trigger_apr_fails_clearly_when_no_failing_test_node_id(
     data = res.json()
     assert data["status"] == "FAILED"
     assert "node id" in (data.get("failure_reason") or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_real_unit_test_run_creates_defect_with_nodeid_and_repairs_to_verified(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    admin_user: User,
+    admin_headers: dict,
+    tmp_path,
+):
+    """WS3d (2): Full real pipeline: POST /unit-tests/run -> persisted FailureAnalysisModel/G2Defect with pytest nodeid (zero seeded rows) -> APR VERIFIED."""
+    import shutil
+    import subprocess
+    from sqlalchemy import select
+    from benchmark_apps.git_fixture.setup_fixture import init_git_benchmark_fixture
+    from app.api.v1 import repair as repair_api
+    from app.models.domain import TestResult
+    from app.models.canonical import G2DefectOccurrence
+
+    origin_dir = tmp_path / "bench_origin_unit"
+    init_git_benchmark_fixture(origin_dir)
+    # Add a clear ZeroDivision defect with type annotations so UnitTestSynthesizer generates failing boundary test
+    (origin_dir / "orders.py").write_text(
+        "def split_amount(total: int, count: int) -> float:\n"
+        "    return total / count\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=origin_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Add typed split_amount defect"], cwd=origin_dir, check=True, capture_output=True)
+
+    branch_name = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=origin_dir, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+    create_res = await client.post(
+        "/api/v1/projects/",
+        json={
+            "name": f"Unit2APR {uuid.uuid4().hex[:6]}",
+            "repository_url": str(origin_dir),
+            "default_branch": branch_name,
+            "language_framework": "PYTHON_FASTAPI",
+        },
+        headers=admin_headers,
+    )
+    assert create_res.status_code == 201, create_res.text
+    proj_id = create_res.json()["id"]
+    scratch_dir = repair_api.SCRATCH_BASE_DIR / proj_id
+
+    try:
+        tree_res = await client.get(f"/api/v1/projects/{proj_id}/code/tree", headers=admin_headers)
+        assert tree_res.status_code == 200, tree_res.text
+        assert (scratch_dir / ".git").exists()
+
+        # Run unit tests (Zero seeded FailureAnalysisModel or G2Defect rows!)
+        unit_res = await client.post(f"/api/v1/projects/{proj_id}/unit-tests/run", headers=admin_headers)
+        assert unit_res.status_code == 200, unit_res.text
+        unit_data = unit_res.json()
+        assert unit_data["failed_tests"] >= 1, unit_data
+
+        # Confirm real FailureAnalysisModel & G2Defect persisted with real pytest nodeid from report
+        fa_rows = (
+            await db_session.execute(
+                select(FailureAnalysisModel).where(FailureAnalysisModel.project_id == uuid.UUID(proj_id))
+            )
+        ).scalars().all()
+        assert len(fa_rows) >= 1, "POST /unit-tests/run did not persist any FailureAnalysisModel"
+        split_fa = next((fa for fa in fa_rows if "split_amount" in (fa.failing_function or "") or "orders" in (fa.failing_file or "")), fa_rows[0])
+        tr = (await db_session.execute(select(TestResult).where(TestResult.id == uuid.UUID(split_fa.test_result_id)))).scalar_one()
+        nodeid = (tr.request_data or {}).get("nodeid", "")
+        assert "::" in nodeid and nodeid.endswith("boundary_cases"), f"Unexpected nodeid={nodeid}"
+
+        # Trigger APR directly from that unit-test-discovered defect to a VERIFIED candidate
+        trig_res = await client.post(f"/api/v1/repair/defects/{split_fa.id}/trigger", headers=admin_headers)
+        assert trig_res.status_code == 201, trig_res.text
+        job = trig_res.json()
+        assert job["status"] == "COMPLETED", f"failure_reason={job.get('failure_reason')} payload={job}"
+
+        cands_res = await client.get(f"/api/v1/repair/defects/{split_fa.id}/candidates", headers=admin_headers)
+        assert cands_res.status_code == 200
+        cands = cands_res.json()
+        assert len(cands) >= 1
+        assert cands[0]["status"] == "VERIFIED"
+        assert cands[0]["target_file"] == "orders.py"
+    finally:
+        if scratch_dir.exists():
+            shutil.rmtree(scratch_dir, ignore_errors=True)

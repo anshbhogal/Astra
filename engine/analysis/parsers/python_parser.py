@@ -16,13 +16,28 @@ class PythonStackTraceParser(BaseStackTraceParser):
         r'File\s+["\'](?P<file>[^"\']+)["\'],\s+line\s+(?P<line>\d+)(?:,\s+in\s+(?P<func>\w+))?'
     )
 
+    # Matches pytest short/JUnit frames: path/to/file.py:12: in func_name  OR  orders.py:2: ZeroDivisionError
+    PYTEST_FRAME_REGEX = re.compile(
+        r'^(?P<file>[^\s:]+\.py):(?P<line>\d+):\s*(?:in\s+(?P<func>\w+)|(?P<exc>[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Fault|Warning|Exit|Interrupt|Violation|Mismatch|Reject)))?$',
+        re.MULTILINE,
+    )
+
+    # Matches pytest failure line: E   ZeroDivisionError: division by zero
+    PYTEST_E_LINE_REGEX = re.compile(
+        r'^E\s+(?P<type>[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Fault|Warning|Exit|Interrupt|Violation|Mismatch|Reject)?):\s*(?P<msg>.*)$'
+    )
+
     # Matches exception line: ZeroDivisionError: division by zero
     EXCEPTION_REGEX = re.compile(
         r'^(?P<type>[A-Za-z_][A-Za-z0-9_\.]*(?:Error|Exception|Fault|Warning|Exit|Interrupt|Violation|Mismatch|Reject)?):\s*(?P<msg>.*)$'
     )
 
     def parse(self, raw_trace: str) -> Optional[ParsedException]:
-        if not raw_trace or "Traceback" not in raw_trace and "File " not in raw_trace:
+        if not raw_trace or (
+            "Traceback" not in raw_trace
+            and "File " not in raw_trace
+            and not self.PYTEST_FRAME_REGEX.search(raw_trace)
+        ):
             # Check if it's a single line exception like "KeyError: 'discount'"
             lines = [l.strip() for l in raw_trace.strip().splitlines() if l.strip()]
             if lines and ":" in lines[-1]:
@@ -70,10 +85,33 @@ class PythonStackTraceParser(BaseStackTraceParser):
                     )
                 )
             else:
-                exc_match = self.EXCEPTION_REGEX.match(line.strip())
-                if exc_match:
-                    exception_type = exc_match.group("type")
-                    exception_message = exc_match.group("msg").strip()
+                pytest_match = self.PYTEST_FRAME_REGEX.match(line.strip())
+                if pytest_match:
+                    file_path = pytest_match.group("file")
+                    line_number = int(pytest_match.group("line"))
+                    function_name = pytest_match.group("func") or "<module>"
+                    if pytest_match.group("exc") and exception_type == "PythonException":
+                        exception_type = pytest_match.group("exc")
+                    is_in_project = not ("site-packages" in file_path or "dist-packages" in file_path or "lib/python" in file_path)
+                    frames.append(
+                        StackFrame(
+                            file_path=file_path,
+                            line_number=line_number,
+                            function_name=function_name,
+                            code_snippet=None,
+                            is_in_project=is_in_project,
+                        )
+                    )
+                else:
+                    e_match = self.PYTEST_E_LINE_REGEX.match(line.strip())
+                    if e_match:
+                        exception_type = e_match.group("type")
+                        exception_message = e_match.group("msg").strip()
+                    else:
+                        exc_match = self.EXCEPTION_REGEX.match(line.strip())
+                        if exc_match:
+                            exception_type = exc_match.group("type")
+                            exception_message = exc_match.group("msg").strip()
             idx += 1
 
         return ParsedException(

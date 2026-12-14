@@ -75,6 +75,21 @@ class FailureAnalysisService:
             )
             domain_analyses.append(domain_analysis)
 
+            if tr.method == "UNIT" and domain_analysis.fault_locations:
+                # Normalize /workspace/ prefixes and prefer the last non-test frame (exception origin)
+                non_test_fl = None
+                for fl in reversed(domain_analysis.fault_locations):
+                    norm_fp = (fl.file_path or "").replace("\\", "/")
+                    if norm_fp.startswith("/workspace/"):
+                        norm_fp = norm_fp[len("/workspace/"):]
+                        fl.file_path = norm_fp
+                    if non_test_fl is None and norm_fp and not norm_fp.startswith("tests/") and "/tests/" not in norm_fp:
+                        non_test_fl = fl
+                if non_test_fl is not None:
+                    domain_analysis.failing_file = non_test_fl.file_path
+                    domain_analysis.failing_line = non_test_fl.line_number
+                    domain_analysis.failing_function = non_test_fl.function_name
+
             db_model = FailureAnalysisModel(
                 project_id=project_id,
                 run_id=run_id,
@@ -101,12 +116,14 @@ class FailureAnalysisService:
                 root_cause_confidence=domain_analysis.root_cause_confidence,
             )
             self.db.add(db_model)
+            await self.db.flush()
             analyses_to_db.append(db_model)
 
             # Mirror each failure analysis into G2Defect for APR pipeline accessibility
             from app.models.canonical import G2Defect
             defect_key = f"DEF-{str(db_model.id)[:8].upper()}"
-            desc = f"{db_model.error_message}\nLocation: {db_model.failing_file or ''}:{db_model.failing_line or ''} in {db_model.failing_function or ''}"
+            exc_prefix = f"{db_model.exception_type}: " if db_model.exception_type else ""
+            desc = f"{exc_prefix}{db_model.error_message}\nLocation: {db_model.failing_file or ''}:{db_model.failing_line or ''} in {db_model.failing_function or ''}"
             g2_def = G2Defect(
                 id=db_model.id,
                 project_id=project_id,

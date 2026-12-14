@@ -162,7 +162,10 @@ export const RootCauseInspectorModal: React.FC<RootCauseInspectorModalProps> = (
     setRepairError(null);
     try {
       const res = await api.post(`/repair/defects/${defectId}/trigger`);
-      if (res.data) {
+      if (res.data?.status === 'FAILED') {
+        setCurrentStatus('REPAIR_FAILED');
+        setRepairError(res.data.failure_reason || 'Failed to trigger automated program repair.');
+      } else if (res.data) {
         setCurrentStatus('AUTO_REPAIR_PROPOSED');
         await fetchCandidates();
       }

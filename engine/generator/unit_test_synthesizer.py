@@ -32,7 +32,7 @@ class UnitTestSynthesizer:
             "from pathlib import Path",
             "",
             "# Add repo root and immediate subdirs to sys.path",
-            f"REPO_ROOT = Path(r'{repo_root}').resolve()",
+            "REPO_ROOT = Path(__file__).resolve().parents[3]",
             "if str(REPO_ROOT) not in sys.path:",
             "    sys.path.insert(0, str(REPO_ROOT))",
             "for _sub in REPO_ROOT.iterdir():",

@@ -23,7 +23,10 @@ import io
 import json
 import pytest
 import builtins
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 from unittest.mock import MagicMock
 
 # Prevent blocking on stdin / interactive prompts
@@ -53,9 +56,13 @@ class FakeSentenceTransformer:
         self.model_name = model_name
 
     def encode(self, texts, *args, **kwargs):
+        if np is not None:
+            if isinstance(texts, str):
+                return np.ones(384, dtype=np.float32) * 0.1
+            return np.ones((len(texts), 384), dtype=np.float32) * 0.1
         if isinstance(texts, str):
-            return np.ones(384, dtype=np.float32) * 0.1
-        return np.ones((len(texts), 384), dtype=np.float32) * 0.1
+            return [0.1] * 384
+        return [[0.1] * 384 for _ in texts]
 
 def _passthrough(*a, **kw):
     def decorator(fn):

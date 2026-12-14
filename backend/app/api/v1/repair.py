@@ -234,7 +234,8 @@ async def _get_or_sync_defect(defect_id: uuid.UUID, db: AsyncSession) -> Optiona
         return None
 
     defect_key = f"DEF-{str(fa.id)[:8].upper()}"
-    desc = f"{fa.error_message}\nLocation: {fa.failing_file or ''}:{fa.failing_line or ''} in {fa.failing_function or ''}"
+    exc_prefix = f"{fa.exception_type}: " if fa.exception_type else ""
+    desc = f"{exc_prefix}{fa.error_message}\nLocation: {fa.failing_file or ''}:{fa.failing_line or ''} in {fa.failing_function or ''}"
     severity = "CRITICAL" if fa.category == "SECURITY" else "MAJOR"
     priority = "P1" if fa.category == "SECURITY" else "P2"
 
@@ -319,17 +320,20 @@ async def trigger_defect_repair(
 
     # 2. Check Eligibility & Target Location
     target_file = "app/service.py"
+    loc_line: Optional[int] = None
     if defect.description:
-        loc_match = re.search(r"Location:\s*([^\s:]+\.[a-zA-Z0-9]+)", defect.description)
+        loc_match = re.search(r"Location:\s*([^\s:]+\.[a-zA-Z0-9]+)(?::(\d+))?", defect.description)
         if loc_match:
             target_file = loc_match.group(1)
+            if loc_match.group(2):
+                loc_line = int(loc_match.group(2))
         else:
             path_match = re.search(r"([A-Za-z0-9_./\\-]+\.(?:py|ts|js|go|java))", defect.description)
             if path_match:
                 target_file = path_match.group(1)
 
-    line_number = 4
-    if defect.description:
+    line_number = loc_line if loc_line is not None else 4
+    if loc_line is None and defect.description:
         line_match = re.search(r":(\d+)", defect.description)
         if line_match:
             line_number = int(line_match.group(1))
@@ -347,7 +351,12 @@ async def trigger_defect_repair(
             else:
                 ex_msg = defect.title or ex_type
 
-    if "zerodivision" in ex_type.lower() or "division" in defect.title.lower() or "zero division" in defect.description.lower():
+    if (
+        "zerodivision" in ex_type.lower()
+        or "division" in (defect.title or "").lower()
+        or "zero division" in (defect.description or "").lower()
+        or "division by zero" in (defect.description or "").lower()
+    ):
         ex_type = "ZeroDivisionError"
         ex_msg = "division by zero"
     elif "null" in defect.title.lower() or "none" in defect.title.lower():
@@ -399,7 +408,10 @@ async def trigger_defect_repair(
         await db.refresh(job)
         return job
 
-    target_rel = target_file.replace("\\", "/").lstrip("/")
+    target_rel = target_file.replace("\\", "/")
+    if target_rel.startswith("/workspace/"):
+        target_rel = target_rel[len("/workspace/"):]
+    target_rel = target_rel.lstrip("/")
     target_path = (repo_root / target_rel).resolve()
     if not target_path.is_relative_to(repo_root) or not target_path.is_file():
         job.status = "FAILED"

@@ -146,3 +146,29 @@ def test_socket_proxy_denies_exec_volumes_networks_and_images_with_403():
     ]:
         resp = httpx.request(method, f"{base}{path}", timeout=3.0)
         assert resp.status_code == 403, f"Expected 403 for {method} {path}, got {resp.status_code}"
+
+
+def test_apr_scratch_reaper_removes_entries_older_than_30_minutes(tmp_path, monkeypatch):
+    """WS3d (4): Startup reaper deletes /app/scratch/apr/* entries older than 30 minutes while keeping fresh entries."""
+    import os
+    import time
+    try:
+        from sandbox_runner import main as runner_main
+    except ImportError:
+        import main as runner_main
+
+    monkeypatch.setattr(runner_main, "SANDBOX_SCRATCH_ROOT", str(tmp_path))
+    apr_dir = tmp_path / "apr"
+    old_job = apr_dir / "old_job_123"
+    fresh_job = apr_dir / "fresh_job_456"
+    old_job.mkdir(parents=True)
+    fresh_job.mkdir(parents=True)
+    (old_job / "locked.txt").write_text("stale", encoding="utf-8")
+    (fresh_job / "active.txt").write_text("fresh", encoding="utf-8")
+    stale_ts = time.time() - 1900
+    os.utime(old_job, (stale_ts, stale_ts))
+
+    reaped = runner_main._reap_stale_apr_scratch(max_age_seconds=1800)
+    assert reaped == 1
+    assert not old_job.exists()
+    assert fresh_job.exists()

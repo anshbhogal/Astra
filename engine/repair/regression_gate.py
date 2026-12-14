@@ -14,7 +14,6 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
-from engine.execution.sandbox_client import SandboxUnavailableError
 from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
 from engine.repair.patch_validator import PatchSanityResult, PatchValidator
 from engine.repair.sandbox_executor import ExecutionResult, SandboxExecutor
@@ -284,7 +283,15 @@ class ZeroObservedRegressionGate:
                 cache_dir = str(outside_path / "pytest_cache")
 
             # Record conftest.py hashes from clean base commit
-            base_conftest_hashes = self._hash_conftest_files(sandbox.worktree_dir)
+            try:
+                base_conftest_hashes = self._hash_conftest_files(sandbox.worktree_dir)
+            except ValueError as exc:
+                return self._fail_report(
+                    cand_hash,
+                    sanity_result,
+                    f"Anti-tampering violation: {exc}",
+                    tampering=True,
+                )
 
             # Step 0a: Defect test MUST FAIL on base commit (JUnit XML verified)
             base_xml = outside_path / "base_defect.xml"
@@ -302,13 +309,20 @@ class ZeroObservedRegressionGate:
             except (SandboxUnavailableError, SandboxRequestError) as exc:
                 return self._fail_report(cand_hash, sanity_result, f"Sandbox runner unavailable: {exc}")
 
-            if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
+            try:
+                cur_hashes = self._hash_conftest_files(sandbox.worktree_dir)
+            except ValueError as exc:
+                return self._fail_report(cand_hash, sanity_result, f"Anti-tampering violation: {exc}", tampering=True)
+            if cur_hashes != base_conftest_hashes:
                 return self._fail_report(
                     cand_hash,
                     sanity_result,
                     "Anti-tampering violation: conftest.py modified during base defect test.",
                     tampering=True,
                 )
+            ok_lim, lim_msg = await sandbox.check_worktree_limits()
+            if not ok_lim:
+                return self._fail_report(cand_hash, sanity_result, lim_msg, tampering=True)
             ok_base_git, base_changed = await sandbox.get_changed_files()
             if not ok_base_git or base_changed:
                 return self._fail_report(
@@ -357,7 +371,16 @@ class ZeroObservedRegressionGate:
                     f"Anti-tampering violation: modified files {changed_files} != ['{normalized_target}'].",
                     tampering=True,
                 )
-            if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
+            try:
+                cur_hashes = self._hash_conftest_files(sandbox.worktree_dir)
+            except ValueError as exc:
+                return self._fail_report(
+                    cand_hash,
+                    sanity_result,
+                    f"Anti-tampering violation: {exc}",
+                    tampering=True,
+                )
+            if cur_hashes != base_conftest_hashes:
                 return self._fail_report(
                     cand_hash,
                     sanity_result,
@@ -380,11 +403,30 @@ class ZeroObservedRegressionGate:
                 defect_res = await sandbox.run_test_command(patched_argv)
             except (SandboxUnavailableError, SandboxRequestError) as exc:
                 return self._fail_report(cand_hash, sanity_result, f"Sandbox runner unavailable: {exc}")
-            if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
+            try:
+                cur_hashes = self._hash_conftest_files(sandbox.worktree_dir)
+            except ValueError as exc:
+                return self._fail_report(
+                    cand_hash,
+                    sanity_result,
+                    f"Anti-tampering violation: {exc}",
+                    tampering=True,
+                    defect_ms=defect_res.duration_ms,
+                )
+            if cur_hashes != base_conftest_hashes:
                 return self._fail_report(
                     cand_hash,
                     sanity_result,
                     "Anti-tampering violation: conftest.py altered during patched defect test.",
+                    tampering=True,
+                    defect_ms=defect_res.duration_ms,
+                )
+            ok_lim, lim_msg = await sandbox.check_worktree_limits()
+            if not ok_lim:
+                return self._fail_report(
+                    cand_hash,
+                    sanity_result,
+                    lim_msg,
                     tampering=True,
                     defect_ms=defect_res.duration_ms,
                 )
@@ -476,11 +518,34 @@ class ZeroObservedRegressionGate:
                         static_ok=True,
                         defect_ms=defect_res.duration_ms,
                     )
-                if self._hash_conftest_files(sandbox.worktree_dir) != base_conftest_hashes:
+                try:
+                    cur_hashes = self._hash_conftest_files(sandbox.worktree_dir)
+                except ValueError as exc:
+                    return self._fail_report(
+                        cand_hash,
+                        sanity_result,
+                        f"Anti-tampering violation: {exc}",
+                        plausible=True,
+                        static_ok=True,
+                        tampering=True,
+                        defect_ms=defect_res.duration_ms,
+                    )
+                if cur_hashes != base_conftest_hashes:
                     return self._fail_report(
                         cand_hash,
                         sanity_result,
                         "Anti-tampering violation: conftest.py altered during regression suite.",
+                        plausible=True,
+                        static_ok=True,
+                        tampering=True,
+                        defect_ms=defect_res.duration_ms,
+                    )
+                ok_lim, lim_msg = await sandbox.check_worktree_limits()
+                if not ok_lim:
+                    return self._fail_report(
+                        cand_hash,
+                        sanity_result,
+                        lim_msg,
                         plausible=True,
                         static_ok=True,
                         tampering=True,
