@@ -5,6 +5,7 @@ ASTRA Backend - Gen 2 Phase 2 (Phase 12) Automated Program Repair (APR) API Rout
 import uuid
 import re
 import os
+import shlex
 import hashlib
 import json
 import subprocess
@@ -19,15 +20,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.session import get_db
 from app.core.security import get_current_user
-from app.models.domain import FailureAnalysisModel, User, UserRole, Project
+from app.models.domain import FailureAnalysisModel, TestCase, TestResult, User, UserRole, Project
 from app.core.permissions import get_owned_or_404, get_project_or_403, require_owned_resource
 from app.models.canonical import (
     G2Defect,
     G2DefectHistory,
+    G2DefectOccurrence,
+    G2ExecutionAttempt,
     G2RepairCandidate,
     G2RepairJob,
     G2RepairPullRequest,
     G2RepairVerification,
+    G2TestDefinitionVersion,
+    G2TestResult,
 )
 from engine.repair.context import (
     FaultLocationSnapshot,
@@ -45,6 +50,98 @@ from engine.repair.llm_synthesizer import LLMSynthesizer
 from engine.repair.service import RepairJobService
 
 SCRATCH_BASE_DIR = Path("/app/scratch")
+_PYTEST_NODEID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_./-]+\.py(?:::[A-Za-z0-9_.\[\]-]+)+$")
+
+
+def _validate_pytest_node_id(raw: Optional[str]) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().replace("\\", "/").lstrip("/")
+    if not cleaned or not _PYTEST_NODEID_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+async def _resolve_defect_test_node_id(defect: G2Defect, db: AsyncSession) -> Optional[str]:
+    """Derive a validated pytest node id strictly from the defect's linked failing test records."""
+    candidates: List[Optional[str]] = []
+
+    fa = (await db.execute(select(FailureAnalysisModel).where(FailureAnalysisModel.id == defect.id))).scalar_one_or_none()
+    if fa is not None:
+        if fa.test_result_id:
+            try:
+                tr_uuid = uuid.UUID(str(fa.test_result_id))
+            except ValueError:
+                tr_uuid = None
+            if tr_uuid is not None:
+                tr = (await db.execute(select(TestResult).where(TestResult.id == tr_uuid))).scalar_one_or_none()
+                if tr is not None:
+                    if isinstance(tr.request_data, dict):
+                        candidates.append(tr.request_data.get("nodeid"))
+                    if tr.test_case_id:
+                        tc = (await db.execute(select(TestCase).where(TestCase.id == tr.test_case_id))).scalar_one_or_none()
+                        if tc is not None and isinstance(tc.specification, dict):
+                            candidates.append(tc.specification.get("nodeid"))
+        candidates.append(fa.test_case_id)
+        if isinstance(fa.evidence, list):
+            for item in fa.evidence:
+                if isinstance(item, dict) and item.get("nodeid"):
+                    candidates.append(item.get("nodeid"))
+
+    occ_rows = (
+        await db.execute(select(G2DefectOccurrence).where(G2DefectOccurrence.defect_id == defect.id))
+    ).scalars().all()
+    for occ in occ_rows:
+        g2_tr = (await db.execute(select(G2TestResult).where(G2TestResult.id == occ.test_result_id))).scalar_one_or_none()
+        if g2_tr is None:
+            continue
+        if isinstance(g2_tr.adapter_result, dict):
+            candidates.append(g2_tr.adapter_result.get("nodeid") or g2_tr.adapter_result.get("test_node_id"))
+        if isinstance(g2_tr.provenance, dict):
+            candidates.append(g2_tr.provenance.get("nodeid") or g2_tr.provenance.get("test_node_id"))
+        if g2_tr.attempt_id:
+            attempt = (await db.execute(select(G2ExecutionAttempt).where(G2ExecutionAttempt.id == g2_tr.attempt_id))).scalar_one_or_none()
+            if attempt and attempt.definition_version_id:
+                ver = (
+                    await db.execute(
+                        select(G2TestDefinitionVersion).where(G2TestDefinitionVersion.id == attempt.definition_version_id)
+                    )
+                ).scalar_one_or_none()
+                if ver and isinstance(ver.specification, dict):
+                    candidates.append(ver.specification.get("nodeid"))
+
+    for cand in candidates:
+        valid = _validate_pytest_node_id(cand)
+        if valid:
+            return valid
+    return None
+
+
+def _pinned_repo_git_rev_parse_head(repo_root: Path) -> Optional[str]:
+    dot_git = repo_root / ".git"
+    git_dir_arg = str(dot_git) if dot_git.is_dir() else None
+    cmd = [
+        "git",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "protocol.ext.allow=never",
+    ]
+    if git_dir_arg:
+        cmd.extend([f"--git-dir={git_dir_arg}", f"--work-tree={repo_root}"])
+    else:
+        cmd.extend(["-C", str(repo_root)])
+    cmd.extend(["rev-parse", "HEAD"])
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null" if os.name != "nt" else os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=clean_env)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
 
 
 def _resolve_project_repo_path(proj: Project) -> Optional[Path]:
@@ -313,13 +410,19 @@ async def trigger_defect_repair(
         await db.refresh(job)
         return job
 
-    head_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    if head_proc.returncode == 0 and head_proc.stdout.strip():
-        job.source_commit_sha = head_proc.stdout.strip()
+    head_sha = _pinned_repo_git_rev_parse_head(repo_root)
+    if head_sha:
+        job.source_commit_sha = head_sha
+
+    failing_node_id = await _resolve_defect_test_node_id(defect, db)
+    if not failing_node_id:
+        job.status = "FAILED"
+        job.failure_reason = "Cannot trigger APR: no failing pytest node id found in linked test result or failure analysis records."
+        job.completed_at = utc_now()
+        defect.status = "REPAIR_FAILED"
+        await db.commit()
+        await db.refresh(job)
+        return job
 
     with open(target_path, "r", encoding="utf-8") as f:
         original_source = f.read()
@@ -375,7 +478,7 @@ async def trigger_defect_repair(
     synthesizer = LLMSynthesizer(provider=gemini_provider)
     repair_service = RepairJobService(llm_synthesizer=synthesizer)
 
-    defect_test_cmd = "python -m pytest"
+    defect_test_cmd = f"python -m pytest {shlex.quote(failing_node_id)}"
     regression_test_cmds = ["python -m pytest"]
 
     exec_result = await repair_service.execute_repair(
