@@ -11,18 +11,26 @@ class HealthChecker:
     async def check_health(cls, config: TargetEnvironmentConfig) -> Tuple[bool, str]:
         health_url = f"{config.base_url.rstrip('/')}{config.health_check_path}"
 
-        # SSRF Security Validation
+        # SSRF Security Validation & IP Pinning
         try:
-            SSRFProtector.validate_url(health_url, config)
+            orig_host, resolved_ips = SSRFProtector.resolve_and_validate(health_url, config)
         except SSRFValidationError as err:
             return False, f"SSRF Security Violation: {err}"
 
-        async with httpx.AsyncClient(verify=config.verify_ssl) as client:
+        pinned_url, host_header = SSRFProtector.pin_url_to_ip(health_url, resolved_ips[0])
+        headers = dict(config.custom_headers)
+        if not any(k.lower() == "host" for k in headers):
+            headers["Host"] = host_header
+        extensions = {"sni_hostname": orig_host} if pinned_url.lower().startswith("https://") else None
+
+        async with httpx.AsyncClient(verify=config.verify_ssl, follow_redirects=False) as client:
             try:
                 res = await client.get(
-                    health_url,
-                    headers=config.custom_headers,
-                    timeout=config.timeout_seconds
+                    pinned_url,
+                    headers=headers,
+                    timeout=config.timeout_seconds,
+                    extensions=extensions,
+                    follow_redirects=False,
                 )
                 if res.status_code in [200, 201, 204, 301, 302, 404]:
                     return True, f"Target environment healthy (HTTP {res.status_code})."

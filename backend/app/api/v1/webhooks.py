@@ -1,20 +1,22 @@
 """Public Webhook Gateway Router for GitHub & CI/CD Events."""
 
+import hashlib
 import json
 import uuid
-from typing import Dict, Any, Optional
-from fastapi import APIRouter, Request, Header, HTTPException, status, Depends
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.webhook_crypto import repository_matches_project, verify_project_webhook_request
 from app.core.webhook_dedupe import is_webhook_body_seen, record_webhook_body
 from app.db.session import get_db
 from app.models.domain import Project, WebhookEventModel
-from engine.cicd.hmac_validator import HMACValidator
-from engine.cicd.event_abstraction import GitHubEventAdapter
 from engine.analysis.redactor import EvidenceRedactor
+from engine.cicd.hmac_validator import HMACValidator
 
 router = APIRouter()
 
@@ -28,26 +30,14 @@ def _redact_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"summary": "payload_redaction_failed"}
 
 
-@router.post("/webhooks/github", status_code=status.HTTP_202_ACCEPTED)
-async def handle_github_webhook(
-    request: Request,
-    x_github_event: Optional[str] = Header(None, alias="X-GitHub-Event"),
-    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
-    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
-    db: AsyncSession = Depends(get_db),
-):
-    """Secure public webhook gateway receiving GitHub push, pull_request, and check_run events."""
-    raw_body = await request.body()
-    secret = settings.GITHUB_WEBHOOK_SECRET
-
-    # 1. HMAC Signature Verification BEFORE JSON Parsing
-    if not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid or missing X-Hub-Signature-256 header signature.",
-        )
-
-    # 2. Require X-GitHub-Delivery header for replay protection
+async def _process_github_webhook_payload(
+    *,
+    raw_body: bytes,
+    x_github_event: Optional[str],
+    x_github_delivery: Optional[str],
+    db: AsyncSession,
+    project: Optional[Project],
+) -> Dict[str, Any]:
     if not x_github_delivery or not x_github_delivery.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -55,7 +45,6 @@ async def handle_github_webhook(
         )
     delivery_id = x_github_delivery.strip()
 
-    # 3. JSON Payload Decoding
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception:
@@ -64,48 +53,76 @@ async def handle_github_webhook(
             detail="Invalid JSON payload format.",
         )
 
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payload must be a JSON object.",
+        )
+
+    if project is not None and not repository_matches_project(payload, project):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Webhook payload repository does not match project.",
+        )
+
+    body_sha = hashlib.sha256(raw_body).hexdigest()
     event_type = x_github_event or payload.get("action") or "unknown"
 
-    # 4. Idempotency Check: delivery_id in DB and sha256(raw_body) in Redis/LRU
-    existing_stmt = select(WebhookEventModel).where(
-        WebhookEventModel.provider == "GITHUB",
-        WebhookEventModel.delivery_id == delivery_id,
-    )
-    existing_res = await db.execute(existing_stmt)
-    if existing_res.scalar_one_or_none():
+    existing_delivery = (
+        await db.execute(
+            select(WebhookEventModel).where(
+                WebhookEventModel.provider == "GITHUB",
+                WebhookEventModel.delivery_id == delivery_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_delivery:
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"Webhook delivery '{delivery_id}' has already been processed.",
             "delivery_id": delivery_id,
         }
 
-    if await is_webhook_body_seen("github", raw_body):
+    existing_body = (
+        await db.execute(
+            select(WebhookEventModel)
+            .where(
+                WebhookEventModel.provider == "GITHUB",
+                WebhookEventModel.body_sha256 == body_sha,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing_body or await is_webhook_body_seen("github", raw_body):
         return {
             "status": "DUPLICATE_IGNORED",
             "message": "Duplicate webhook payload body has already been processed.",
             "delivery_id": delivery_id,
         }
 
-    # 5. Map external repository to ASTRA Project
     repo_info = payload.get("repository", {})
-    repo_full_name = repo_info.get("full_name", "")
-    clone_url = repo_info.get("clone_url", "")
-    sender = payload.get("sender", {}).get("login", "github_webhook")
-
-    project_stmt = select(Project).where(
-        (Project.repository_url.ilike(f"%{repo_full_name}%")) |
-        (Project.repository_url == clone_url)
+    repo_full_name = repo_info.get("full_name", "") if isinstance(repo_info, dict) else ""
+    clone_url = repo_info.get("clone_url", "") if isinstance(repo_info, dict) else ""
+    sender = (
+        payload.get("sender", {}).get("login", "github_webhook")
+        if isinstance(payload.get("sender"), dict)
+        else "github_webhook"
     )
-    proj_res = await db.execute(project_stmt)
-    project = proj_res.scalars().first()
+
+    if project is None:
+        project_stmt = select(Project).where(
+            (Project.repository_url.ilike(f"%{repo_full_name}%"))
+            | (Project.repository_url == clone_url)
+        )
+        project = (await db.execute(project_stmt)).scalars().first()
 
     redacted_payload = _redact_payload(payload)
 
-    # 6. Persist WebhookEventModel Record
     event_record = WebhookEventModel(
         project_id=project.id if project else None,
         provider="GITHUB",
         delivery_id=delivery_id,
+        body_sha256=body_sha,
         event_type=event_type,
         signature_verified=True,
         sender=sender,
@@ -138,10 +155,10 @@ async def handle_github_webhook(
             "delivery_id": delivery_id,
         }
 
-    # 7. Dispatch Celery Task Asynchronously
     try:
         from app.tasks.cicd_tasks import process_github_webhook_task
         from app.core.permissions import record_task_owner
+
         task = process_github_webhook_task.delay(str(event_record.id))
         await record_task_owner(task.id, project_id=project.id)
         task_id = task.id
@@ -156,3 +173,57 @@ async def handle_github_webhook(
         "project_id": str(project.id),
         "task_id": task_id,
     }
+
+
+@router.post("/webhooks/github/{project_id}", status_code=status.HTTP_202_ACCEPTED)
+async def handle_project_github_webhook(
+    project_id: uuid.UUID,
+    request: Request,
+    x_github_event: Optional[str] = Header(None, alias="X-GitHub-Event"),
+    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
+    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Per-project GitHub webhook verifying project-scoped Fernet secret before payload parsing."""
+    raw_body = await request.body()
+    project = await verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
+    return await _process_github_webhook_payload(
+        raw_body=raw_body,
+        x_github_event=x_github_event,
+        x_github_delivery=x_github_delivery,
+        db=db,
+        project=project,
+    )
+
+
+@router.post("/webhooks/github", status_code=status.HTTP_202_ACCEPTED)
+async def handle_github_webhook(
+    request: Request,
+    x_github_event: Optional[str] = Header(None, alias="X-GitHub-Event"),
+    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
+    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Legacy global GitHub webhook endpoint gated by ALLOW_GLOBAL_WEBHOOK_SECRET."""
+    if not settings.allow_global_webhook_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid webhook signature.",
+        )
+
+    raw_body = await request.body()
+    secret = settings.GITHUB_WEBHOOK_SECRET
+
+    if not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing X-Hub-Signature-256 header signature.",
+        )
+
+    return await _process_github_webhook_payload(
+        raw_body=raw_body,
+        x_github_event=x_github_event,
+        x_github_delivery=x_github_delivery,
+        db=db,
+        project=None,
+    )

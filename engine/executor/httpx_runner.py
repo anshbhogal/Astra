@@ -1,4 +1,5 @@
 import time
+from urllib.parse import urlparse
 import httpx
 from typing import Dict, Any, Optional
 from engine.models.test_spec import TestSpecification, TestOutcome
@@ -20,24 +21,39 @@ class HTTPXTestRunner:
 
         url = f"{config.base_url.rstrip('/')}{target_path}"
 
-        # 1. SSRF Security Check
-        try:
-            SSRFProtector.validate_url(url, config)
-        except SSRFValidationError as err:
-            return {
-                "outcome": TestOutcome.ERROR.value,
-                "status_code": None,
-                "request_data": cls._build_redacted_request_telemetry(url, spec),
-                "response_data": None,
-                "response_body_truncated": False,
-                "execution_time_ms": 0.0,
-                "assertion_failures": [],
-                "error_message": f"SSRF Security Violation: {err}"
-            }
+        # 1. SSRF Security Check & Single-Lookup IP Pinning (anti-DNS-rebinding)
+        is_in_memory_asgi = (
+            custom_client is not None
+            and isinstance(getattr(custom_client, "_transport", None), httpx.ASGITransport)
+            and config.environment_type.value == "LOCAL_SANDBOX"
+            and (urlparse(url).hostname or "").lower() == "testserver"
+        )
+        if is_in_memory_asgi:
+            orig_host = "testserver"
+            pinned_url = url
+            host_header = urlparse(url).netloc or "testserver"
+        else:
+            try:
+                orig_host, resolved_ips = SSRFProtector.resolve_and_validate(url, config)
+            except SSRFValidationError as err:
+                return {
+                    "outcome": TestOutcome.ERROR.value,
+                    "status_code": None,
+                    "request_data": cls._build_redacted_request_telemetry(url, spec),
+                    "response_data": None,
+                    "response_body_truncated": False,
+                    "execution_time_ms": 0.0,
+                    "assertion_failures": [],
+                    "error_message": f"SSRF Security Violation: {err}"
+                }
+
+            pinned_url, host_header = SSRFProtector.pin_url_to_ip(url, resolved_ips[0])
 
         # Combine Headers
         req_headers = dict(config.custom_headers)
         req_headers.update(spec.headers)
+        if not any(k.lower() == "host" for k in req_headers):
+            req_headers["Host"] = host_header
 
         if spec.auth_ref and isinstance(spec.auth_ref, dict):
             auth_type = spec.auth_ref.get("type", "").lower()
@@ -46,18 +62,25 @@ class HTTPXTestRunner:
 
         start_time = time.perf_counter()
 
-        client_ctx = custom_client if custom_client else httpx.AsyncClient(verify=config.verify_ssl)
+        client_ctx = (
+            custom_client
+            if custom_client
+            else httpx.AsyncClient(verify=config.verify_ssl, follow_redirects=False)
+        )
         should_close = custom_client is None
 
         try:
             try:
+                extensions = {"sni_hostname": orig_host} if pinned_url.lower().startswith("https://") else None
                 res = await client_ctx.request(
                     method=spec.method,
-                    url=url,
+                    url=pinned_url,
                     headers=req_headers,
                     params=spec.query_params,
                     json=spec.body if spec.body and spec.method in ["POST", "PUT", "PATCH"] else None,
-                    timeout=float(spec.timeout_ms) / 1000.0
+                    timeout=float(spec.timeout_ms) / 1000.0,
+                    extensions=extensions,
+                    follow_redirects=False,
                 )
                 duration_ms = (time.perf_counter() - start_time) * 1000.0
 

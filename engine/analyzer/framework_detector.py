@@ -2,6 +2,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 from engine.analyzer.models.source_file import SourceFile
+from engine.analyzer.path_utils import safe_read_text
+
+MAX_DETECTOR_READ_BYTES = 1_000_000
 
 
 @dataclass
@@ -46,23 +49,21 @@ class FrameworkDetector:
         # Read all available Python manifests
         manifest_text = ""
         for fname in ["requirements.txt", "pyproject.toml", "Pipfile", "setup.py", "setup.cfg"]:
-            fpath = repo_root / fname
-            if fpath.exists():
-                manifest_text += fpath.read_text(encoding="utf-8", errors="ignore").lower() + "\n"
+            txt = safe_read_text(repo_root / fname, repo_root, max_bytes=MAX_DETECTOR_READ_BYTES)
+            if txt:
+                manifest_text += txt.lower() + "\n"
 
         # Scan Python source file imports and code signatures
         imports_set = set()
         for sf in source_files[:200]:  # Cap scanning for responsiveness
             if sf.language != "Python":
                 continue
-            try:
-                content = Path(sf.path).read_text(encoding="utf-8", errors="ignore")
+            content = safe_read_text(sf.path, repo_root, max_bytes=MAX_DETECTOR_READ_BYTES)
+            if content:
                 for line in content.splitlines()[:50]:
                     line_clean = line.strip()
                     if line_clean.startswith("import ") or line_clean.startswith("from "):
                         imports_set.add(line_clean)
-            except Exception:
-                pass
 
         all_imports_text = " ".join(imports_set).lower()
 
@@ -163,18 +164,16 @@ class FrameworkDetector:
 
         manifest_text = ""
         for fname in ["pom.xml", "build.gradle", "build.gradle.kts"]:
-            fpath = repo_root / fname
-            if fpath.exists():
-                manifest_text += fpath.read_text(encoding="utf-8", errors="ignore").lower() + "\n"
+            txt = safe_read_text(repo_root / fname, repo_root, max_bytes=MAX_DETECTOR_READ_BYTES)
+            if txt:
+                manifest_text += txt.lower() + "\n"
 
         java_sources_text = ""
         for sf in source_files[:50]:
             if sf.language == "Java":
-                try:
-                    content = Path(sf.path).read_text(encoding="utf-8", errors="ignore")
+                content = safe_read_text(sf.path, repo_root, max_bytes=MAX_DETECTOR_READ_BYTES)
+                if content:
                     java_sources_text += content[:1500].lower() + "\n"
-                except Exception:
-                    pass
 
         # Spring Boot / Spring MVC
         if "spring-boot" in manifest_text or "org.springframework" in manifest_text or "@springbootapplication" in java_sources_text or "@restcontroller" in java_sources_text:
@@ -221,18 +220,16 @@ class FrameworkDetector:
 
         manifest_text = ""
         for fname in ["CMakeLists.txt", "conanfile.txt", "conanfile.py", "vcpkg.json", "Makefile"]:
-            fpath = repo_root / fname
-            if fpath.exists():
-                manifest_text += fpath.read_text(encoding="utf-8", errors="ignore").lower() + "\n"
+            txt = safe_read_text(repo_root / fname, repo_root, max_bytes=MAX_DETECTOR_READ_BYTES)
+            if txt:
+                manifest_text += txt.lower() + "\n"
 
         cpp_sources_text = ""
         for sf in source_files[:50]:
             if sf.language in ["C++", "C", "C++ Header", "C/C++ Header"]:
-                try:
-                    content = Path(sf.path).read_text(encoding="utf-8", errors="ignore")
+                content = safe_read_text(sf.path, repo_root, max_bytes=MAX_DETECTOR_READ_BYTES)
+                if content:
                     cpp_sources_text += content[:1500].lower() + "\n"
-                except Exception:
-                    pass
 
         # Drogon Web Framework
         if "drogon" in manifest_text or "drogon/drogon.h" in cpp_sources_text or "drogon::httpappframework" in cpp_sources_text:
@@ -297,10 +294,7 @@ class FrameworkDetector:
     def _detect_frontend_and_node(self, repo_root: Path, source_files: List[SourceFile], primary_language: str) -> FrameworkDetectionResult:
         evidence: List[str] = []
 
-        pkg_json = repo_root / "package.json"
-        pkg_text = ""
-        if pkg_json.exists():
-            pkg_text = pkg_json.read_text(encoding="utf-8", errors="ignore").lower()
+        pkg_text = (safe_read_text(repo_root / "package.json", repo_root, max_bytes=MAX_DETECTOR_READ_BYTES) or "").lower()
 
         # Check config files
         has_next_config = any((repo_root / f).exists() for f in ["next.config.js", "next.config.mjs", "next.config.ts"])

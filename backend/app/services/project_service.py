@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.domain import Project, User, UserRole, AuditLog, ProjectMember
 from app.models.canonical import Workspace
+from app.core.webhook_crypto import encrypt_webhook_secret, generate_webhook_secret
 from app.schemas.project import ProjectCreate, ProjectUpdate
 from sqlalchemy import delete
 
@@ -18,6 +19,7 @@ async def create_new_project(db: AsyncSession, payload: ProjectCreate, owner: Us
         ws_stmt = select(Workspace.id).limit(1)
         workspace_id = (await db.execute(ws_stmt)).scalar_one_or_none()
 
+    raw_webhook_secret = generate_webhook_secret()
     project = Project(
         name=payload.name,
         description=payload.description,
@@ -26,7 +28,8 @@ async def create_new_project(db: AsyncSession, payload: ProjectCreate, owner: Us
         language_framework=payload.language_framework,
         owner_id=owner.id,
         workspace_id=workspace_id,
-        actor_type="USER"
+        actor_type="USER",
+        webhook_secret_encrypted=encrypt_webhook_secret(raw_webhook_secret),
     )
     db.add(project)
     await db.flush()
@@ -50,7 +53,36 @@ async def create_new_project(db: AsyncSession, payload: ProjectCreate, owner: Us
         )
         .where(Project.id == project.id)
     )
-    return (await db.execute(stmt)).scalar_one()
+    loaded = (await db.execute(stmt)).scalar_one()
+    setattr(loaded, "webhook_secret", raw_webhook_secret)
+    return loaded
+
+
+async def rotate_project_webhook_secret(
+    db: AsyncSession, project: Project, current_user: User
+) -> Tuple[Project, str, datetime]:
+    """Rotate per-project webhook signing secret (Admin or owner only) and return plaintext once."""
+    if current_user.role != UserRole.ADMIN and project.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to rotate this project's webhook secret.",
+        )
+
+    new_secret = generate_webhook_secret()
+    project.webhook_secret_encrypted = encrypt_webhook_secret(new_secret)
+    rotated_at = datetime.now(timezone.utc)
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            action="PROJECT_WEBHOOK_SECRET_ROTATED",
+            resource_type="PROJECT",
+            resource_id=str(project.id),
+            details={"rotated_at": rotated_at.isoformat()},
+        )
+    )
+    await db.commit()
+    await db.refresh(project)
+    return project, new_secret, rotated_at
 
 
 async def get_accessible_projects(

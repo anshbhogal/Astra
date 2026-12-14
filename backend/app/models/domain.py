@@ -123,6 +123,7 @@ class Project(Base):
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
+    webhook_secret_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -961,6 +962,7 @@ class WebhookEventModel(Base):
     )
     provider: Mapped[str] = mapped_column(String(20), default="GITHUB", nullable=False)
     delivery_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    body_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     event_type: Mapped[str] = mapped_column(String(50), nullable=False)
     signature_verified: Mapped[bool] = mapped_column(default=False, nullable=False)
     sender: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)

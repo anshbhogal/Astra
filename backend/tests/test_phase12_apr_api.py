@@ -187,45 +187,43 @@ async def test_real_flow_benchmark_git_workspace_and_apr_verified_candidate(
     subprocess.run(["git", "add", "-A"], cwd=origin_dir, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "Add benchmark orders defect"], cwd=origin_dir, check=True, capture_output=True)
 
-    # 1. Create project via real API pointing at benchmark origin repo
+    branch_name = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=origin_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # 1. Create project via real API (HTTPS allowlisted URL under WS4 F-08)
     create_res = await client.post(
         "/api/v1/projects/",
         json={
             "name": f"Benchmark APR {uuid.uuid4().hex[:6]}",
-            "repository_url": str(origin_dir),
-            "default_branch": "master",
+            "repository_url": "https://github.com/astra-bench/orders-fixture.git",
+            "default_branch": branch_name,
             "language_framework": "PYTHON_FASTAPI",
         },
         headers=dev_headers,
     )
-    if create_res.status_code != 201:
-        # Check actual branch name of git init (main vs master)
-        branch_name = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=origin_dir,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        pytest.fail(f"Project create failed ({branch_name}): {create_res.status_code} {create_res.text}")
+    assert create_res.status_code == 201, create_res.text
     proj_id = create_res.json()["id"]
     scratch_dir = repair_api.SCRATCH_BASE_DIR / proj_id
 
     try:
-        # Match default_branch to actual repo branch before provisioning
-        branch_name = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=origin_dir,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        if branch_name != "master":
-            await client.patch(f"/api/v1/projects/{proj_id}", json={"default_branch": branch_name}, headers=dev_headers)
+        from unittest.mock import patch
+        from engine.analyzer.repo_cloner import GitRepoCloner
+
+        orig_clone = GitRepoCloner.clone
+
+        def _clone_local_origin(_self, repository_url, destination_dir, branch=None):
+            helper = GitRepoCloner(allow_local_test_repo=True)
+            return orig_clone(helper, str(origin_dir), destination_dir, branch=branch_name)
 
         assert not scratch_dir.exists()
         # 2. Product real flow: Code Studio tree provisions SCRATCH_BASE_DIR/{project.id} via GitRepoCloner
-        tree_res = await client.get(f"/api/v1/projects/{proj_id}/code/tree", headers=dev_headers)
+        with patch.object(GitRepoCloner, "clone", _clone_local_origin):
+            tree_res = await client.get(f"/api/v1/projects/{proj_id}/code/tree", headers=dev_headers)
         assert tree_res.status_code == 200, tree_res.text
         assert (scratch_dir / ".git").exists()
         assert (scratch_dir / "orders.py").is_file()
@@ -359,7 +357,7 @@ async def test_real_unit_test_run_creates_defect_with_nodeid_and_repairs_to_veri
         "/api/v1/projects/",
         json={
             "name": f"Unit2APR {uuid.uuid4().hex[:6]}",
-            "repository_url": str(origin_dir),
+            "repository_url": "https://github.com/astra-bench/unit-apr-fixture.git",
             "default_branch": branch_name,
             "language_framework": "PYTHON_FASTAPI",
         },
@@ -370,6 +368,8 @@ async def test_real_unit_test_run_creates_defect_with_nodeid_and_repairs_to_veri
     scratch_dir = repair_api.SCRATCH_BASE_DIR / proj_id
 
     try:
+        from engine.analyzer.repo_cloner import GitRepoCloner
+        GitRepoCloner(allow_local_test_repo=True).clone(str(origin_dir), scratch_dir, branch=branch_name)
         tree_res = await client.get(f"/api/v1/projects/{proj_id}/code/tree", headers=admin_headers)
         assert tree_res.status_code == 200, tree_res.text
         assert (scratch_dir / ".git").exists()

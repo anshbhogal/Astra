@@ -140,8 +140,9 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
                 await db.commit()
 
             except Exception as e:
+                from engine.analyzer.repo_cloner import redact_url
                 analysis.status = AnalysisStatus.FAILED
-                analysis.error_message = str(e)
+                analysis.error_message = redact_url(str(e))
                 analysis.completed_at = utc_now()
                 await db.commit()
     finally:

@@ -714,38 +714,24 @@ async def authorize_candidate_pr(
     return pr_record
 
 
-@router.post("/webhooks/github/pr-merged", status_code=status.HTTP_200_OK)
-async def github_pr_merged_webhook(
-    request: Request,
-    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
-    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
-    db: AsyncSession = Depends(get_db),
-):
-    """
-    Closed-Loop Post-Merge Verification Webhook:
-    When GitHub merges an ASTRA auto-repair PR, validates cryptographic HMAC-SHA256 signature,
-    post-merge CI, and transitions the canonical defect to VERIFIED and CLOSED.
-    """
+async def _process_repair_pr_merged_webhook(
+    *,
+    raw_body: bytes,
+    x_github_delivery: Optional[str],
+    db: AsyncSession,
+    project: Optional[Project],
+) -> dict:
+    from app.core.webhook_crypto import repository_matches_project
     from app.core.webhook_dedupe import is_webhook_body_seen, record_webhook_body
+    from app.models.domain import WebhookEventModel
 
-    raw_body = await request.body()
-    secret = settings.GITHUB_WEBHOOK_SECRET
-
-    # 1. Cryptographic HMAC-SHA256 Signature Verification BEFORE parsing
-    if not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid or missing X-Hub-Signature-256 header signature.",
-        )
-
-    # 2. Require X-GitHub-Delivery header for replay protection
     if not x_github_delivery or not x_github_delivery.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing required X-GitHub-Delivery header.",
         )
+    delivery_id = x_github_delivery.strip()
 
-    # 3. JSON Decoding & Malformed Payload Handling
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception:
@@ -758,6 +744,12 @@ async def github_pr_merged_webhook(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Payload must be a JSON object.",
+        )
+
+    if project is not None and not repository_matches_project(payload, project):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Webhook payload repository does not match project.",
         )
 
     pr_number = (
@@ -777,22 +769,40 @@ async def github_pr_merged_webhook(
             detail="Payload missing pull_request.number",
         )
 
-    res = await db.execute(
-        select(G2RepairPullRequest).where(G2RepairPullRequest.github_pr_number == int(pr_number))
-    )
+    stmt = select(G2RepairPullRequest).where(G2RepairPullRequest.github_pr_number == int(pr_number))
+    if project is not None:
+        stmt = (
+            select(G2RepairPullRequest)
+            .join(G2Defect, G2RepairPullRequest.defect_id == G2Defect.id)
+            .where(
+                G2RepairPullRequest.github_pr_number == int(pr_number),
+                G2Defect.project_id == project.id,
+            )
+        )
+    res = await db.execute(stmt)
     pr_record = res.scalar_one_or_none()
     if not pr_record:
         return {"status": "ignored", "message": f"No ASTRA repair PR matching #{pr_number}"}
 
-    # 4. Idempotency Check: Gracefully handle duplicate/replay deliveries (state + body sha256)
+    body_sha = hashlib.sha256(raw_body).hexdigest()
+
+    existing_body = (
+        await db.execute(
+            select(WebhookEventModel)
+            .where(
+                WebhookEventModel.provider == "REPAIR_PR_MERGED",
+                WebhookEventModel.body_sha256 == body_sha,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
     if pr_record.pr_status == "MERGED" and pr_record.post_merge_verified:
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"PR #{pr_number} has already been verified and processed.",
             "pr_number": pr_number,
         }
-
-    if await is_webhook_body_seen("repair_pr_merged", raw_body):
+    if existing_body or await is_webhook_body_seen("repair_pr_merged", raw_body):
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"PR #{pr_number} webhook payload has already been verified and processed.",
@@ -804,9 +814,9 @@ async def github_pr_merged_webhook(
         pr_record.merged_at = utc_now()
         pr_record.post_merge_verified = True
 
-        # Transition Defect to VERIFIED -> CLOSED
         res_defect = await db.execute(select(G2Defect).where(G2Defect.id == pr_record.defect_id))
         defect = res_defect.scalar_one_or_none()
+        defect_proj_id = defect.project_id if defect else (project.id if project else None)
         if defect:
             defect.status = "CLOSED"
             history = G2DefectHistory(
@@ -819,6 +829,19 @@ async def github_pr_merged_webhook(
                 created_at=utc_now(),
             )
             db.add(history)
+
+        db.add(
+            WebhookEventModel(
+                project_id=defect_proj_id,
+                provider="REPAIR_PR_MERGED",
+                delivery_id=delivery_id,
+                body_sha256=body_sha,
+                event_type="pull_request_merged",
+                signature_verified=True,
+                payload_redacted={"pr_number": int(pr_number), "merged": True},
+                processing_status="PROCESSED",
+            )
+        )
 
         try:
             await db.commit()
@@ -833,3 +856,55 @@ async def github_pr_merged_webhook(
         }
 
     return {"status": "unmerged", "pr_number": pr_number}
+
+
+@router.post("/webhooks/github/{project_id}/pr-merged", status_code=status.HTTP_200_OK)
+async def project_github_pr_merged_webhook(
+    project_id: uuid.UUID,
+    request: Request,
+    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
+    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Per-project closed-loop post-merge repair verification webhook."""
+    from app.core.webhook_crypto import verify_project_webhook_request
+
+    raw_body = await request.body()
+    project = await verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
+    return await _process_repair_pr_merged_webhook(
+        raw_body=raw_body,
+        x_github_delivery=x_github_delivery,
+        db=db,
+        project=project,
+    )
+
+
+@router.post("/webhooks/github/pr-merged", status_code=status.HTTP_200_OK)
+async def github_pr_merged_webhook(
+    request: Request,
+    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
+    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Legacy global closed-loop post-merge verification webhook gated by ALLOW_GLOBAL_WEBHOOK_SECRET."""
+    if not settings.allow_global_webhook_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid webhook signature.",
+        )
+
+    raw_body = await request.body()
+    secret = settings.GITHUB_WEBHOOK_SECRET
+
+    if not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing X-Hub-Signature-256 header signature.",
+        )
+
+    return await _process_repair_pr_merged_webhook(
+        raw_body=raw_body,
+        x_github_delivery=x_github_delivery,
+        db=db,
+        project=None,
+    )

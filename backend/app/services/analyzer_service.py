@@ -9,12 +9,20 @@ from sqlalchemy.orm import selectinload
 
 from app.models.domain import Project, ProjectAnalysis, DiscoveredEndpoint, User, AuditLog, AnalysisStatus, AnalysisStage
 from app.services.project_service import get_project_by_id
+from engine.analyzer.repo_cloner import redact_url, validate_repository_url
 
 
 async def trigger_project_analysis(
     db: AsyncSession, project_id: uuid.UUID, branch_override: Optional[str], current_user: User
 ) -> ProjectAnalysis:
     project = await get_project_by_id(db, project_id, current_user)
+    try:
+        validate_repository_url(project.repository_url)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Analysis rejected due to invalid repository URL: {redact_url(str(exc))}",
+        ) from exc
 
     target_branch = branch_override or project.default_branch
 

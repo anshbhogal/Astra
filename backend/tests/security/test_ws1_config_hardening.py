@@ -42,11 +42,13 @@ def test_production_rejects_dev_default_secrets():
         )
 
     # Strong non-default secrets in production must succeed
+    from cryptography.fernet import Fernet
     prod = Settings(
         ENVIRONMENT="production",
         JWT_SECRET="prod_jwt_key_with_high_entropy_32plus_chars_xyz987",
         GITHUB_WEBHOOK_SECRET="prod_webhook_secret_with_high_entropy_xyz987",
         SANDBOX_SERVICE_TOKEN="prod_sandbox_token_with_high_entropy_xyz987",
+        WEBHOOK_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         DATABASE_URL="postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db",
     )
     assert prod.ENVIRONMENT == "production"
@@ -183,12 +185,14 @@ async def test_startup_logs_loud_warnings_when_env_unset_or_defaults_used(monkey
 
     # Clean production config logs zero default-secret / unset-env warnings
     caplog.clear()
+    from cryptography.fernet import Fernet
     monkeypatch.setenv("ENVIRONMENT", "production")
     clean_prod = Settings(
         ENVIRONMENT="production",
         JWT_SECRET="prod_jwt_key_with_high_entropy_32plus_chars_xyz987",
         GITHUB_WEBHOOK_SECRET="prod_webhook_secret_with_high_entropy_xyz987",
         SANDBOX_SERVICE_TOKEN="prod_sandbox_token_with_high_entropy_xyz987",
+        WEBHOOK_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         DATABASE_URL="postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db",
     )
     assert clean_prod.get_startup_security_warnings() == []

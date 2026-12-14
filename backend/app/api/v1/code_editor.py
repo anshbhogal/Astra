@@ -1,13 +1,15 @@
-import os
-import shutil
-import uuid
-import mimetypes
-import git
 import asyncio
+import git
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
 import time
-from pathlib import Path
-from typing import List, Optional, Any, Dict
+import uuid
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from pydantic import BaseModel, Field
@@ -129,25 +131,137 @@ def detect_language(file_path: str) -> str:
     return mapping.get(ext, "plaintext")
 
 
+_FORBIDDEN_GIT_NAMES = frozenset({".git", ".gitmodules", ".gitattributes"})
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+
+
+def _clean_git_env() -> Dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def _run_safe_git(ws_dir: Path, *git_args: str, check: bool = True) -> subprocess.CompletedProcess:
+    cmd = [
+        "git",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "protocol.ext.allow=never",
+        "-C", str(ws_dir),
+        *git_args,
+    ]
+    return subprocess.run(cmd, env=_clean_git_env(), capture_output=True, text=True, check=check)
+
+
+def _validate_git_branch(ws_dir: Path, branch_name: str) -> str:
+    b = (branch_name or "").strip()
+    if (
+        not b
+        or b.startswith("-")
+        or ".." in b
+        or "//" in b
+        or b.startswith("/")
+        or b.endswith("/")
+        or b.endswith(".")
+        or b.endswith(".lock")
+        or not _BRANCH_NAME_RE.match(b)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Git branch name.",
+        )
+    chk = subprocess.run(
+        ["git", "check-ref-format", "--branch", b],
+        env=_clean_git_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if chk.returncode != 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Git branch name format.",
+        )
+    return b
+
+
 def safe_resolve(base_dir: Path, rel_path: str) -> Path:
     if not rel_path or "\x00" in rel_path:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Forbidden: invalid path syntax or null byte detected."
         )
+    if os.name != "nt" and "\\" in rel_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Forbidden: backslashes are not allowed in workspace paths."
+        )
 
-    base_resolved = base_dir.resolve()
-    clean_rel = rel_path.lstrip("/\\")
-    resolved = (base_dir / clean_rel).resolve()
+    base_real = os.path.realpath(str(base_dir))
+    normalized = rel_path.replace("\\", "/").lstrip("/")
+    if not normalized:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Forbidden: invalid empty workspace path."
+        )
 
+    parts = [p for p in normalized.split("/") if p]
+    for seg in parts:
+        seg_low = seg.lower()
+        if seg == "..":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Forbidden: path escapes project workspace."
+            )
+        if seg_low in _FORBIDDEN_GIT_NAMES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Forbidden: access to internal Git metadata is blocked."
+            )
+        stem = seg_low.split(".", 1)[0]
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Forbidden: reserved device filename rejected."
+            )
+
+    # Check every existing intermediate/leaf component via realpath against symlinks escaping base_dir
+    cur = Path(base_real)
+    for seg in parts:
+        cur = cur / seg
+        if os.path.lexists(str(cur)):
+            cur_real = os.path.realpath(str(cur))
+            try:
+                if not Path(cur_real).is_relative_to(Path(base_real)):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Forbidden: path escapes project workspace."
+                    )
+            except AttributeError:
+                if cur_real != base_real and not cur_real.startswith(base_real + os.sep):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Forbidden: path escapes project workspace."
+                    )
+
+    resolved = (Path(base_real) / Path(*parts)).resolve()
     try:
-        if not resolved.is_relative_to(base_resolved):
+        if not resolved.is_relative_to(Path(base_real)):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Forbidden: path escapes project workspace."
             )
     except AttributeError:
-        if resolved != base_resolved and base_resolved not in resolved.parents:
+        if str(resolved) != base_real and not str(resolved).startswith(base_real + os.sep):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Forbidden: path escapes project workspace."
@@ -203,9 +317,10 @@ def ensure_workspace(project: Project) -> Path:
         scratch_dir.mkdir(parents=True, exist_ok=True)
         readme = scratch_dir / "README.md"
         if not readme.exists():
+            from engine.analyzer.repo_cloner import redact_url
             readme.write_text(
                 f"# {project.name}\n\n"
-                f"Repository: {project.repository_url}\n"
+                f"Repository: {redact_url(project.repository_url)}\n"
                 f"Framework: {project.language_framework.value}\n\n"
                 f"Welcome to Astra Code Studio! Edit files or add tests here.\n",
                 encoding="utf-8"
@@ -577,16 +692,16 @@ async def get_git_diff(
     try:
         if path:
             file_path = safe_resolve(ws_dir, path)
-            rel_path = str(file_path.relative_to(ws_dir)).replace("\\", "/")
-            diff_text = repo.git.diff("HEAD", rel_path)
+            rel_path = str(file_path.relative_to(ws_dir.resolve())).replace("\\", "/")
+            diff_text = _run_safe_git(ws_dir, "diff", "HEAD", "--", rel_path).stdout
             if diff_text:
                 files_changed = [rel_path]
         else:
-            diff_text = repo.git.diff("HEAD")
+            diff_text = _run_safe_git(ws_dir, "diff", "HEAD").stdout
             diff_index = repo.index.diff(None)
             files_changed = [d.a_path for d in diff_index]
     except Exception:
-        diff_text = repo.git.diff()
+        diff_text = _run_safe_git(ws_dir, "diff", check=False).stdout
 
     return GitDiffResponse(diff=diff_text, files_changed=files_changed)
 
@@ -626,16 +741,19 @@ async def create_or_checkout_branch(
     ws_dir = ensure_workspace(project)
     repo = get_git_repo(ws_dir, project.default_branch)
 
-    branch_name = payload.branch_name.strip()
-    if not branch_name:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Branch name cannot be empty.")
+    branch_name = _validate_git_branch(ws_dir, payload.branch_name)
 
     try:
         existing_heads = [h.name for h in repo.heads]
         if branch_name in existing_heads:
-            repo.git.checkout(branch_name)
+            _run_safe_git(ws_dir, "checkout", branch_name, "--")
         else:
-            repo.git.checkout("-b", branch_name)
+            _run_safe_git(ws_dir, "checkout", "-b", branch_name)
+    except subprocess.CalledProcessError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to switch/create branch: {exc.stderr or exc}",
+        )
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Failed to switch/create branch: {exc}")
 
@@ -663,10 +781,10 @@ async def commit_changes(
     if payload.files:
         for f in payload.files:
             file_path = safe_resolve(ws_dir, f)
-            rel_path = str(file_path.relative_to(ws_dir)).replace("\\", "/")
-            repo.git.add(rel_path)
+            rel_path = str(file_path.relative_to(ws_dir.resolve())).replace("\\", "/")
+            _run_safe_git(ws_dir, "add", "--", rel_path)
     else:
-        repo.git.add(A=True)
+        _run_safe_git(ws_dir, "add", "-A")
 
     if not repo.is_dirty() and not repo.untracked_files:
         try:

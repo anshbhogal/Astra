@@ -5,8 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.schemas.project import (
-    ProjectCreate, ProjectUpdate, ProjectResponse, ProjectListResponse,
-    ProjectMemberResponse, ProjectMemberAssign, ProjectTeamBulkAssign
+    ProjectCreate, ProjectUpdate, ProjectResponse, ProjectCreateResponse, ProjectListResponse,
+    ProjectMemberResponse, ProjectMemberAssign, ProjectTeamBulkAssign, WebhookSecretRotateResponse
 )
 from app.services import project_service
 from app.core.security import get_current_user
@@ -18,7 +18,7 @@ from app.models.domain import Project, User, UserRole
 router = APIRouter(prefix="/projects", tags=["Projects"])
 
 
-@router.post("/", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/", response_model=ProjectCreateResponse, status_code=status.HTTP_201_CREATED)
 @limiter.limit("20/hour")
 async def create_project(
     request: Request,
@@ -80,6 +80,24 @@ async def delete_project(
     """Delete a project (Admin or project owner)."""
     await project_service.delete_project_by_id(db, project_id, current_user)
     return None
+
+
+@router.post("/{project_id}/webhook-secret/rotate", response_model=WebhookSecretRotateResponse)
+async def rotate_webhook_secret(
+    project_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(require_owner_or_admin=True),
+):
+    """Rotate per-project GitHub webhook signing secret (Admin or project owner only)."""
+    proj, new_secret, rotated_at = await project_service.rotate_project_webhook_secret(
+        db, project, current_user
+    )
+    return WebhookSecretRotateResponse(
+        project_id=proj.id,
+        webhook_secret=new_secret,
+        rotated_at=rotated_at,
+    )
 
 
 @router.get("/{project_id}/members", response_model=List[ProjectMemberResponse])

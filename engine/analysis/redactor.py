@@ -1,22 +1,31 @@
 """
 ASTRA Engine - Phase 6 Secret Redactor & Resource Truncator
 
-Sanitizes secrets (tokens, credentials, passwords, JWTs, cookies) from raw evidence strings
-and enforces strict resource size/count truncation limits before persistence.
+Sanitizes secrets (tokens, credentials, passwords, JWTs, cookies, API keys, private keys)
+from raw evidence strings and enforces strict resource size/count truncation limits.
 """
 
 import re
-from typing import Dict, Any, List, Union, Optional
+from typing import Any, List, Optional
 
 
 SENSITIVE_PATTERNS = [
-    (re.compile(r'(?i)(bearer\s+)[A-Za-z0-9\-\._~\+\/]+=*'), r'\1[REDACTED_TOKEN]'),
-    (re.compile(r'(?i)(api[_-]?key["\']?\s*[:=]\s*["\']?)[A-Za-z0-9\-\._~]+'), r'\1[REDACTED_API_KEY]'),
-    (re.compile(r'(?i)(password["\']?\s*[:=]\s*["\']?)[^\s,\'"\}]+'), r'\1[REDACTED_PASSWORD]'),
-    (re.compile(r'(?i)(secret["\']?\s*[:=]\s*["\']?)[^\s,\'"\}]+'), r'\1[REDACTED_SECRET]'),
-    (re.compile(r'(?i)(cookie["\']?\s*[:=]\s*["\']?)[^\r\n;]+'), r'\1[REDACTED_COOKIE]'),
-    (re.compile(r'(?i)(postgres(?:ql)?|mysql|mongodb|redis):\/\/[^\s@]+@'), r'\1://[REDACTED_CREDS]@'),
-    (re.compile(r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'), r'[REDACTED_JWT]'),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.MULTILINE), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "[REDACTED_JWT]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|token|basic)\s+)\S+"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9\-\._~\+\/]+=*"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)([a-z][a-z0-9+\-.]*://)[^\s/@'\"<>]+:[^\s/@'\"<>]+@"), r"\1[REDACTED_CREDS]@"),
+    (re.compile(r"(?i)(api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\s,'\"\}\]]+"), r"\1[REDACTED_API_KEY]"),
+    (re.compile(r"(?i)(password[\"']?\s*[:=]\s*[\"']?)[^\s,'\"\}\]]+"), r"\1[REDACTED_PASSWORD]"),
+    (re.compile(r"(?i)(secret[\"']?\s*[:=]\s*[\"']?)[^\s,'\"\}\]]+"), r"\1[REDACTED_SECRET]"),
+    (re.compile(r"(?i)(token[\"']?\s*[:=]\s*[\"']?)[^\s,'\"\}\]]+"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(cookie[\"']?\s*[:=]\s*[\"']?)[^\r\n;]+"), r"\1[REDACTED_COOKIE]"),
 ]
 
 
@@ -37,14 +46,21 @@ class EvidenceRedactor:
         self.max_diff_items = max_diff_items
         self.max_stack_frames = max_stack_frames
 
+    @classmethod
+    def redact_text(cls, text: str) -> str:
+        if not text:
+            return ""
+        result = text
+        for pattern, replacement in SENSITIVE_PATTERNS:
+            result = pattern.sub(replacement, result)
+        return result
+
     def sanitize_text(self, text: str, max_length: Optional[int] = None) -> str:
         """Applies regex redaction rules to text and truncates if exceeding max_length."""
         if not text:
             return ""
 
-        result = text
-        for pattern, replacement in SENSITIVE_PATTERNS:
-            result = pattern.sub(replacement, result)
+        result = self.redact_text(text)
 
         if max_length and len(result) > max_length:
             truncated_len = max_length - 30

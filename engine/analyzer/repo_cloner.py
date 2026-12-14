@@ -1,9 +1,144 @@
 import os
+import re
 import shutil
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import git
+
+from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
+from engine.security.ssrf_protector import SSRFProtector, SSRFValidationError
+
+
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token",
+    "access_token",
+    "oauth_token",
+    "private_token",
+    "secret",
+    "password",
+    "api_key",
+    "apikey",
+    "key",
+    "auth",
+})
+
+
+def redact_url(text: str) -> str:
+    """Redact credentials (userinfo and secret query parameters) from URLs embedded in strings."""
+    if not text:
+        return text
+
+    def _clean_url_match(match: re.Match) -> str:
+        raw = match.group(0)
+        try:
+            parsed = urlparse(raw)
+        except Exception:
+            return raw
+        if not parsed.scheme or not parsed.netloc:
+            return raw
+
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _, host_part = netloc.rsplit("@", 1)
+            netloc = f"[REDACTED]@{host_part}"
+
+        query = parsed.query
+        if query:
+            redacted_pairs = []
+            for k, v in parse_qsl(query, keep_blank_values=True):
+                if k.lower() in _SENSITIVE_QUERY_KEYS:
+                    redacted_pairs.append((k, "[REDACTED]"))
+                else:
+                    redacted_pairs.append((k, v))
+            query = urlencode(redacted_pairs)
+
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, query, parsed.fragment))
+
+    cleaned = re.sub(r"https?://[^\s'\"<>]+|ssh://[^\s'\"<>]+|git://[^\s'\"<>]+", _clean_url_match, str(text))
+    # Fallback userinfo scrub in case URL parser saw malformed input
+    cleaned = re.sub(r"(?i)([a-z][a-z0-9+\-.]*://)[^\s/@'\"<>]+:[^\s/@'\"<>]+@", r"\1[REDACTED]@", cleaned)
+    return cleaned
+
+
+def _get_allowed_repo_hosts() -> set[str]:
+    raw = os.environ.get("ALLOWED_REPO_HOSTS", "github.com,gitlab.com,bitbucket.org")
+    return {h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip()}
+
+
+def _allow_custom_repo_hosts() -> bool:
+    return os.environ.get("ALLOW_CUSTOM_REPO_HOSTS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def validate_repository_url(url: str, *, allow_local_test_repo: bool = False) -> str:
+    """Validate repository URL strictly against allowed hosts, HTTPS scheme, credentials, and SSRF rules."""
+    if not url or not isinstance(url, str):
+        raise ValueError("Repository URL must be a non-empty string.")
+    cleaned = url.strip()
+    if any(c in cleaned for c in ("\x00", "\r", "\n")):
+        raise ValueError("Repository URL contains forbidden control characters.")
+    if cleaned.startswith("-"):
+        raise ValueError("Repository URL cannot start with '-'.")
+    if cleaned.lower().startswith("ext::"):
+        raise ValueError("Git ext:: transport is strictly forbidden.")
+
+    if allow_local_test_repo:
+        candidate = Path(cleaned)
+        if candidate.exists() and candidate.is_dir():
+            return str(candidate.resolve())
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme != "https":
+        raise ValueError(
+            "Only https:// repository URLs are permitted (file://, ssh://, git://, git@, and local paths are rejected)."
+        )
+
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError(
+            "Credentials embedded in repository URLs are forbidden; configure repository authentication via platform settings."
+        )
+
+    if parsed.query:
+        for k, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            if k.lower() in _SENSITIVE_QUERY_KEYS:
+                raise ValueError("Secret tokens in repository URL query parameters are forbidden.")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Invalid repository URL: missing hostname.")
+
+    allowed_hosts = _get_allowed_repo_hosts()
+    if hostname not in allowed_hosts:
+        if not _allow_custom_repo_hosts():
+            raise ValueError(
+                f"Repository host '{hostname}' is not in ALLOWED_REPO_HOSTS ({', '.join(sorted(allowed_hosts))})."
+            )
+        try:
+            SSRFProtector.validate_url(
+                cleaned,
+                TargetEnvironmentConfig(base_url=cleaned, environment_type=EnvironmentType.EXTERNAL),
+            )
+        except SSRFValidationError as exc:
+            raise ValueError(f"Repository URL failed SSRF validation: {exc}") from exc
+
+    return cleaned
+
+
+def _validate_branch_name(branch: Optional[str]) -> Optional[str]:
+    if branch is None:
+        return None
+    b = branch.strip()
+    if not b:
+        return None
+    if b.startswith("-") or ".." in b or any(c.isspace() for c in b) or "\x00" in b:
+        raise ValueError("Invalid Git branch name.")
+    if not re.match(r"^[A-Za-z0-9._/-]{1,100}$", b):
+        raise ValueError("Invalid Git branch name.")
+    return b
 
 
 @dataclass
@@ -17,8 +152,28 @@ class CloneResult:
 class GitRepoCloner:
     """Secure Git repository synchronization and workspace isolation engine."""
 
-    def __init__(self, max_size_mb: int = 250):
+    def __init__(
+        self,
+        max_size_mb: int = 250,
+        timeout_seconds: int = 120,
+        allow_local_test_repo: bool = False,
+    ):
         self.max_size_mb = max_size_mb
+        self.timeout_seconds = timeout_seconds
+        self.allow_local_test_repo = allow_local_test_repo
+
+    @staticmethod
+    def _dir_size_bytes(root: Path) -> int:
+        total = 0
+        for dirpath, _, filenames in os.walk(root, followlinks=False):
+            for fname in filenames:
+                fp = os.path.join(dirpath, fname)
+                try:
+                    if not os.path.islink(fp):
+                        total += os.path.getsize(fp)
+                except OSError:
+                    pass
+        return total
 
     def clone(
         self,
@@ -26,56 +181,113 @@ class GitRepoCloner:
         destination_dir: Path,
         branch: Optional[str] = None,
     ) -> CloneResult:
-        """Clone remote or local Git repository into isolated destination sandbox."""
-        destination_path = Path(destination_dir).resolve()
+        """Clone validated Git repository into isolated destination sandbox with timeout and size watchdog."""
+        try:
+            validated_url = validate_repository_url(
+                repository_url, allow_local_test_repo=self.allow_local_test_repo
+            )
+        except ValueError as exc:
+            raise RuntimeError(redact_url(str(exc))) from exc
 
+        clean_branch = _validate_branch_name(branch)
+
+        if validated_url.lower().startswith("https://"):
+            try:
+                SSRFProtector.validate_url(
+                    validated_url,
+                    TargetEnvironmentConfig(base_url=validated_url, environment_type=EnvironmentType.EXTERNAL),
+                )
+            except SSRFValidationError as exc:
+                raise RuntimeError(f"Repository URL blocked by SSRF policy: {redact_url(str(exc))}") from exc
+
+        destination_path = Path(destination_dir).resolve()
         if destination_path.exists():
             shutil.rmtree(destination_path, ignore_errors=True)
         destination_path.mkdir(parents=True, exist_ok=True)
 
-        clone_kwargs = {"depth": 1}
-        if branch:
-            clone_kwargs["branch"] = branch
-
-        clone_env = os.environ.copy()
-        clone_env["GIT_TERMINAL_PROMPT"] = "0"
+        clone_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        if not self.allow_local_test_repo:
+            clone_env["GIT_ALLOW_PROTOCOL"] = "https"
         if "GIT_SSL_CAINFO" in os.environ:
             clone_env["GIT_SSL_CAINFO"] = os.environ["GIT_SSL_CAINFO"]
 
-        try:
-            repo = git.Repo.clone_from(
-                url=repository_url,
-                to_path=str(destination_path),
-                env=clone_env,
-                **clone_kwargs
-            )
-        except Exception as exc:
-            # Clean up partial directory on clone failure
-            shutil.rmtree(destination_path, ignore_errors=True)
-            err_str = str(exc)
-            if "could not read Username" in err_str or "terminal prompts disabled" in err_str or "Authentication failed" in err_str:
-                raise RuntimeError(
-                    f"Repository '{repository_url}' is private or requires authentication. "
-                    "Please provide a GitHub Personal Access Token in the URL format: "
-                    "https://<token>@github.com/username/repository.git"
-                ) from exc
-            raise RuntimeError(f"Git clone failed for '{repository_url}': {err_str}") from exc
+        cmd = [
+            "git",
+            "-c", "protocol.ext.allow=never",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.symlinks=false",
+        ]
+        if not self.allow_local_test_repo:
+            cmd.extend(["-c", "protocol.file.allow=never"])
+        cmd.extend(["clone", "--depth=1", "--single-branch"])
+        if clean_branch:
+            cmd.extend(["--branch", clean_branch])
+        cmd.extend(["--", validated_url, str(destination_path)])
 
-        # Verify size limit
-        total_size_bytes = sum(f.stat().st_size for f in destination_path.rglob('*') if f.is_file())
+        max_bytes = self.max_size_mb * 1024 * 1024
+        start_time = time.monotonic()
+
+        proc = subprocess.Popen(
+            cmd,
+            env=clone_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        try:
+            while proc.poll() is None:
+                if (time.monotonic() - start_time) > self.timeout_seconds:
+                    proc.kill()
+                    proc.communicate()
+                    shutil.rmtree(destination_path, ignore_errors=True)
+                    raise RuntimeError(
+                        f"Git clone timed out after {self.timeout_seconds}s for '{redact_url(validated_url)}'."
+                    )
+                if self._dir_size_bytes(destination_path) > max_bytes:
+                    proc.kill()
+                    proc.communicate()
+                    shutil.rmtree(destination_path, ignore_errors=True)
+                    raise ValueError(
+                        f"Repository size exceeds maximum limit ({self.max_size_mb} MB)."
+                    )
+                time.sleep(0.15)
+
+            _, stderr_bytes = proc.communicate()
+        except Exception:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            raise
+
+        if proc.returncode != 0:
+            shutil.rmtree(destination_path, ignore_errors=True)
+            err_clean = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
+            raise RuntimeError(
+                f"Git clone failed for '{redact_url(validated_url)}': {err_clean}"
+            )
+
+        total_size_bytes = self._dir_size_bytes(destination_path)
         size_mb = total_size_bytes / (1024 * 1024)
-        if size_mb > self.max_size_mb:
+        if total_size_bytes > max_bytes:
             shutil.rmtree(destination_path, ignore_errors=True)
             raise ValueError(f"Repository size ({size_mb:.2f} MB) exceeds maximum limit ({self.max_size_mb} MB).")
 
+        repo = git.Repo(destination_path)
         commit_sha = repo.head.commit.hexsha
-        active_branch = branch or (repo.active_branch.name if not repo.head.is_detached else "main")
+        active_branch = clean_branch or (repo.active_branch.name if not repo.head.is_detached else "main")
 
         return CloneResult(
             repository_path=destination_path,
             commit_sha=commit_sha,
             branch=active_branch,
-            remote_url=repository_url,
+            remote_url=redact_url(validated_url),
         )
 
     def cleanup(self, destination_dir: Path) -> None:

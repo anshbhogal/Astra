@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from engine.analyzer.models.endpoint import APIEndpoint, APIParameter
 from engine.analyzer.models.function import FunctionInfo
-from engine.analyzer.path_utils import normalize_path_key
+from engine.analyzer.path_utils import normalize_path_key, safe_read_text
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +65,8 @@ class EndpointExtractor:
         for sf in source_files:
             raw_path = getattr(sf, "path", "")
             rel_path = getattr(sf, "relative_path", "")
-            try:
-                p = Path(raw_path)
-                if not p.is_file():
-                    continue
-                if p.stat().st_size > MAX_ROUTE_SCAN_BYTES:
-                    logger.warning("Skipping router scan on %s: exceeds %d bytes.", raw_path, MAX_ROUTE_SCAN_BYTES)
-                    continue
-                content = p.read_text(encoding="utf-8-sig", errors="replace").lstrip("\ufeff")
-            except OSError:
+            content = safe_read_text(raw_path, max_bytes=MAX_ROUTE_SCAN_BYTES, strip_bom=True)
+            if content is None:
                 continue
 
             detected: Set[str] = set(PYTHON_ROUTER_ASSIGN_REGEX.findall(content))
@@ -154,7 +147,9 @@ class EndpointExtractor:
             if not str(sf.path).endswith("urls.py"):
                 continue
             try:
-                content = Path(sf.path).read_text(encoding="utf-8-sig", errors="replace").lstrip("\ufeff")
+                content = safe_read_text(sf.path, max_bytes=MAX_ROUTE_SCAN_BYTES, strip_bom=True)
+                if content is None:
+                    continue
                 for i, line in enumerate(content.splitlines(), start=1):
                     match = self.DJANGO_PATH_PATTERN.search(line)
                     if match:

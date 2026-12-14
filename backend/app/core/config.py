@@ -1,6 +1,9 @@
+import base64
+import hashlib
 import json
 from typing import List, Optional, Union
 from urllib.parse import urlparse
+from cryptography.fernet import Fernet
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -21,6 +24,20 @@ _DEV_DEFAULT_SECRETS = {
         "astra_secret_password",
     },
 }
+
+_DEV_FALLBACK_FERNET_KEY = base64.urlsafe_b64encode(
+    hashlib.sha256(b"astra-dev-webhook-fernet-key-2026").digest()
+).decode("ascii")
+
+
+def _is_valid_fernet_key(val: Optional[str]) -> bool:
+    if not val or not val.strip():
+        return False
+    try:
+        Fernet(val.strip().encode("ascii"))
+        return True
+    except Exception:
+        return False
 
 
 def _is_unsafe_secret(val: Optional[str], defaults: set[str]) -> bool:
@@ -85,6 +102,37 @@ class Settings(BaseSettings):
         description="Shared internal authentication token for sandbox_runner."
     )
 
+    WEBHOOK_ENCRYPTION_KEY: Optional[str] = Field(
+        default=None,
+        description="Fernet key used to encrypt per-project webhook secrets (required outside dev/test).",
+    )
+    ALLOW_GLOBAL_WEBHOOK_SECRET: Optional[bool] = Field(
+        default=None,
+        description="Enable legacy global GITHUB_WEBHOOK_SECRET webhook routes (defaults False outside dev/test).",
+    )
+
+    @field_validator("ALLOW_GLOBAL_WEBHOOK_SECRET", mode="before")
+    def parse_optional_bool(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return v
+
+    @property
+    def allow_global_webhook_secret(self) -> bool:
+        if self.ALLOW_GLOBAL_WEBHOOK_SECRET is not None:
+            return bool(self.ALLOW_GLOBAL_WEBHOOK_SECRET)
+        return (self.ENVIRONMENT or "development").strip().lower() in {"development", "dev", "test", "local"}
+
+    def get_effective_webhook_encryption_key(self) -> bytes:
+        if _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY) and self.WEBHOOK_ENCRYPTION_KEY != _DEV_FALLBACK_FERNET_KEY:
+            return self.WEBHOOK_ENCRYPTION_KEY.strip().encode("ascii")
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            if _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY):
+                return self.WEBHOOK_ENCRYPTION_KEY.strip().encode("ascii")
+            return _DEV_FALLBACK_FERNET_KEY.encode("ascii")
+        raise ValueError("WEBHOOK_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
+
     def _find_default_secrets(self) -> List[str]:
         flagged: List[str] = []
         if _is_unsafe_secret(self.JWT_SECRET, _DEV_DEFAULT_SECRETS["JWT_SECRET"]):
@@ -93,6 +141,12 @@ class Settings(BaseSettings):
             flagged.append("GITHUB_WEBHOOK_SECRET")
         if _is_unsafe_secret(self.SANDBOX_SERVICE_TOKEN, _DEV_DEFAULT_SECRETS["SANDBOX_SERVICE_TOKEN"]):
             flagged.append("SANDBOX_SERVICE_TOKEN")
+        if (
+            not self.WEBHOOK_ENCRYPTION_KEY
+            or self.WEBHOOK_ENCRYPTION_KEY.strip() == _DEV_FALLBACK_FERNET_KEY
+            or not _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY)
+        ):
+            flagged.append("WEBHOOK_ENCRYPTION_KEY")
         parsed_db = urlparse(self.DATABASE_URL or "")
         if parsed_db.password is not None and _is_unsafe_secret(
             parsed_db.password, _DEV_DEFAULT_SECRETS["DATABASE_URL_PASSWORD"]
