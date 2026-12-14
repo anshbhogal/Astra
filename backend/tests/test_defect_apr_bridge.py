@@ -61,7 +61,7 @@ async def test_failure_analysis_defect_can_trigger_program_repair(
         project_id=project.id,
         run_id=None,
         test_result_id="tr-test-1",
-        test_case_id="tc-test-1",
+        test_case_id="tests/test_user_service.py::test_get_user_profile",
         endpoint_id="ep-1",
         category="APPLICATION_BUG",
         summary="AttributeError: 'NoneType' object has no attribute 'get'",
@@ -161,6 +161,23 @@ async def test_authorize_candidate_pr_produces_honest_commit(
         actor_type="SYSTEM",
     )
     db_session.add(defect)
+    db_session.add(
+        FailureAnalysisModel(
+            id=defect.id,
+            project_id=project.id,
+            test_result_id="tr-honest-01",
+            test_case_id="tests/test_calc.py::test_divide",
+            category="APPLICATION_BUG",
+            summary="Zero division error in order calculator",
+            error_message="ZeroDivisionError: division by zero",
+            exception_type="ZeroDivisionError",
+            failing_file="app/calc.py",
+            failing_line=10,
+            failing_function="divide",
+            fingerprint="fp_honest_123456",
+            status="OPEN",
+        )
+    )
     await db_session.commit()
 
     _init_project_git_repo(tmp_path, project.id, {
