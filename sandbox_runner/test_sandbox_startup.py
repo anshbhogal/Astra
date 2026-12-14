@@ -1,7 +1,10 @@
 """Startup configuration hardening tests for sandbox_runner."""
 
 import pytest
-from sandbox_runner.main import get_sandbox_startup_warnings, validate_service_token_for_env
+try:
+    from sandbox_runner.main import get_sandbox_startup_warnings, validate_service_token_for_env
+except ImportError:
+    from main import get_sandbox_startup_warnings, validate_service_token_for_env
 
 
 def test_sandbox_runner_rejects_default_token_in_production():
@@ -23,3 +26,107 @@ def test_sandbox_runner_startup_warnings():
     assert "ENVIRONMENT" in joined
     assert "SANDBOX_SERVICE_TOKEN" in joined
     assert get_sandbox_startup_warnings({"ENVIRONMENT": "production"}, "strong_random_prod_sandbox_token_998877") == []
+
+
+def test_containers_create_kwargs_never_allow_privileged_cap_add_or_host_network(monkeypatch):
+    """WS3c (6): containers.create kwargs in /execute and /server/start must never include caller-controlled privileged, cap_add, or arbitrary network_mode."""
+    from pathlib import Path
+    import docker
+    try:
+        from sandbox_runner import main as runner_main
+    except ImportError:
+        import main as runner_main
+
+    captured_calls = []
+
+    class _FakeContainer:
+        id = "deadbeef12345678"
+        status = "exited"
+        attrs = {"State": {"ExitCode": 0, "OOMKilled": False}}
+
+        def start(self):
+            if "exec" not in getattr(self, "_kw_name", ""):
+                self.status = "running"
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            return b"ok"
+
+        def remove(self, **_kw):
+            pass
+
+    class _FakeContainers:
+        def get(self, *_a, **_k):
+            raise docker.errors.NotFound("none")
+
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return _FakeContainer()
+
+    class _FakeClient:
+        containers = _FakeContainers()
+
+    monkeypatch.setattr(docker, "from_env", lambda: _FakeClient())
+    monkeypatch.setattr(runner_main.httpx, "get", lambda *_a, **_kw: type("R", (), {"status_code": 200})())
+
+    resp = runner_main.execute_sandbox(
+        runner_main.SandboxExecutionRequest(
+            command=["python", "-c", "print(1)"],
+            image="python:3.11-slim",
+            timeout_seconds=5,
+        )
+    )
+    assert resp.infrastructure_error is False
+    runner_main.start_mock_server(
+        runner_main.MockServerStartRequest(
+            project_id="proj_safe_1",
+            port=8123,
+            endpoints=[runner_main.MockEndpointSpec(path="/ping", method="GET")],
+        )
+    )
+    assert len(captured_calls) == 2
+    exec_kw, mock_kw = captured_calls
+    for kw in (exec_kw, mock_kw):
+        assert "privileged" not in kw
+        assert "cap_add" not in kw
+        assert kw["entrypoint"] == []
+        assert kw["read_only"] is True
+        assert kw["cap_drop"] == ["ALL"]
+        assert kw["security_opt"] == ["no-new-privileges:true"]
+    assert exec_kw["network_mode"] == "none"
+    assert "network_mode" not in mock_kw
+    assert mock_kw["network"] == runner_main.SANDBOX_MOCK_NETWORK
+
+
+def test_execute_containers_route_gated_to_non_production(monkeypatch):
+    """WS3c (6): /execute/containers must be disabled (404) when ENVIRONMENT is production."""
+    from fastapi.testclient import TestClient
+    try:
+        from sandbox_runner import main as runner_main
+    except ImportError:
+        import main as runner_main
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    tc = TestClient(runner_main.app)
+    r = tc.get("/execute/containers", headers={"X-Sandbox-Token": runner_main.SERVICE_TOKEN})
+    assert r.status_code == 404
+
+
+def test_socket_proxy_denies_exec_volumes_networks_and_images_with_403():
+    """WS3c (6): Live docker_socket_proxy denies /exec, /volumes, /networks, and /images with 403."""
+    import os
+    import httpx
+    if not os.environ.get("DOCKER_HOST", "").startswith("tcp://docker_socket_proxy:"):
+        pytest.skip("Must execute inside sandbox_runner connected to astra_docker_proxy_net")
+    base = "http://docker_socket_proxy:2375"
+    for method, path in [
+        ("POST", "/exec/nonexistent/start"),
+        ("GET", "/volumes"),
+        ("GET", "/networks"),
+        ("GET", "/images/json"),
+        ("POST", "/images/create?fromImage=alpine&tag=latest"),
+    ]:
+        resp = httpx.request(method, f"{base}{path}", timeout=3.0)
+        assert resp.status_code == 403, f"Expected 403 for {method} {path}, got {resp.status_code}"
