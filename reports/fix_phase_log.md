@@ -1,0 +1,187 @@
+# ASTRA Fix Phase Log
+
+## WS0 — Baseline, Hygiene, and Scanner Determinism
+
+**Date:** 2026-12-13  
+**Commit:** `a9acc7f` (`WS0: baseline hygiene and deterministic file scanning (A3, A8)`)
+
+### 1. Environment & Baseline
+- **Docker Compose (`docker compose ps`):** All 6 containers running (`astra_backend` healthy, `astra_celery` Up, `astra_frontend` healthy, `astra_postgres` healthy, `astra_redis` healthy, `astra_sandbox_runner` Up).
+- **Round-1 Upgrades Commit State:** Round-1 parsing upgrades (Upgrades 1–6) and initial Round-1 audit probes were already committed on `main` (`d0eeefd`..`c18fc30`).
+- **Docker Baseline Run (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):**
+  - `322 passed, 3 skipped, 23 warnings in 134.88s (0:02:14)`
+  - All 18 backend tests that previously failed locally on Windows passed inside `astra_backend` (Linux).
+
+### 2. Test-First Proof (A3 & A8)
+- Added `test_file_scanner_logs_and_records_scan_stats`, `test_file_scanner_symlink_cases`, and `test_file_scanner_and_function_extractor_deterministic_and_log_truncation` in `engine/tests/test_file_scanner.py`.
+- Failing-first Docker run (`docker exec -e PYTHONPATH=/app astra_backend python -m pytest engine/tests/test_file_scanner.py -v --tb=short`):
+  - Exited 1 with `ImportError: cannot import name 'ScanStats' from 'engine.analyzer.file_scanner'`.
+
+### 3. Implemented Fixes
+- **`engine/analyzer/file_scanner.py`:**
+  - Added `ScanStats` dataclass (`scanned`, `skipped_size`, `skipped_symlink`, `skipped_ignored_suffix`, `truncated_by_max_files`, `to_dict()`), exposed via `scanner.last_stats` without changing `FileScanner.scan()` return type (`List[SourceFile]`).
+  - Added `WARNING` logs (once per skipped file for size or unsafe/broken symlink, and once when truncated at `max_files`).
+  - Sorted `dirs` in-place (`dirs[:] = sorted(...)`) and iterated `sorted(files)` for deterministic traversal.
+- **`engine/analyzer/function_extractor.py`:**
+  - Added named constant `MAX_EXTRACTED_CONTRACTS = 50`.
+  - Replaced unstable sort with deterministic total order `(public_first, -purity_estimate, -cyclomatic_complexity, file_path, line_number)`.
+  - Logged a `WARNING` including both total count and `MAX_EXTRACTED_CONTRACTS` limit when truncating.
+- **`backend/app/tasks/analyzer_tasks.py`:**
+  - Attached `scanner.last_stats.to_dict()` into `graph_json.setdefault("stats", {})["scan_stats"]` stored in `ProjectAnalysis.knowledge_graph` without modifying database schema.
+- **Ported Round-1 Probes into Permanent Tests (`engine/tests/`):**
+  - Added `A3`, `A5`, `A8` to `engine/tests/test_file_scanner.py`.
+  - Added `B4` (`test_python_ast_parser_hostile_inputs_never_raise`) to `engine/tests/test_python_ast_parser.py`.
+  - Added `C7` (`test_jsts_parsers_resist_hostile_redos_inputs`) and `@pytest.mark.xfail(strict=True)` limitation tests (`C4`, `C6`, `C11`) to `engine/tests/test_polyglot_parsers.py`.
+  - Added `@session.get` (`D3`) and `caplog` warning assertion (`D16`) to `engine/tests/test_endpoint_extractor.py`.
+  - Added `E5` (`test_knowledge_graph_deterministic_edge_sets`) to `engine/tests/test_knowledge_graph.py`.
+
+### 4. Post-WS0 Verification (Docker `astra_backend`)
+- **Targeted WS0 suite (`test_file_scanner.py`, `test_python_ast_parser.py`, `test_polyglot_parsers.py`, `test_endpoint_extractor.py`, `test_knowledge_graph.py`):**
+  - `27 passed, 3 xfailed in 1.43s`
+- **Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):**
+  - `329 passed, 3 skipped, 3 xfailed, 23 warnings in 127.03s (0:02:07)`
+
+---
+
+## WS1 — Fast Configuration Hardening (F-07, F-10, F-20 CI Secret, Rate Limits)
+
+**Date:** 2026-12-13  
+**Commit:** `863bae8` (`WS1: harden config, revocation, rate limits, webhooks, export, CI secret (F-07, F-10, F-20)`)
+
+### 1. Pre-WS1 Verification Notes
+- **A3 / A8 parent-commit assertions (`HEAD~1`):** `3 failed in 0.78s` (`AssertionError` on missing `last_stats` / `ScanStats`, missing oversize/max_files `WARNING` logs, and missing contract-truncation `WARNING` log).
+- **Existing permanent coverage confirmed:** `A6` (`test_file_scanner_halts_walk_and_excludes_noise_files`), `B2` (`test_python_ast_parser_posonly_kwonly_varargs_nested_and_receivers`), `C8` (`test_js_parser_resyncs_brace_depth_after_regex_literal_and_exempts_callbacks`), `D15` (`test_endpoint_extractor_express_nestjs_and_case_sensitivity`).
+
+### 2. Test-First Proof
+- Added `backend/tests/security/test_ws1_config_hardening.py` and new tests in `test_jwt_revocation.py`, `test_rate_limiting.py`, `test_webhook_secret.py`, `test_repair_webhook.py`, `ci/astra-action/test_astra_action.py`, and `sandbox_runner/test_sandbox_startup.py`.
+- Failing-first Docker run (`tests/security/test_ws1_config_hardening.py ... test_repair_webhook.py`): `7 failed, 16 passed, 3 warnings in 7.96s`.
+- Failing-first CI test (`ci/astra-action/test_astra_action.py`): `2 failed in 0.23s`.
+- `astra_sandbox_runner` pre-fix check: `validate_service_token_for_env` absent (`False`).
+
+### 3. Implemented Fixes
+- **Production fail-fast (`F-07`):** `backend/app/core/config.py` (`Settings.SANDBOX_SERVICE_TOKEN`, `@model_validator validate_production_secrets`), `backend/app/services/sandbox_server_service.py`, `sandbox_runner/main.py` (`validate_service_token_for_env`), `docker-compose.yml` (`ENVIRONMENT` passed to `sandbox_runner`).
+- **500 handler hardening (`F-07`):** `backend/app/main.py` (`unhandled_exception_handler` strips `str(exc)`, emits `request_id`, restricts CORS headers strictly to `settings.CORS_ORIGINS`).
+- **Redis-down JWT revocation policy (`F-07`):** `backend/app/core/security.py`, `backend/app/core/rbac.py`, `backend/app/core/permissions.py` — local `_LOCAL_JTI_DENYLIST` records logout JTIs when Redis is down; ordinary reads remain allowed after local denylist check; `/auth/refresh` and admin-only routes fail closed with `503`.
+- **Report export `?token=` removal (`F-07`):** `backend/app/api/v1/analytics.py` (`export_quality_report` requires `Authorization: Bearer` via `get_current_user`), `frontend/src/components/ReportExportModal.tsx` and `frontend/src/pages/AnalyticsDashboard.tsx` (removed query-token fallback; blob download via `Authorization` header).
+- **Rate limits:** `backend/app/api/v1/auth.py` (`@limiter.limit("5/minute")` on `/register`, `@limiter.limit("30/minute")` on `/refresh`), `backend/app/core/rate_limit.py` (safe handling of malformed `Authorization` headers).
+- **Webhook replay (`F-10`):** `backend/app/core/webhook_dedupe.py`, `backend/app/api/v1/webhooks.py`, `backend/app/api/v1/repair.py` — require `X-GitHub-Delivery` (`400` if missing) and dedupe `sha256(raw_body)` in Redis with in-process LRU fallback.
+- **CI action secret (`F-20`):** `ci/astra-action/action.yml` and `ci/astra-action/run_astra.py` pass and read `ASTRA_API_KEY` via `env:` while warning on deprecated `--api-key`.
+
+### 4. Post-WS1 Verification
+- **Targeted backend security tests (Docker):** `23 passed, 3 warnings in 6.40s`
+- **Phase 12 APR API test (Docker):** `1 passed, 2 warnings in 0.96s`
+- **CI action tests (local):** `2 passed in 0.08s`
+- **`sandbox_runner` startup check (inside rebuilt `astra_sandbox_runner`):** `validate_service_token_for_env('production', 'astra_sandbox_runner_internal_token_2026')` raised `RuntimeError`.
+- **Frontend Docker build (`tsc && vite build`):** built cleanly; `astra_frontend` up & healthy.
+- **Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):** `336 passed, 3 skipped, 3 xfailed, 23 warnings in 236.06s (0:03:56)`
+
+---
+
+## WS1b — Review Follow-Up (Commit-After-Success Dedupe, Compose Production Parity, Startup Warnings)
+
+**Date:** 2026-12-13
+
+### 1. Test-First Proof
+- Added `test_subprocess_startup_fails_in_production_with_default_secret`, `test_startup_logs_loud_warnings_when_env_unset_or_defaults_used`, `test_webhook_failed_processing_does_not_poison_retry`, `test_repair_webhook_failed_processing_does_not_poison_retry`, and `test_sandbox_runner_startup_warnings`.
+- Failing-first Docker output (`tests/security/test_ws1_config_hardening.py tests/security/test_webhook_secret.py tests/security/test_repair_webhook.py`):
+  `3 failed, 15 passed, 2 warnings in 8.15s` (`test_startup_logs_loud_warnings_when_env_unset_or_defaults_used`, `test_webhook_failed_processing_does_not_poison_retry`, `test_repair_webhook_failed_processing_does_not_poison_retry`).
+
+### 2. Implemented Changes
+- **`docker-compose.yml`:** Changed `backend` and `celery_worker` `ENVIRONMENT` from hardcoded `development` to `${ENVIRONMENT:-development}` and passed `SANDBOX_SERVICE_TOKEN` explicitly to both.
+- **Webhook dedupe commit-after-success:** Split `webhook_dedupe.py` (`WEBHOOK_BODY_DEDUPE_TTL_SECONDS = 3600`) into `is_webhook_body_seen` + `record_webhook_body` called only after `await db.commit()` succeeds in `webhooks.py` and `repair.py`, with explicit `await db.rollback()` on commit failure.
+- **Loud startup warnings:** Added `Settings._find_default_secrets` / `Settings.get_startup_security_warnings` in `backend/app/core/config.py` invoked in `lifespan` (`backend/app/main.py`), plus `get_sandbox_startup_warnings` in `sandbox_runner/main.py` logging `WARNING`s whenever `ENVIRONMENT` is unset or default/placeholder secrets are active (without exposing secret values).
+
+### 3. Verification
+- `docker compose config` with `ENVIRONMENT=production` and non-default secrets confirmed `ENVIRONMENT: production` and `SANDBOX_SERVICE_TOKEN` reach `backend`, `celery_worker`, and `sandbox_runner` (and not `frontend`).
+- Negative process-startup tests (`python -c "import app.main"` in `astra_backend` and `python -c "import main"` in `astra_sandbox_runner` with `ENVIRONMENT=production` and default `SANDBOX_SERVICE_TOKEN`) both exited non-zero.
+- Recursive repo grep for `(\?|&)token=` confirmed zero remaining producers outside `test_ws1_config_hardening.py`.
+- Targeted WS1/WS1b security suite (`astra_backend`): `27 passed, 3 warnings in 10.68s`.
+- Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`): `340 passed, 3 skipped, 3 xfailed, 23 warnings in 172.18s (0:02:52)`.
+
+---
+
+## WS1c — Proxy Headers, Webhook Unique-Constraint Race, `.env` Warning Precision, Comment Cleanup
+
+**Date:** 2026-12-13
+
+### 1. Test-First Proof
+- Added `test_proxy_headers_trusted_vs_untrusted_peer_rate_limiting`, `test_webhook_delivery_id_integrity_error_returns_duplicate_ignored`, and `test_startup_warning_respects_dotenv_via_model_fields_set`.
+- Failing-first Docker output (`test_rate_limiting.py`, `test_webhook_secret.py`, `test_ws1_config_hardening.py`): `3 failed, 11 passed, 2 warnings in 6.14s`.
+
+### 2. Implemented Changes
+- **Reverse-proxy client IP trust:** Added `TRUSTED_PROXY_IPS` (`127.0.0.1,172.28.0.10`, validator rejecting `*`) in `backend/app/core/config.py`, enabled `--proxy-headers --forwarded-allow-ips` in `backend/Dockerfile` and `docker-compose.yml`, and pinned `frontend` (`nginx`) to static IP `172.28.0.10` on `astra_net` (`172.28.0.0/24`).
+- **Webhook TTL & concurrent `delivery_id` race:** Set `WEBHOOK_BODY_DEDUPE_TTL_SECONDS = 86400` in `backend/app/core/webhook_dedupe.py` and caught unique-constraint `IntegrityError` (`uq_provider_delivery_id` / `pgcode == "23505"`) in `backend/app/api/v1/webhooks.py` to return `DUPLICATE_IGNORED` (`202`) instead of `500`.
+- **`.env`-aware `ENVIRONMENT` warning:** Changed `Settings.get_startup_security_warnings` to check `"ENVIRONMENT" not in self.model_fields_set` so `.env` definitions satisfy the check.
+- **Comment cleanup:** Fixed duplicate `# 4.` in `webhooks.py` and duplicate `# 2.` in `repair.py`.
+
+---
+
+## WS2 — Authorization Sweep, Child Loaders, Effective Role & Scoping (`F-01`, `F-14`, `F-15`)
+
+**Date:** 2026-12-13  
+
+### 1. Test-First Proof
+- Created permanent generated cross-tenant & role matrix suite `backend/tests/security/test_route_auth_matrix.py` covering all 104 HTTP routes (0 WebSocket routes) and `get_project_or_403` `effective_role` behavior.
+- Pre-fix Docker run (`tests/security/test_route_auth_matrix.py`): `4 failed, 1 passed, 2 warnings in 14.32s` (`test_get_project_or_403_effective_role_matrix`, `test_cross_tenant_matrix_blocks_every_path_param_route`, `test_project_viewer_blocked_from_all_mutating_routes`, `test_task_status_and_analytics_overview_scoped_by_tenant`).
+
+### 2. Implemented Changes
+- **`backend/app/core/permissions.py`:**
+  - Rewrote `_authorize_project_access` / `get_project_or_403` so `effective_role = membership.role if membership is not None else current_user.role`, owner fallback applies only to `project.owner_id`, role checks evaluate strictly against `effective_role`, and `min_role=UserRole.ADMIN` preserves Redis-down `503`.
+  - Added `get_owned_or_404`, `require_project_access`, `require_owned_resource`, `record_task_owner`, `verify_task_access`, `record_benchmark_run_owner`, and `verify_benchmark_run_access`.
+- **Child-ID & Project-ID Route Sweeps (`backend/app/api/v1/`):**
+  - Enforced `require_project_access` / `require_owned_resource` (`Depends(...)`, evaluated before body/query validation) and `get_owned_or_404` (`404` on missing/cross-tenant/project-mismatched child IDs) across `projects.py`, `analyzer.py`, `execution.py`, `generator.py`, `intelligence.py`, `failure_analysis.py`, `ml.py`, `regression.py`, `cicd.py`, `analytics.py`, `repair.py`, `code_editor.py`, `tasks.py`, `benchmarks.py`, and `webhooks.py` + services (`analytics_service.py`, `analyzer_service.py`, `execution_service.py`, `ml/healing/versioning.py`).
+- **WS1c/Test-Harness Stabilization Caught During Full-Suite Verification:**
+  - `sandbox_runner/main.py`: auto-detected container's active Docker network via `_resolve_mock_network()` (fixing `astra_default` vs `astra_net` mismatch introduced in WS1c compose network rename).
+  - `backend/app/core/security.py`: `is_redis_available()` resets stale `_redis_client` and retries once before returning `False` across event-loop boundaries.
+  - `backend/tests/conftest.py` & `backend/tests/security/test_rate_limiting.py`: configured `NullPool` on test-mode `app.db.session.engine` and overrode `get_db` in `test_proxy_headers_trusted_vs_untrusted_peer_rate_limiting` to eliminate cross-loop `asyncpg` pool `RuntimeError`s.
+  - `backend/tests/security/test_repair_auth.py` & `test_tenant_isolation.py`: updated child-ID assertions for `404` non-existence/cross-tenant semantics and seeded real `G2RepairJob`/`G2RepairCandidate` for project-`VIEWER` `403` checks.
+
+### 3. Verification (Docker `astra_backend`)
+- **Targeted WS2 18-file suite (`tests/security/test_route_auth_matrix.py` ... `tests/test_existing_features.py`):** `141 passed, 23 warnings in 140.54s (0:02:20)`
+- **Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):** `357 passed, 3 skipped, 3 xfailed, 22 warnings in 243.83s (0:04:03)`
+- **Round-2 Backend Audit PoCs (`tests/audit/test_r2_security_backend.py`):** All WS1/WS2 items passed (`test_1_5_cross_tenant_child_idor_all_methods`, `test_1_5_viewer_mutations_on_assigned_project`, `test_1_5_jwt_and_redis_revocation_edge_cases` PASSED; remaining 3 failures are WS1 behavior assertions expecting pre-fix vuln behavior + WS3 `.git` path check).
+
+---
+
+## WS2b — Benchmark Policy, Task TTL/Fallback, Project-Role Single Authority, Notifications & Audit Evidence
+
+**Date:** 2026-12-13  
+
+### 1. Test-First Proof
+- Added 6 permanent tests in `backend/tests/security/test_route_auth_matrix.py`: `test_meta_unauthenticated_dummy_route_causes_matrix_failure`, `test_benchmarks_platform_data_access_policy`, `test_task_status_redis_down_fallback_and_ttl_aligned`, `test_project_developer_elevated_from_global_viewer_allowed_on_project_mutations`, `test_redis_dead_host_admin_returns_503_quickly`, `test_notification_channels_mask_target_url_for_non_admin`.
+- Failing-first Docker run (`tests/security/test_route_auth_matrix.py`): `4 failed, 7 passed, 2 warnings in 17.51s`.
+
+### 2. Implemented Changes
+- **Benchmarks (`permissions.py`, `benchmarks.py`):** Confirmed zero project/tenant references in `BenchmarkRunModel`/`BenchmarkBugResultModel`; removed `record_benchmark_run_owner`, `verify_benchmark_run_access`, `_BENCHMARK_OWNERS_FALLBACK`, and the 20-candidate trace loop. `POST /benchmarks/run` & `/runs` remain `require_roles([ADMIN, DEVELOPER, TESTER])`; read routes remain open to any authenticated user (`get_current_user`).
+- **Tasks (`permissions.py`):** Audited all 8 `.delay()` sites (`analyzer_service.py`, `execution_service.py`, `failure_analysis.py`, `generator.py`, `ml.py`, `regression.py`, `tasks.py`, `webhooks.py`; zero `.apply_async()` calls); aligned `_OWNER_TTL_SECONDS = int(celery_app.conf.result_expires or 3600)` (`3600`).
+- **Decision 1 (`analyzer.py`, `execution.py`, `generator.py`):** Dropped redundant global `require_roles(...)` from project-scoped routes so `require_project_access`/`require_owned_resource` is the single project-level authority; retained `require_roles` on non-project routes (`create_project`, `benchmarks/run(s)`, `tasks/test`, `admin/*`, and global-admin `/members`).
+- **Notifications (`cicd.py`, `cicd_service.py`):** `GET /projects/{project_id}/notifications` never returns raw `target_url`; masks `masked_target` as `"*****"` for non-ADMIN project callers and scheme-masks non-Slack/Teams URLs (`f"{scheme}://*****"`) for ADMIN callers.
+
+### 3. Verification (Docker `astra_backend`)
+- **Matrix suite (`tests/security/test_route_auth_matrix.py`):** `11 passed, 2 warnings in 15.34s`
+- **Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`):** `363 passed, 3 skipped, 3 xfailed, 22 warnings in 213.53s (0:03:33)`
+
+---
+
+## Future Follow-Ups (WS6)
+- Persist `body_sha256` on `WebhookEventModel` (schema migration + DB-backed body-hash dedupe durability across process/Redis restarts).
+
+
+---
+
+## WS3a — Host-Fallback Removal, APR Hardening & Fixed Mock Template
+
+**Commits:** `e0a9804` (3.1), `d6c2b97` (3.2), `64e583b` (3.3)
+
+### 1. Pre-Checks
+- **Nginx `X-Forwarded-For` (`frontend/nginx.conf` line 49):** Changed `$proxy_add_x_forwarded_for` to `$remote_addr`. Live probe against port 3000 (`POST http://127.0.0.1:3000/api/v1/auth/login` with rotating forged `X-Forwarded-For` `198.51.100.1..6`) returned 401 for requests 1-5 and `429` on request 6, confirming clients cannot choose rate-limit buckets.
+- **Test DB write audit (`settings.DATABASE_URL`):** `backend/tests/test_rbac_admin_flow.py` (`test_admin_governance_and_rbac_flow`) writes directly to dev Postgres via `async_session_factory()`, `backend/tests/test_code_editor.py` (`test_code_studio_editor_flow`) queries dev Postgres via `ASGITransport(app=app)`, and `backend/tests/test_failure_analysis_api.py` sends unauthenticated/health requests without writes; all other backend DB tests use `client`/`db_session` SQLite fixtures.
+
+### 2. Sub-Step Summary & Full-Suite Counts
+- **3.1 (`e0a9804`):** `SandboxClient.execute()` disables local host fallback by default (requires `ASTRA_ALLOW_UNSAFE_LOCAL_EXECUTION=1` AND `ENVIRONMENT in {"development","dev","test","local"}`, logs loud `WARNING`, scrubs env to `PATH`/`LANG`/`PYTHONPATH`). Full Docker suite: `366 passed, 3 skipped, 3 xfailed, 22 warnings in 143.05s`.
+- **3.2 (`d6c2b97`):** `SandboxExecutor` removes all `create_subprocess_shell` calls, uses `create_subprocess_exec` with scrubbed env (`PATH`/`LANG`/`PYTHONPATH`), POSIX `setrlimit`, and process-group timeout kills; `PatchValidator` adds path-component anti-tampering at any depth, single-file exact-match check, and added-line AST deny-list + small import allowlist; `ZeroObservedRegressionGate` verifies `git diff --name-only == [target_file]`, restores base tests/config, enforces base-fail/patched-pass JUnit XML parsed from a sandbox-controlled external temp path, and SHA-256 hash-checks `conftest.py`; `repair.py` removes synthetic repo & `sys.exit(0)` stubs. Full Docker suite: `404 passed, 3 skipped, 3 xfailed, 22 warnings in 165.76s`.
+- **3.3 (`64e583b`):** Added fixed `/app/mock_template.py` (`sandbox_runner/mock_template.py`) configured via `ASTRA_MOCK_CONFIG` JSON env; `MockServerStartRequest` uses `extra="forbid"` (`server_code` rejected with `422`) and strict `project_name`/`project_id` validation; removed `_generate_mock_server_code` from `SandboxServerService`; rebuilt `astra_sandbox_runner`. Full Docker suite: `407 passed, 3 skipped, 3 xfailed, 22 warnings in 171.17s`.
+
+## Future Follow-Ups (WS4 & WS6)
+- **F-21 (WS4):** Replace global `settings.GITHUB_WEBHOOK_SECRET` with per-project webhook secrets (plus small Alembic migration) to prevent cross-tenant forged webhook delivery.
+- **WS6:** Add a Redis circuit breaker in `get_redis_client` alongside persisting `body_sha256` on `WebhookEventModel`.
