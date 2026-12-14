@@ -133,7 +133,7 @@ services:
       - backend
 
   docker_socket_proxy:
-    image: tecnativa/docker-socket-proxy:latest
+    image: tecnativa/docker-socket-proxy@sha256:411fc62cb99f22a1f50d65d8afee6d8c45de5924fa716d1897bcadb5b8bbe19f
     container_name: astra_docker_socket_proxy
     restart: unless-stopped
     environment:
@@ -142,7 +142,7 @@ services:
       - ALLOW_START=1
       - ALLOW_STOP=1
       - ALLOW_RESTARTS=1
-      - IMAGES=1
+      - IMAGES=0
       - PING=1
       - INFO=1
       - VERSION=1
