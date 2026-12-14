@@ -8,7 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.canonical import G2Defect, Workspace
-from app.models.domain import Project, LanguageFramework, User
+from app.models.domain import Project, LanguageFramework, User, FailureAnalysisModel
 
 
 @pytest.mark.asyncio
@@ -46,6 +46,23 @@ async def test_trigger_repair_for_defect(client: AsyncClient, db_session: AsyncS
         status="NEW",
     )
     db_session.add(defect)
+    db_session.add(
+        FailureAnalysisModel(
+            id=defect.id,
+            project_id=project.id,
+            test_result_id="tr-101",
+            test_case_id="tests/test_user_service.py::test_get_settings",
+            category="APPLICATION_BUG",
+            summary="NoneType dereference in user settings",
+            error_message="AttributeError: 'NoneType' object has no attribute 'value'",
+            exception_type="AttributeError",
+            failing_file="app/services/user_service.py",
+            failing_line=4,
+            failing_function="get_settings",
+            fingerprint="fp_101",
+            status="OPEN",
+        )
+    )
     await db_session.commit()
 
     repo_dir = tmp_path / str(project.id)
@@ -225,6 +242,23 @@ async def test_real_flow_benchmark_git_workspace_and_apr_verified_candidate(
             status="NEW",
         )
         db_session.add(defect)
+        db_session.add(
+            FailureAnalysisModel(
+                id=defect.id,
+                project_id=uuid.UUID(proj_id),
+                test_result_id="tr-bench-01",
+                test_case_id="tests/test_orders.py::test_split_amount_zero_safe",
+                category="APPLICATION_BUG",
+                summary="ZeroDivisionError in split_amount",
+                error_message="ZeroDivisionError: division by zero",
+                exception_type="ZeroDivisionError",
+                failing_file="orders.py",
+                failing_line=2,
+                failing_function="split_amount",
+                fingerprint="fp_bench_01",
+                status="OPEN",
+            )
+        )
         await db_session.commit()
 
         trig_res = await client.post(f"/api/v1/repair/defects/{defect.id}/trigger", headers=dev_headers)
@@ -240,3 +274,49 @@ async def test_real_flow_benchmark_git_workspace_and_apr_verified_candidate(
     finally:
         if scratch_dir.exists():
             shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_trigger_apr_fails_clearly_when_no_failing_test_node_id(
+    client: AsyncClient, db_session: AsyncSession, dev_user: User, dev_headers: dict, tmp_path, monkeypatch
+):
+    """WS3c (5): APR trigger must fail clearly instead of defaulting defect_test_cmd to full pytest when no failing test nodeid exists."""
+    import subprocess
+    from app.api.v1 import repair as repair_api
+
+    project = Project(
+        id=uuid.uuid4(),
+        owner_id=dev_user.id,
+        name=f"NoNodeID {uuid.uuid4().hex[:6]}",
+        language_framework=LanguageFramework.PYTHON_FASTAPI,
+        repository_url="https://github.com/example/nonode",
+    )
+    db_session.add(project)
+    defect = G2Defect(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        defect_key="DEF-NONODE-1",
+        title="Null pointer without failing test nodeid",
+        description="AttributeError in app/services/user_service.py",
+        severity="MAJOR",
+        priority="P1",
+        status="NEW",
+    )
+    db_session.add(defect)
+    await db_session.commit()
+
+    repo_dir = tmp_path / str(project.id)
+    (repo_dir / "app" / "services").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "app" / "services" / "user_service.py").write_text("def f(x):\n    return x.value\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@astra.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ASTRA Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    monkeypatch.setattr(repair_api, "SCRATCH_BASE_DIR", tmp_path)
+
+    res = await client.post(f"/api/v1/repair/defects/{defect.id}/trigger", headers=dev_headers)
+    assert res.status_code == 201
+    data = res.json()
+    assert data["status"] == "FAILED"
+    assert "node id" in (data.get("failure_reason") or "").lower()
