@@ -245,3 +245,84 @@
 ## Future Follow-Ups (WS4 & WS6)
 - **F-21 (WS4):** Replace global `settings.GITHUB_WEBHOOK_SECRET` with per-project webhook secrets (plus small Alembic migration) to prevent cross-tenant forged webhook delivery.
 - **WS6:** Add a Redis circuit breaker in `get_redis_client` alongside persisting `body_sha256` on `WebhookEventModel`.
+
+
+---
+
+## WS3d — NUL Git Parsing, Whole Test Dir RO Overlays, Worktree Caps & Unit-to-APR End-to-End Pipeline
+
+**Date:** 2026-12-14  
+**Commit:** `ef308a0` (`WS3d: NUL git diff, whole test dir RO mounts, worktree limits/reaper, and unit-test-to-APR pipeline`)
+
+### 1. Test-First Proof
+- Added `TestWS3dHardenings` (21 items in `engine/tests/test_automated_program_repair.py`) and `test_real_unit_test_run_creates_defect_with_nodeid_and_repairs_to_verified` (`backend/tests/test_phase12_apr_api.py`).
+- Failing-first Docker output (`487b939`): `12 failed, 10 passed, 116 deselected, 2 warnings in 20.30s`.
+
+### 2. Implemented Changes
+- **(1) Strict `get_changed_files` & `-z` NUL output (`engine/repair/sandbox_executor.py`):** Switched `git diff --name-only -z`, `git ls-files --others --exclude-standard -z`, and `git ls-tree -r -z --name-only HEAD` to `_parse_nul_paths`, removing `__pycache__` and `.pytest_cache` substring exclusions.
+- **(2) Real Unit-Test-to-APR Pipeline (`unit_test_executor.py`, `unit_test_synthesizer.py`, `mock_synthesizer.py`, `sandbox_client.py`, `python_parser.py`, `analyzer_service.py`, `analysis_service.py`, `repair.py`, `RootCauseInspectorModal.tsx`):** `UnitTestExecutor.execute_for_repo` executes pytest in `sandbox_runner` with stdlib `--junitxml=/junit_out/unit_report.xml`, parses real `nodeid`s and pytest short/JUnit stack frames in `PythonStackTraceParser`, commits generated unit tests inside `/app/scratch/{project_id}`, flushes `FailureAnalysisModel` before mirroring `G2Defect`, and triggers APR to `COMPLETED`/`VERIFIED`.
+- **(3) Whole Test Directory RO Mounts & Size Cap (`engine/repair/sandbox_executor.py`):** `_snapshot_base_tests_and_configs` snapshots whole top-level test dirs (`test`, `tests`, `spec`, `specs`, `fixture`, `fixtures`, `benchmark`, `benchmarks`) plus individual config files up to `DEFAULT_MAX_BASE_TESTS_BYTES = 50 MiB`, rejecting symlinks recursively in `sandbox_runner`.
+- **(4) Worktree Limits & Uid-10001 Reaper (`engine/repair/sandbox_executor.py`, `engine/repair/regression_gate.py`, `sandbox_runner/main.py`):** Added post-command `check_worktree_limits()` (`DEFAULT_MAX_WORKTREE_BYTES = 100 MiB`, `DEFAULT_MAX_WORKTREE_FILES = 5000`), `POST /execute/scratch/{job_id}/cleanup`, and `_reap_stale_apr_scratch(max_age_seconds=1800)`.
+- **(5) Component-Boundary Literal Matching (`engine/repair/patch_validator.py`):** Replaced naive substring matching with `DENIED_SENSITIVE_PATH_RE = re.compile(r"^/(?:junit_out|workspace|proc|dev)(?:/|$)")` and `lowered.endswith(".xml")`. *(Known limit: broad added-line attribute/name denials such as `open(` write modes and dunder attributes still apply across non-test code.)*
+- **(6) Oversize `conftest.py` Anti-Tampering (`engine/repair/regression_gate.py`):** Caught `ValueError` from `_hash_conftest_files` to return `_fail_report(..., tampering=True)`.
+- **(7) Pre-Restore Symlink Component Check (`engine/repair/sandbox_executor.py`):** `restore_base_test_and_config_files()` inspects every path component in `protected` for `.is_symlink()` before invoking `git checkout HEAD --`.
+
+### 3. Verification
+- Targeted 22 WS3d tests (`astra_backend`): `22 passed, 116 deselected, 2 warnings in 37.60s`.
+- Hostile scratch verification (`ls -la /app/scratch/apr && du -sb /app/scratch/apr`): `total 0`, `0 /app/scratch/apr`.
+- `astra_sandbox_runner` (`pytest /app/test_sandbox_startup.py -v`): `6 passed, 1 warning in 0.49s`.
+- Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`): `506 passed, 4 xfailed, 22 warnings in 342.67s (0:05:42)`.
+
+---
+
+## WS4 — Input Trust Boundaries (`F-06`, `F-08`, `F-09`, `F-11`, `F-21`)
+
+**Date:** 2026-12-14  
+**Commit:** `483360b` (`WS4: SSRF/DNS-pinning, repo URL & cloner hardening, Code Studio safety, prompt hygiene, and F-21 per-project webhook secrets (F-06, F-08, F-09, F-11, F-21)`)
+
+### 1. Test-First Proof
+- Added `engine/tests/test_ws4_input_boundaries.py` and `backend/tests/security/test_ws4_boundaries_and_webhooks.py`.
+- Failing-first Docker output (`ef308a0`): `41 failed, 19 passed, 2 warnings in 16.93s`.
+
+### 2. Implemented Changes
+- **SSRF & DNS Rebinding (`F-06`, `engine/security/ssrf_protector.py`, `engine/executor/httpx_runner.py`, `engine/executor/health_checker.py`):** Exact host allowlist matching (no `startswith`; includes exact `host.docker.internal` + `LOCAL_SANDBOX_ALLOWED_HOSTS`), credential rejection, obfuscated IPv4 rejection (`socket.inet_aton`), IPv6 `.ipv4_mapped`/`.sixtofour`/`.teredo` unwrapping, unconditional metadata/link-local block across all modes, and single-lookup IP pinning (`pin_url_to_ip`, `Host` header, `sni_hostname`, `follow_redirects=False`).
+- **Repository URL & Cloner Hardening (`F-08`, `engine/analyzer/repo_cloner.py`, `engine/analyzer/path_utils.py`, `engine/analyzer/framework_detector.py`, `engine/analyzer/endpoint_extractor.py`, `backend/app/schemas/project.py`, `backend/app/services/analyzer_service.py`, `backend/app/tasks/analyzer_tasks.py`):** Shared `validate_repository_url` (`https://` + `ALLOWED_REPO_HOSTS` unless `ALLOW_CUSTOM_REPO_HOSTS=1`, no credentials/tokens/local paths/`file://`/`ssh://`/`git://`/`ext::`) enforced across `ProjectCreate`, `ProjectUpdate`, analyze trigger, and `GitRepoCloner`; `redact_url()` scrubbing credentials from exceptions/errors; subprocess watchdog (`timeout_seconds=120`, byte-size polling, `-c protocol.file.allow=never`, `-c protocol.ext.allow=never`, `-c core.hooksPath=/dev/null`, `-c core.symlinks=false`, `GIT_CONFIG_NOSYSTEM=1`); shared `safe_read_text()` used across `FrameworkDetector` and `EndpointExtractor`.
+- **Code Studio Hardening (`F-09`, `backend/app/api/v1/code_editor.py`):** Rewrote `safe_resolve` blocking `.git`/`.gitmodules`/`.gitattributes` (case-insensitive), `..`, NUL, backslashes on POSIX, Windows reserved device names, and component-wise `os.path.realpath` symlink escapes; enforced strict branch name regex + `git check-ref-format --branch` and pinned git flags/`--`.
+- **LLM Prompt Hygiene (`F-11`, `engine/analysis/redactor.py`, `engine/repair/llm_synthesizer.py`):** Extended `EvidenceRedactor` with Google `AIza*`, GitHub `ghp_`/`github_pat_*`, `sk-*`, Slack `xox*`, AWS `AKIA*`, PEM private keys, `Authorization`, and generic URL/key patterns; redacted all code snippets and failure evidence; wrapped untrusted regions in per-request nonce delimiters `<untrusted_code_{nonce}>` / `<untrusted_failure_evidence_{nonce}>` and neutralized injected tags/backticks.
+- **Per-Project Fernet Webhook Secrets & Migration (`F-21`, `backend/app/core/config.py`, `backend/app/core/webhook_crypto.py`, `backend/app/models/domain.py`, `backend/app/db/migrations/versions/0019_project_webhook_secrets_and_body_sha256.py`, `backend/app/schemas/project.py`, `backend/app/services/project_service.py`, `backend/app/api/v1/projects.py`, `backend/app/api/v1/webhooks.py`, `backend/app/api/v1/repair.py`, `backend/requirements.txt`, `docker-compose.yml`):** Added `cryptography>=42.0.0,<45.0.0`, `WEBHOOK_ENCRYPTION_KEY` (required non-default valid Fernet key outside dev/test/local), `ALLOW_GLOBAL_WEBHOOK_SECRET` (defaults False outside dev/test/local), Alembic migration `0019_webhook_secrets_body_sha` (applied to live Postgres), secret generated at project creation and returned once (`ProjectCreateResponse`), admin/owner rotation endpoint `POST /api/v1/projects/{project_id}/webhook-secret/rotate`, project-scoped `POST /api/v1/webhooks/github/{project_id}` and `POST /api/v1/repair/webhooks/github/{project_id}/pr-merged` (verifying per-project HMAC first with identical `401` on unknown project/bad signature, then repository match + tenant PR scoping, plus `WebhookEventModel.body_sha256` DB replay persistence).
+
+### 3. Verification
+- Live Postgres Alembic state: `0019_webhook_secrets_body_sha (head)`.
+- Compose stack status: all 7 containers healthy/running (`astra_backend`, `astra_celery`, `astra_docker_socket_proxy`, `astra_frontend`, `astra_postgres`, `astra_redis`, `astra_sandbox_runner`).
+- Targeted WS4/WS1/Phase3 suite: `60 passed, 2 warnings in 10.67s`; full targeted webhook/APR/editor/matrix runs passed cleanly.
+- `astra_sandbox_runner` (`pytest /app/test_sandbox_startup.py -v`): `6 passed, 1 warning in 0.49s`.
+- Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`): `566 passed, 4 xfailed, 22 warnings in 309.84s (0:05:09)` (**0 failed, 0 skipped**).
+- `/app/scratch/apr`: `total 0`, `0 /app/scratch/apr`.
+
+---
+
+## WS4b — Target-Env Policy, TLS SNI/`verify_ssl`, `ASGITransport` Pinning, Webhook Caps, `code_editor` Safe Git & `defect_test_origin`
+
+**Date:** 2026-12-14  
+**Commit:** `0dd3ba7` (`WS4b: target-env policy, TLS SNI/verify_ssl, ASGITransport pinning, webhook caps, code_editor safe git, and defect_test_origin`)
+
+### 1. Test-First Proof
+- Added `engine/tests/test_ws4b_security_invariants.py`, `backend/tests/security/test_ws4b_hardening.py`, and cleanup traversal/isolation tests in `sandbox_runner/test_sandbox_startup.py`.
+- Failing-first Docker output (`483360b`): `4 failed` in `engine/tests/test_ws4b_security_invariants.py` (`test_verify_ssl_defaults_true_for_external_and_forbids_false`, `test_https_sni_hostname_drives_cert_verification_and_rejects_mismatch`, `test_asgi_transport_bypass_requires_injected_transport_not_url_string`, `test_git_cloner_disables_http_redirects_enforces_https_protocol_and_no_env_local_override`) and `4 failed, 1 passed` in `backend/tests/security/test_ws4b_hardening.py`.
+
+### 2. Implemented Changes
+- **(1) Server-Enforced Target Environment (`config.py`, `schemas/execution.py`, `api/v1/execution.py`, `services/execution_service.py`, `tasks/execution_tasks.py`):** Added `TEST_RUN_ENVIRONMENT_TYPE="EXTERNAL"` (validated) and `TEST_RUN_ALLOWED_NETWORKS=[]`; `TestRunCreateRequest` (`extra="forbid"`) rejects caller-supplied `environment_type` or `allowed_networks` with HTTP `422`; `execution_service.trigger_test_run` enforces server `EXTERNAL` + `allowed_networks=[]` + `verify_ssl=True`; `execution_tasks.py` restricts `localhost`->`backend`/`host.docker.internal` rewriting strictly to `LOCAL_SANDBOX`. Updated `backend/tests/test_execution.py` to remove `"environment_type": "LOCAL_SANDBOX"` and `"http://localhost:8000"`.
+- **(2) TLS `verify_ssl` & `sni_hostname` (`engine/models/target_env.py`):** `verify_ssl` defaults to `True` for `EXTERNAL` and `False` for `LOCAL_SANDBOX`; `verify_ssl=False` with `EXTERNAL` raises `ValueError`; live local HTTPS test with temp CA + leaf SAN confirms `sni_hostname` mismatch fails and match succeeds via IP pinning.
+- **(3) Transport-Based `ASGITransport` Bypass (`engine/executor/httpx_runner.py`):** Keyed `is_in_memory_asgi` exclusively on `isinstance(getattr(custom_client, "_transport", None), httpx.ASGITransport)` with no URL `"testserver"` check; verified real transport `http://testserver` fails DNS.
+- **(4) Git Hardening (`engine/analyzer/repo_cloner.py`, `backend/app/api/v1/code_editor.py`):** Added `-c http.followRedirects=false` and confirmed `GIT_ALLOW_PROTOCOL=https` with no settings/env toggle for `allow_local_test_repo` (`http.curloptResolve` tested unsupported in git 2.47.3 -> DNS rebinding during `git clone` remains documented residual risk; private repo support removed pending WS6 per-project encrypted repo token); replaced all `git.Repo`, `repo.git.*`, and `repo.index.commit` calls in `code_editor.py` with `_run_safe_git`.
+- **(5) Webhooks & Encryption Key (`webhook_crypto.py`, `webhooks.py`, `repair.py`, `models/domain.py`, `schemas/project.py`):** Project webhook routes accept `project_id: str` and return `401 Invalid webhook signature.` on malformed UUIDs; `read_bounded_webhook_body` enforces 5 MB (`5 * 1024 * 1024`) hard cap (`413`) before HMAC computation; both project webhook routes rate-limited `60/minute` per IP (`get_remote_address`); `ProjectResponse` exposes `webhook_secret_configured: bool`; `WEBHOOK_ENCRYPTION_KEY` dev default verified flagged by startup warning and rejected in production.
+- **(6) Runner Scratch Cleanup Tests (`sandbox_runner/test_sandbox_startup.py`):** Verified `POST /execute/scratch/{job_id}/cleanup` rejects `../` and absolute paths, unlinks symlinked job dirs without touching external targets, and leaves sibling job dirs untouched.
+- **(7) Persisted `defect_test_origin` (`models/canonical.py`, `models/domain.py`, `services/analysis_service.py`, `schemas/analysis.py`, `api/v1/failure_analysis.py`, `api/v1/code_editor.py`, `api/v1/repair.py`, `0020_defect_test_origin.py`):** Added `defect_test_origin` (`GENERATED` or `USER`) to `failure_analyses` and `g2_defects` via Alembic migration `0020_defect_test_origin` (applied to live Postgres) and exposed on failure-analysis, defect-detail, and editor-defect endpoints.
+
+### 3. Verification
+- Live Postgres Alembic state: `0020_defect_test_origin (head)`.
+- Targeted WS4 + WS4b Docker tests (`astra_backend`): `21 passed, 9 warnings in 18.20s`.
+- `astra_sandbox_runner` rebuilt & tested (`pytest test_sandbox_startup.py -v`): `7 passed, 1 warning in 0.39s`.
+- Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`): `575 passed, 4 xfailed, 29 warnings in 328.11s (0:05:28)` (**0 failed, 0 skipped**).
+- `/app/scratch/apr`: `total 0`, `0 /app/scratch/apr`. All 7 compose containers healthy/running.
+
