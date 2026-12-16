@@ -60,6 +60,11 @@ class JavaScriptParser(JSBaseParser):
                 path = route_match.group(3)
                 is_async = bool(route_match.group(4))
                 raw_params = route_match.group(5) or route_match.group(6) or "req, res"
+                route_params = [
+                    p
+                    for p in self._parse_parameters(raw_params)
+                    if p.get("name") not in {"req", "res", "next", "request", "response", "ctx"}
+                ]
 
                 path_slug = re.sub(r"[^a-zA-Z0-9_]", "_", path.strip("/")) or "root"
                 fn_name = f"route_{method}_{path_slug}"
@@ -74,7 +79,7 @@ class JavaScriptParser(JSBaseParser):
                             qualified_name=fn_name,
                             file_path=file_path,
                             line_number=idx,
-                            parameters=self._parse_parameters(raw_params),
+                            parameters=route_params,
                             return_type="void",
                             decorators=[route_dec],
                             docstring=pending_docstring,

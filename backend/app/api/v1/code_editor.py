@@ -576,6 +576,11 @@ async def run_developer_tests(
 
         duration_ms = round((time.time() - start_time) * 1000, 2)
 
+        cov_label = (
+            f"{exec_result.line_coverage_percent:.1f}%"
+            if exec_result.line_coverage_percent is not None
+            else "N/A"
+        )
         output_lines = [
             f"=== Astra Developer Test Runner ===",
             f"Target Directory: {ws_dir}",
@@ -583,7 +588,9 @@ async def run_developer_tests(
             f"Total Executed Tests: {exec_result.total_tests}",
             f"Passed Tests: {exec_result.passed_tests}",
             f"Failed Tests: {exec_result.failed_tests}",
-            f"Pass Rate: {exec_result.pass_rate * 100:.1f}%",
+            f"Skipped Generation: {exec_result.skipped_generation_count}",
+            f"Pass Rate: {exec_result.pass_rate:.1f}%",
+            f"Line Coverage: {cov_label}",
             f"Duration: {duration_ms}ms\n"
         ]
 

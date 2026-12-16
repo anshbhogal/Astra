@@ -492,7 +492,10 @@ async def run_project_unit_tests(
         "failed_tests": exec_result.failed_tests,
         "skipped_tests": exec_result.skipped_tests,
         "duration_ms": exec_result.duration_ms,
-        "coverage_percent": exec_result.coverage_percent,
+        "pass_rate": exec_result.pass_rate,
+        "line_coverage_percent": exec_result.line_coverage_percent,
+        "skipped_generation_count": exec_result.skipped_generation_count,
+        "skipped_generation_reasons": exec_result.skipped_generation_reasons,
         "test_outcomes": exec_result.test_outcomes,
         "raw_stdout": exec_result.raw_stdout,
         "exit_code": exec_result.exit_code

@@ -25,3 +25,4 @@ class APIEndpoint:
     line_number: int = 1
     framework: str = "FASTAPI"
     confidence: float = 0.98
+    metadata: Dict[str, Any] = field(default_factory=dict)

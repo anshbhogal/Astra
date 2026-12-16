@@ -97,17 +97,43 @@ class FaultLocalizer:
         return fault_locations, overall_attribution_conf, source_mismatch
 
     def _find_pkg_func_node(self, file_path: str, function_name: str) -> Optional[str]:
-        if not self.pkg or not self.pkg.graph:
+        if not self.pkg or not self.pkg.graph or not file_path or not function_name:
             return None
 
-        norm_path = file_path.replace("\\", "/").strip("/")
+        frame_parts = [p for p in file_path.replace("\\", "/").strip("/").split("/") if p]
+        if not frame_parts:
+            return None
 
+        best_match: Optional[str] = None
         for node_id, attrs in self.pkg.graph.nodes(data=True):
-            if attrs.get("type") == "FUNCTION":
-                props = attrs.get("properties", {})
-                pkg_file = props.get("file_path", "").replace("\\", "/").strip("/")
-                pkg_func = props.get("qualified_name", "") or attrs.get("label", "")
+            if attrs.get("type") != "FUNCTION":
+                continue
+            props = attrs.get("properties", {})
+            pkg_raw = (props.get("file_path") or "").replace("\\", "/").strip("/")
+            if not pkg_raw:
+                continue
+            pkg_parts = [p for p in pkg_raw.split("/") if p]
+            if not pkg_parts:
+                continue
 
-                if (norm_path and norm_path in pkg_file or pkg_file in norm_path) and (function_name in pkg_func or pkg_func in function_name):
-                    return node_id
-        return None
+            # Exact component-level path match (e.g. a/b.py matches /workspace/repo/a/b.py, never xa/b.py)
+            if frame_parts == pkg_parts:
+                path_matches = True
+            elif len(frame_parts) > len(pkg_parts) and frame_parts[-len(pkg_parts) :] == pkg_parts:
+                path_matches = True
+            elif len(pkg_parts) > len(frame_parts) and pkg_parts[-len(frame_parts) :] == frame_parts:
+                path_matches = True
+            else:
+                path_matches = False
+
+            if not path_matches:
+                continue
+
+            pkg_qname = props.get("qualified_name", "") or attrs.get("label", "")
+            pkg_leaf = pkg_qname.rsplit(".", 1)[-1] if pkg_qname else ""
+            if pkg_qname == function_name:
+                return node_id
+            if pkg_leaf == function_name and best_match is None:
+                best_match = node_id
+
+        return best_match

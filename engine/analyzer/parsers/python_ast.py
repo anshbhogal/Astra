@@ -175,7 +175,10 @@ class FunctionVisitor(ast.NodeVisitor):
                     if isinstance(call_node.func, ast.Name):
                         calls.append(call_node.func.id)
                     elif isinstance(call_node.func, ast.Attribute):
-                        calls.append(call_node.func.attr)
+                        if isinstance(call_node.func.value, ast.Name):
+                            calls.append(f"{call_node.func.value.id}.{call_node.func.attr}")
+                        else:
+                            calls.append(call_node.func.attr)
                 except Exception:
                     pass
                 self.generic_visit(call_node)

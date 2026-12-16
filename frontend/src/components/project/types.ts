@@ -129,7 +129,10 @@ export interface UnitTestRunResult {
   failed_tests: number;
   skipped_tests: number;
   duration_ms: number;
-  coverage_percent: number;
+  pass_rate: number;
+  line_coverage_percent: number | null;
+  skipped_generation_count?: number;
+  skipped_generation_reasons?: Array<{ function: string; reason: string }>;
   test_outcomes: UnitTestOutcome[];
   raw_stdout: string;
   exit_code: number;

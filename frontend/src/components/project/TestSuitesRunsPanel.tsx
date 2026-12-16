@@ -156,7 +156,7 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
           </div>
 
           {/* Stat Counters */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
             <div className="p-3 rounded-xl bg-field border border-border-card text-center">
               <span className="text-[10px] font-semibold uppercase text-muted block">Total Tests</span>
               <span className="text-lg font-bold text-primary font-mono block mt-0.5">
@@ -184,13 +184,36 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
             <div className="p-3 rounded-xl bg-field border border-border-card text-center">
               <span className="text-[10px] font-semibold uppercase text-muted block">Pass Rate</span>
               <span className="text-lg font-bold text-primary font-mono block mt-0.5">
-                {unitTestResult.total_tests > 0
-                  ? Math.round((unitTestResult.passed_tests / unitTestResult.total_tests) * 100)
-                  : 0}
-                %
+                {(typeof unitTestResult.pass_rate === 'number'
+                  ? unitTestResult.pass_rate
+                  : unitTestResult.total_tests > 0
+                  ? (unitTestResult.passed_tests / unitTestResult.total_tests) * 100
+                  : 0
+                ).toFixed(1)}%
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-field border border-border-card text-center">
+              <span className="text-[10px] font-semibold uppercase text-muted block">Line Coverage</span>
+              <span className="text-lg font-bold text-primary font-mono block mt-0.5">
+                {unitTestResult.line_coverage_percent !== null && unitTestResult.line_coverage_percent !== undefined
+                  ? `${unitTestResult.line_coverage_percent.toFixed(1)}%`
+                  : '—'}
               </span>
             </div>
           </div>
+
+          {unitTestResult.skipped_generation_count != null && unitTestResult.skipped_generation_count > 0 && (
+            <div className="text-[11px] text-muted bg-field border border-border-card rounded-xl px-3 py-2">
+              <span className="font-semibold text-secondary">
+                {unitTestResult.skipped_generation_count} function(s) skipped during synthesis
+              </span>
+              {unitTestResult.skipped_generation_reasons && unitTestResult.skipped_generation_reasons.length > 0 && (
+                <span>
+                  {' '}— {unitTestResult.skipped_generation_reasons.slice(0, 3).map((r) => `${r.function} (${r.reason})`).join('; ')}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Individual Test Cases List */}
           {unitTestResult.test_outcomes && unitTestResult.test_outcomes.length > 0 && (

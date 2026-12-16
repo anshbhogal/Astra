@@ -56,8 +56,12 @@ class KnowledgeGraphEdge(BaseModel):
 
 
 class KnowledgeGraphResponse(BaseModel):
+    graph_schema_version: str = "1.0"
     nodes: List[KnowledgeGraphNode]
     edges: List[KnowledgeGraphEdge]
+    stats: Optional[Dict[str, Any]] = None
+
+    model_config = {"extra": "allow"}
 
 
 class AnalysisResponse(BaseModel):
@@ -113,7 +117,10 @@ class UnitTestRunResponse(BaseModel):
     failed_tests: int
     skipped_tests: int
     duration_ms: float
-    coverage_percent: float
+    pass_rate: float = 0.0
+    line_coverage_percent: Optional[float] = None
+    skipped_generation_count: int = 0
+    skipped_generation_reasons: List[Dict[str, str]] = Field(default_factory=list)
     test_outcomes: List[Dict[str, Any]] = Field(default_factory=list)
     raw_stdout: str
     exit_code: int

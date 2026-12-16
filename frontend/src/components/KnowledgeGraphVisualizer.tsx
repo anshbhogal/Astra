@@ -50,7 +50,12 @@ export interface GraphEdgeData {
 }
 
 interface KnowledgeGraphVisualizerProps {
-  graph: { nodes: GraphNodeData[]; edges: GraphEdgeData[] };
+  graph: {
+    graph_schema_version?: string;
+    nodes: GraphNodeData[];
+    edges: GraphEdgeData[];
+    stats?: { ambiguous_calls?: number; [key: string]: unknown };
+  };
   projectName?: string;
   onSelectNode?: (nodeId: string) => void;
 }
@@ -132,19 +137,65 @@ const FILTERS: { type: FilterableType; label: string }[] = [
 const relOf = (e: GraphEdgeData) => (e.relationship || e.type || '').toUpperCase();
 const folderOf = (label: string) => (label.includes('/') ? label.slice(0, label.lastIndexOf('/')) : 'root');
 
-/** Which module owns each function/endpoint (via DEFINES edges, falling back to "kind:path:name" ids). */
+/** Which module owns each function/endpoint (supports both legacy v1 absolute IDs and v2 relative IDs). */
 function mapSymbolsToModules(nodes: GraphNodeData[], edges: GraphEdgeData[]) {
-  const moduleIds = new Set(nodes.filter((n) => n.type === 'MODULE').map((n) => n.id));
+  const moduleNodes = nodes.filter((n) => n.type === 'MODULE');
+  const moduleIds = new Set(moduleNodes.map((n) => n.id));
+  const labelToModuleId = new Map<string, string>();
+  for (const m of moduleNodes) {
+    const cleanLabel = (m.label || m.id.replace(/^module:/, '')).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (cleanLabel) labelToModuleId.set(cleanLabel, m.id);
+    if (typeof m.properties?.file_path === 'string') {
+      const cleanFp = m.properties.file_path.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (cleanFp) labelToModuleId.set(cleanFp, m.id);
+    }
+  }
+
   const map = new Map<string, string>();
   for (const e of edges) {
     if (relOf(e) === 'DEFINES' && moduleIds.has(e.source)) map.set(e.target, e.source);
   }
   for (const n of nodes) {
     if (n.type === 'MODULE' || map.has(n.id)) continue;
-    const parts = n.id.split(':');
-    if (parts.length >= 3) {
-      const modId = `module:${parts[1].replace(/\\/g, '/')}`;
-      if (moduleIds.has(modId)) map.set(n.id, modId);
+    // 1. Prefer explicit properties.file_path (v2 canonical relative path or v1 suffix match)
+    const propPath = typeof n.properties?.file_path === 'string'
+      ? n.properties.file_path.replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (propPath) {
+      const direct = `module:${propPath}`;
+      if (moduleIds.has(direct)) {
+        map.set(n.id, direct);
+        continue;
+      }
+      if (labelToModuleId.has(propPath)) {
+        map.set(n.id, labelToModuleId.get(propPath)!);
+        continue;
+      }
+      for (const [modRel, modId] of labelToModuleId.entries()) {
+        if (propPath === modRel || propPath.endsWith(`/${modRel}`)) {
+          map.set(n.id, modId);
+          break;
+        }
+      }
+      if (map.has(n.id)) continue;
+    }
+
+    // 2. Fallback to ID parsing for both v2 ("func:rel/path.py:fn") and legacy v1 ("func:C:/.../rel/path.py:fn")
+    const firstColon = n.id.indexOf(':');
+    const lastColon = n.id.lastIndexOf(':');
+    if (firstColon !== -1 && lastColon > firstColon) {
+      const rawPath = n.id.slice(firstColon + 1, lastColon).replace(/\\/g, '/').replace(/^\/+/, '');
+      const modId = `module:${rawPath}`;
+      if (moduleIds.has(modId)) {
+        map.set(n.id, modId);
+        continue;
+      }
+      for (const [modRel, mId] of labelToModuleId.entries()) {
+        if (rawPath === modRel || rawPath.endsWith(`/${modRel}`)) {
+          map.set(n.id, mId);
+          break;
+        }
+      }
     }
   }
   return map;

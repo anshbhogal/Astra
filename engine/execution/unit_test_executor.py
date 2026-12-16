@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -39,14 +39,13 @@ class UnitTestExecutionResult:
     failed_tests: int
     skipped_tests: int
     duration_ms: float
-    coverage_percent: float
+    pass_rate: float
+    line_coverage_percent: Optional[float]
     test_outcomes: List[Dict[str, Any]]
     raw_stdout: str
     exit_code: int
-
-    @property
-    def pass_rate(self) -> float:
-        return (self.passed_tests / max(1, self.total_tests))
+    skipped_generation_count: int = 0
+    skipped_generation_reasons: List[Dict[str, str]] = field(default_factory=list)
 
     @property
     def test_results(self) -> List[TestCaseResult]:
@@ -81,12 +80,13 @@ class UnitTestExecutor:
         conftest_path = tests_dir / "conftest.py"
         conftest_path.write_text(MockSynthesizer.generate_conftest_content(), encoding="utf-8")
 
-        # 2. Write synthesized unit tests
-        suite_code = UnitTestSynthesizer.synthesize_suite_for_contracts(
+        # 2. Write synthesized unit tests (using /workspace inside sandbox container)
+        synth_report = UnitTestSynthesizer.synthesize_suite_with_report(
             contracts=contracts,
             module_name=root_path.name,
-            repo_root=str(root_path)
+            repo_root="/workspace" if (Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).is_dir() and root_path.is_relative_to(Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).resolve())) else str(root_path),
         )
+        suite_code = synth_report.code
         test_file = tests_dir / "test_unit_astra.py"
         test_file.write_text(suite_code, encoding="utf-8")
 
@@ -116,17 +116,34 @@ class UnitTestExecutor:
             junit_out_dir = Path(temp_fallback_dir)
 
         junit_xml_host = junit_out_dir / "unit_report.xml"
+        cov_json_host = junit_out_dir / "coverage.json"
         sandbox_client = SandboxClient()
 
+        _cov_wrapper = (
+            "import importlib.util, subprocess, sys; "
+            "test_target, junit_out, cache_dir, cov_src, cov_json = sys.argv[1:6]; "
+            "has_cov = importlib.util.find_spec('coverage') is not None; "
+            "cmd = ([sys.executable, '-m', 'coverage', 'run', '--data-file=/tmp/.coverage', "
+            f"'--source=' + cov_src, '--omit=*/tests/*,*/test_*', '-m', 'pytest', test_target, "
+            "'--junitxml=' + junit_out, '-o', 'cache_dir=' + cache_dir, '-v', '--tb=long'] "
+            "if has_cov else [sys.executable, '-m', 'pytest', test_target, '--junitxml=' + junit_out, "
+            "'-o', 'cache_dir=' + cache_dir, '-v', '--tb=long']); "
+            "r = subprocess.run(cmd); "
+            "(subprocess.run([sys.executable, '-m', 'coverage', 'json', '--data-file=/tmp/.coverage', "
+            "'-o', cov_json], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if has_cov else None); "
+            "sys.exit(r.returncode)"
+        )
+
         try:
-            # 3. Execute Pytest inside isolated Sandbox Runner using stdlib JUnit XML output
+            # 3. Execute Pytest inside isolated Sandbox Runner using stdlib JUnit XML + coverage JSON output
             if in_runner_scratch:
                 cmd = [
-                    "python", "-m", "pytest",
+                    "python", "-c", _cov_wrapper,
                     rel_test_file,
-                    "--junitxml=/junit_out/unit_report.xml",
-                    "-o", "cache_dir=/tmp/pytest_cache",
-                    "-v", "--tb=long",
+                    "/junit_out/unit_report.xml",
+                    "/tmp/pytest_cache",
+                    "/workspace",
+                    "/junit_out/coverage.json",
                 ]
                 env = {
                     "PYTHONPATH": "/workspace",
@@ -135,11 +152,12 @@ class UnitTestExecutor:
                 output_arg: Optional[str] = str(junit_out_dir)
             else:
                 cmd = [
-                    "python", "-m", "pytest",
+                    "python", "-c", _cov_wrapper,
                     str(test_file),
-                    f"--junitxml={junit_xml_host}",
-                    "-o", f"cache_dir={junit_out_dir / 'pytest_cache'}",
-                    "-v", "--tb=long",
+                    str(junit_xml_host),
+                    str(junit_out_dir / "pytest_cache"),
+                    str(root_path),
+                    str(cov_json_host),
                 ]
                 env = {
                     "PYTHONPATH": f"{root_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
@@ -169,6 +187,7 @@ class UnitTestExecutor:
             failed = 0
             skipped = 0
             outcomes: List[Dict[str, Any]] = []
+            line_coverage_percent: Optional[float] = None
 
             if junit_xml_host.exists() and junit_xml_host.stat().st_size > 0:
                 try:
@@ -223,10 +242,20 @@ class UnitTestExecutor:
                 except Exception:
                     pass
 
+            if cov_json_host.exists() and cov_json_host.stat().st_size > 0:
+                try:
+                    cov_data = json.loads(cov_json_host.read_text(encoding="utf-8"))
+                    totals = cov_data.get("totals") or {}
+                    num_stmts = int(totals.get("num_statements", 0) or 0)
+                    if num_stmts > 0 and totals.get("percent_covered") is not None:
+                        line_coverage_percent = round(float(totals["percent_covered"]), 1)
+                except Exception:
+                    line_coverage_percent = None
+
             if total == 0:
                 total = passed + failed
 
-            pass_rate = (passed / max(1, total)) * 100.0
+            pass_rate = round((passed / total) * 100.0, 1) if total > 0 else 0.0
         finally:
             def _rm_onerror(_fn, p, _exc):
                 try:
@@ -248,8 +277,11 @@ class UnitTestExecutor:
             failed_tests=failed,
             skipped_tests=skipped,
             duration_ms=duration_ms,
-            coverage_percent=pass_rate,
+            pass_rate=pass_rate,
+            line_coverage_percent=line_coverage_percent,
             test_outcomes=outcomes,
             raw_stdout=raw_stdout,
-            exit_code=exit_code
+            exit_code=exit_code,
+            skipped_generation_count=synth_report.skipped_count,
+            skipped_generation_reasons=synth_report.skipped_reasons,
         )

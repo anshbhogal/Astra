@@ -51,6 +51,10 @@ class FunctionContract:
     purity_estimate: float = 1.0
     cyclomatic_complexity: int = 1
     is_async: bool = False
+    decorators: list[str] = field(default_factory=list)
+    is_method: bool = False
+    is_staticmethod: bool = False
+    is_classmethod: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +79,10 @@ class FunctionContract:
             "purity_estimate": self.purity_estimate,
             "cyclomatic_complexity": self.cyclomatic_complexity,
             "is_async": self.is_async,
+            "decorators": self.decorators,
+            "is_method": self.is_method,
+            "is_staticmethod": self.is_staticmethod,
+            "is_classmethod": self.is_classmethod,
         }
 
 
@@ -128,19 +136,23 @@ class FunctionASTVisitor(ast.NodeVisitor):
             node_source = ast.unparse(node)
         src_hash = hashlib.sha256(node_source.encode("utf-8")).hexdigest()[:16]
 
+        decorators: list[str] = []
         is_staticmethod = False
+        is_classmethod = False
         for dec in node.decorator_list:
             try:
                 dec_str = ast.unparse(dec)
+                decorators.append(dec_str)
                 if dec_str == "staticmethod" or dec_str.endswith(".staticmethod"):
                     is_staticmethod = True
-                    break
+                elif dec_str == "classmethod" or dec_str.endswith(".classmethod"):
+                    is_classmethod = True
             except Exception:
                 pass
 
         raw_params = extract_python_parameters(
             node.args,
-            is_method=is_method,
+            is_method=is_method and not is_staticmethod,
             is_staticmethod=is_staticmethod,
         )
         parameters: list[ParameterSchema] = [
@@ -184,6 +196,10 @@ class FunctionASTVisitor(ast.NodeVisitor):
             purity_estimate=purity,
             cyclomatic_complexity=complexity,
             is_async=is_async,
+            decorators=decorators,
+            is_method=is_method,
+            is_staticmethod=is_staticmethod,
+            is_classmethod=is_classmethod,
         ))
 
         prev_direct = self._in_direct_class_scope

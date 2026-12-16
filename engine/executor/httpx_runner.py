@@ -1,5 +1,6 @@
+import re
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import httpx
 from typing import Dict, Any, Optional
 from engine.models.test_spec import TestSpecification, TestOutcome
@@ -14,10 +15,32 @@ class HTTPXTestRunner:
 
     @classmethod
     async def run_spec(cls, spec: TestSpecification, config: TargetEnvironmentConfig, custom_client: Optional[httpx.AsyncClient] = None) -> Dict[str, Any]:
-        # Substitute path parameters in endpoint path
+        # Substitute path parameters across FastAPI/OpenAPI ({x}, {x:type}), Flask (<type:x>, <x>), and Express (:x) syntaxes
         target_path = spec.path
         for k, v in spec.path_params.items():
-            target_path = target_path.replace(f"{{{k}}}", str(v))
+            # Preserve slashes only if converter explicitly includes ':path' (e.g. {file_path:path} or <path:file_path>)
+            has_path_converter = bool(
+                re.search(rf"\{{{re.escape(k)}:path\}}|<path:{re.escape(k)}>", target_path)
+            )
+            encoded_val = quote(str(v), safe="/" if has_path_converter else "")
+            target_path = re.sub(rf"\{{{re.escape(k)}(?::[a-zA-Z0-9_]+)?\}}", encoded_val, target_path)
+            target_path = re.sub(rf"<(?:[a-zA-Z0-9_]+:)?{re.escape(k)}>", encoded_val, target_path)
+            target_path = re.sub(rf"(?<=/)[:]{re.escape(k)}(?=/|$)", encoded_val, target_path)
+
+        unresolved = re.findall(r"\{[^{}]+\}|<[^<>]+>|(?<=/)[:][A-Za-z_][A-Za-z0-9_]*", target_path)
+        if unresolved:
+            return {
+                "outcome": TestOutcome.ERROR.value,
+                "status_code": None,
+                "request_data": cls._build_redacted_request_telemetry(
+                    f"{config.base_url.rstrip('/')}{target_path}", spec
+                ),
+                "response_data": None,
+                "response_body_truncated": False,
+                "execution_time_ms": 0.0,
+                "assertion_failures": [],
+                "error_message": f"Unresolved path template placeholders: {', '.join(unresolved)}",
+            }
 
         url = f"{config.base_url.rstrip('/')}{target_path}"
 

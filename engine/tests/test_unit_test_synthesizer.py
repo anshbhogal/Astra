@@ -86,7 +86,7 @@ def test_generator_synthesizes_type_grounded_oracles():
 
 
 def test_generator_supports_async_functions():
-    """Async functions must be generated with pytest.mark.asyncio and await."""
+    """Async functions default to asyncio.run() (sandbox_runner has no pytest-asyncio), or @pytest.mark.asyncio when enabled."""
     async_contract = FunctionContract(
         function_id="fn_async_fetch",
         qualified_name="client.fetch_data",
@@ -98,14 +98,22 @@ def test_generator_supports_async_functions():
         is_async=True,
     )
 
-    code = UnitTestSynthesizer.synthesize_suite_for_contracts(
+    code_default = UnitTestSynthesizer.synthesize_suite_for_contracts(
         contracts=[async_contract],
         module_name="my_app",
         repo_root="/workspace/repo"
     )
+    assert "asyncio.run(" in code_default
+    assert "@pytest.mark.asyncio" not in code_default
 
-    assert "@pytest.mark.asyncio" in code
-    assert "await fetch_data(" in code
+    code_plugin = UnitTestSynthesizer.synthesize_suite_for_contracts(
+        contracts=[async_contract],
+        module_name="my_app",
+        repo_root="/workspace/repo",
+        has_pytest_asyncio=True,
+    )
+    assert "@pytest.mark.asyncio" in code_plugin
+    assert "await fetch_data(" in code_plugin
 
 
 def test_generator_has_no_hardcoded_lecture_rag_references():

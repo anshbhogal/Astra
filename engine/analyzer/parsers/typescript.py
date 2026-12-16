@@ -152,6 +152,61 @@ class TypeScriptParser(JSBaseParser):
         return -1
 
     @classmethod
+    def _extract_balanced_return_type(cls, rest: str) -> str:
+        """Scan return type annotation respecting nested <>, (), [], {}, and string literals."""
+        s = rest.strip()
+        if not s.startswith(":"):
+            return "any"
+        s = s[1:].strip()
+        angle = paren = bracket = brace = 0
+        in_quote: Optional[str] = None
+        escaped = False
+        end_idx = len(s)
+        for idx, ch in enumerate(s):
+            if escaped:
+                escaped = False
+                continue
+            if in_quote is not None:
+                if ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"', "`"):
+                in_quote = ch
+                continue
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                # Do not treat arrow '=>' as closing angle bracket
+                if idx > 0 and s[idx - 1] == "=":
+                    if angle == 0 and paren == 0 and bracket == 0 and brace == 0:
+                        end_idx = idx - 1
+                        break
+                elif angle > 0:
+                    angle -= 1
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                if angle == 0 and paren == 0 and bracket == 0 and brace == 0:
+                    end_idx = idx
+                    break
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == ";" and angle == 0 and paren == 0 and bracket == 0 and brace == 0:
+                end_idx = idx
+                break
+        extracted = s[:end_idx].strip()
+        return extracted or "any"
+
+    @classmethod
     def _extract_top_level_fn(cls, line: str) -> Optional[Tuple[str, str, str, bool]]:
         head_match = re.match(
             r"^(?:export\s+)?(?:default\s+)?(async\s+)?function(?:\s+([a-zA-Z0-9_$]+))?\s*\(",
@@ -168,9 +223,7 @@ class TypeScriptParser(JSBaseParser):
             return None
         raw_params = line[open_idx + 1 : close_idx].strip()
         rest = line[close_idx + 1 :].strip()
-        ret_type = "any"
-        if rest.startswith(":"):
-            ret_type = re.split(r"[{;]", rest[1:].strip())[0].strip() or "any"
+        ret_type = cls._extract_balanced_return_type(rest)
         return fn_name, raw_params, ret_type, is_async
 
     @classmethod
@@ -193,10 +246,7 @@ class TypeScriptParser(JSBaseParser):
 
         raw_params = line[open_idx + 1 : close_idx].strip()
         rest = line[close_idx + 1 :].strip()
-        ret_type = "any"
-        if rest.startswith(":"):
-            rest_after_colon = rest[1:].strip()
-            ret_type = re.split(r"[{;]", rest_after_colon)[0].strip() or "any"
+        ret_type = cls._extract_balanced_return_type(rest)
 
         return fn_name, raw_params, ret_type, is_async
 

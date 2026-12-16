@@ -1,7 +1,9 @@
+import ast
 import logging
+import posixpath
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from engine.analyzer.models.endpoint import APIEndpoint, APIParameter
 from engine.analyzer.models.function import FunctionInfo
@@ -57,25 +59,276 @@ class EndpointExtractor:
         self.skipped_unparseable_controllers: int = 0
 
     @staticmethod
-    def _build_trusted_router_map(source_files: Optional[List[Any]]) -> Dict[str, Set[str]]:
+    def _build_router_resolution(
+        source_files: Optional[List[Any]],
+    ) -> Tuple[Dict[str, Set[str]], Dict[Tuple[str, str], Tuple[str, bool]]]:
         trusted_map: Dict[str, Set[str]] = {}
+        prefix_map: Dict[Tuple[str, str], Tuple[str, bool]] = {}
         if not source_files:
-            return trusted_map
+            return trusted_map, prefix_map
+
+        canon_contents: Dict[str, str] = {}
+        canon_aliases: Dict[str, List[str]] = {}
+        py_module_to_canon: Dict[str, str] = {}
+        rel_to_canon: Dict[str, str] = {}
 
         for sf in source_files:
             raw_path = getattr(sf, "path", "")
-            rel_path = getattr(sf, "relative_path", "")
+            rel_path = getattr(sf, "relative_path", "") or raw_path
             content = safe_read_text(raw_path, max_bytes=MAX_ROUTE_SCAN_BYTES, strip_bom=True)
             if content is None:
                 continue
+            rel_norm = rel_path.replace("\\", "/").lstrip("./")
+            canon_contents[rel_norm] = content
+            aliases = [normalize_path_key(k) for k in (raw_path, rel_path) if k]
+            canon_aliases[rel_norm] = aliases
+            rel_to_canon[rel_norm] = rel_norm
 
             detected: Set[str] = set(PYTHON_ROUTER_ASSIGN_REGEX.findall(content))
             detected.update(NODE_ROUTER_ASSIGN_REGEX.findall(content))
+            for k in aliases:
+                trusted_map[k] = detected | set(DEFAULT_TRUSTED_ROUTERS)
 
-            for key_src in (raw_path, rel_path):
-                if key_src:
-                    trusted_map[normalize_path_key(key_src)] = detected | set(DEFAULT_TRUSTED_ROUTERS)
+            if rel_norm.endswith(".py"):
+                mod = rel_norm[:-3].replace("/", ".")
+                if mod.endswith(".__init__"):
+                    mod = mod[: -len(".__init__")]
+                if mod:
+                    py_module_to_canon[mod] = rel_norm
 
+        own_prefix: Dict[Tuple[str, str], str] = {}
+        unresolved_nodes: Set[Tuple[str, str]] = set()
+        mount_parents: Dict[Tuple[str, str], List[Tuple[Tuple[str, str], str, bool]]] = {}
+
+        py_imports: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
+        for rel_norm, content in canon_contents.items():
+            if not rel_norm.endswith(".py"):
+                continue
+            try:
+                tree = ast.parse(content)
+            except Exception:
+                continue
+
+            imports_here: Dict[str, Tuple[str, Optional[str]]] = {}
+            pkg_parts = rel_norm.split("/")[:-1]
+            for stmt in ast.walk(tree):
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        if alias.name in py_module_to_canon:
+                            imports_here[alias.asname or alias.name.split(".")[0]] = (
+                                py_module_to_canon[alias.name],
+                                None,
+                            )
+                elif isinstance(stmt, ast.ImportFrom):
+                    mod_name = stmt.module or ""
+                    if stmt.level and stmt.level > 0:
+                        up = stmt.level - 1
+                        base_parts = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
+                        full_mod = ".".join(base_parts + ([mod_name] if mod_name else []))
+                    else:
+                        full_mod = mod_name
+                    target_canon = py_module_to_canon.get(full_mod)
+                    for alias in stmt.names:
+                        local_name = alias.asname or alias.name
+                        if target_canon:
+                            imports_here[local_name] = (target_canon, alias.name)
+                        elif full_mod:
+                            sub_mod = f"{full_mod}.{alias.name}"
+                            if sub_mod in py_module_to_canon:
+                                imports_here[local_name] = (py_module_to_canon[sub_mod], None)
+            py_imports[rel_norm] = imports_here
+
+        def _const_str(expr: Optional[ast.AST]) -> Tuple[Optional[str], bool]:
+            if expr is None:
+                return "", False
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return expr.value, False
+            return None, True
+
+        def _extract_kw(call: ast.Call, name: str) -> Optional[ast.AST]:
+            for kw in call.keywords:
+                if kw.arg == name:
+                    return kw.value
+            return None
+
+        def _resolve_py_ref(rel_norm: str, expr: ast.AST) -> Optional[Tuple[str, str]]:
+            if isinstance(expr, ast.Name):
+                imp = py_imports.get(rel_norm, {}).get(expr.id)
+                if imp and imp[1]:
+                    return (imp[0], imp[1])
+                return (rel_norm, expr.id)
+            if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+                imp = py_imports.get(rel_norm, {}).get(expr.value.id)
+                if imp and imp[1] is None:
+                    return (imp[0], expr.attr)
+            return None
+
+        for rel_norm, content in canon_contents.items():
+            if not rel_norm.endswith(".py"):
+                continue
+            try:
+                tree = ast.parse(content)
+            except Exception:
+                continue
+
+            for stmt in ast.walk(tree):
+                assign_target: Optional[str] = None
+                assign_val: Optional[ast.AST] = None
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    assign_target, assign_val = stmt.targets[0].id, stmt.value
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    assign_target, assign_val = stmt.target.id, stmt.value
+
+                if assign_target and isinstance(assign_val, ast.Call):
+                    cal_name = (
+                        assign_val.func.id
+                        if isinstance(assign_val.func, ast.Name)
+                        else (assign_val.func.attr if isinstance(assign_val.func, ast.Attribute) else "")
+                    )
+                    if cal_name == "APIRouter":
+                        kw_expr = _extract_kw(assign_val, "prefix")
+                        pval, unres = _const_str(kw_expr)
+                        if unres:
+                            unresolved_nodes.add((rel_norm, assign_target))
+                        elif pval:
+                            own_prefix[(rel_norm, assign_target)] = pval
+                    elif cal_name == "Blueprint":
+                        kw_expr = _extract_kw(assign_val, "url_prefix")
+                        if kw_expr is None and len(assign_val.args) >= 3:
+                            kw_expr = assign_val.args[2]
+                        pval, unres = _const_str(kw_expr)
+                        if unres:
+                            unresolved_nodes.add((rel_norm, assign_target))
+                        elif pval:
+                            own_prefix[(rel_norm, assign_target)] = pval
+
+                if isinstance(stmt, ast.Call) and isinstance(stmt.func, ast.Attribute):
+                    if stmt.func.attr in ("include_router", "register_blueprint") and stmt.args:
+                        parent_var = stmt.func.value.id if isinstance(stmt.func.value, ast.Name) else None
+                        child_ref = _resolve_py_ref(rel_norm, stmt.args[0])
+                        if parent_var and child_ref:
+                            kw_name = "prefix" if stmt.func.attr == "include_router" else "url_prefix"
+                            m_expr = _extract_kw(stmt, kw_name)
+                            mp_val, mp_unres = _const_str(m_expr)
+                            mount_parents.setdefault(child_ref, []).append(
+                                ((rel_norm, parent_var), mp_val or "", mp_unres)
+                            )
+
+        js_exts = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+        js_imports: Dict[str, Dict[str, str]] = {}
+        js_exports: Dict[str, str] = {}
+        for rel_norm, content in canon_contents.items():
+            if not rel_norm.lower().endswith(js_exts):
+                continue
+            base_dir = posixpath.dirname(rel_norm)
+
+            def _resolve_js_mod(spec: str) -> Optional[str]:
+                if not spec.startswith("."):
+                    return None
+                joined = posixpath.normpath(posixpath.join(base_dir, spec))
+                candidates = [joined] + [f"{joined}{ext}" for ext in js_exts] + [
+                    f"{joined}/index{ext}" for ext in js_exts
+                ]
+                for c in candidates:
+                    if c in rel_to_canon:
+                        return c
+                return None
+
+            imps: Dict[str, str] = {}
+            for m in re.finditer(
+                r"""(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)""",
+                content,
+            ):
+                resolved = _resolve_js_mod(m.group(2))
+                if resolved:
+                    imps[m.group(1)] = resolved
+            for m in re.finditer(
+                r"""import\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"]+)['"]""",
+                content,
+            ):
+                resolved = _resolve_js_mod(m.group(2))
+                if resolved:
+                    imps[m.group(1)] = resolved
+            js_imports[rel_norm] = imps
+
+            exp_m = re.search(r"""(?:module\.exports\s*=|export\s+default)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)""", content)
+            if exp_m:
+                js_exports[rel_norm] = exp_m.group(1)
+            else:
+                assigned = NODE_ROUTER_ASSIGN_REGEX.findall(content)
+                if assigned:
+                    js_exports[rel_norm] = assigned[0]
+
+        for rel_norm, content in canon_contents.items():
+            if not rel_norm.lower().endswith(js_exts):
+                continue
+            for m in re.finditer(
+                r"""\b([a-zA-Z_$][a-zA-Z0-9_$]*)\.use\(\s*([^,\n;]+?)\s*,\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\)""",
+                content,
+            ):
+                parent_var = m.group(1)
+                prefix_expr = m.group(2).strip()
+                target_var = m.group(3)
+                child_canon = js_imports.get(rel_norm, {}).get(target_var)
+                if child_canon and child_canon in js_exports:
+                    child_ref = (child_canon, js_exports[child_canon])
+                elif target_var in (trusted_map.get(canon_aliases[rel_norm][0], set()) if canon_aliases[rel_norm] else set()):
+                    child_ref = (rel_norm, target_var)
+                else:
+                    continue
+
+                str_m = re.fullmatch(r"""['"]([^'"]*)['"]""", prefix_expr)
+                if str_m:
+                    mount_parents.setdefault(child_ref, []).append(
+                        ((rel_norm, parent_var), str_m.group(1), False)
+                    )
+                else:
+                    mount_parents.setdefault(child_ref, []).append(
+                        ((rel_norm, parent_var), "", True)
+                    )
+
+        resolved_cache: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+
+        def _resolve_node(node: Tuple[str, str], visiting: Optional[Set[Tuple[str, str]]] = None) -> Tuple[str, bool]:
+            if node in resolved_cache:
+                return resolved_cache[node]
+            seen = set(visiting or ())
+            if node in seen:
+                return "", True
+            seen.add(node)
+
+            own = own_prefix.get(node, "")
+            is_unres = node in unresolved_nodes
+            parents = mount_parents.get(node)
+            if parents:
+                parent_node, m_prefix, m_unres = parents[0]
+                p_prefix, p_unres = _resolve_node(parent_node, seen)
+                composed = EndpointExtractor._join_route_paths(
+                    EndpointExtractor._join_route_paths(p_prefix, m_prefix), own
+                )
+                if composed == "/" and not (p_prefix or m_prefix or own):
+                    composed = ""
+                res = (composed, is_unres or m_unres or p_unres)
+            else:
+                res = (own, is_unres)
+
+            resolved_cache[node] = res
+            return res
+
+        all_nodes: Set[Tuple[str, str]] = (
+            set(own_prefix.keys()) | set(mount_parents.keys()) | set(unresolved_nodes)
+        )
+        for node in all_nodes:
+            canon_file, var_name = node
+            composed_prefix, is_unres = _resolve_node(node)
+            for alias_key in canon_aliases.get(canon_file, []):
+                prefix_map[(alias_key, var_name)] = (composed_prefix, is_unres)
+
+        return trusted_map, prefix_map
+
+    @staticmethod
+    def _build_trusted_router_map(source_files: Optional[List[Any]]) -> Dict[str, Set[str]]:
+        trusted_map, _ = EndpointExtractor._build_router_resolution(source_files)
         return trusted_map
 
     def extract_endpoints(
@@ -83,6 +336,7 @@ class EndpointExtractor:
         functions: List[FunctionInfo],
         framework: str = "PYTHON_FASTAPI",
         trusted_routers_by_file: Optional[Dict[str, Set[str]]] = None,
+        router_prefix_map: Optional[Dict[Tuple[str, str], Tuple[str, bool]]] = None,
     ) -> List[APIEndpoint]:
         discovered_endpoints: List[APIEndpoint] = []
 
@@ -123,6 +377,8 @@ class EndpointExtractor:
                     framework,
                     trusted_routers=trusted_routers,
                     controller_prefix=controller_prefix if has_controller_dec else None,
+                    file_key=file_key,
+                    router_prefix_map=router_prefix_map,
                 )
                 discovered_endpoints.extend(endpoints)
 
@@ -135,8 +391,13 @@ class EndpointExtractor:
         source_files: Optional[List[Any]] = None,
     ) -> List[APIEndpoint]:
         self.skipped_unparseable_controllers = 0
-        trusted_map = self._build_trusted_router_map(source_files)
-        endpoints = self.extract_endpoints(functions, framework, trusted_routers_by_file=trusted_map)
+        trusted_map, router_prefix_map = self._build_router_resolution(source_files)
+        endpoints = self.extract_endpoints(
+            functions,
+            framework,
+            trusted_routers_by_file=trusted_map,
+            router_prefix_map=router_prefix_map,
+        )
         if framework == "PYTHON_DJANGO" and source_files:
             endpoints.extend(self.extract_django_endpoints(source_files))
         return endpoints
@@ -201,6 +462,8 @@ class EndpointExtractor:
         framework: str,
         trusted_routers: Optional[Set[str]] = None,
         controller_prefix: Optional[str] = None,
+        file_key: str = "",
+        router_prefix_map: Optional[Dict[Tuple[str, str], Tuple[str, bool]]] = None,
     ) -> List[APIEndpoint]:
         endpoints: List[APIEndpoint] = []
         allowed_routers = trusted_routers if trusted_routers is not None else set(DEFAULT_TRUSTED_ROUTERS)
@@ -236,7 +499,12 @@ class EndpointExtractor:
                 return endpoints
 
             http_method = verb_match.group(2).upper()
-            route_path = verb_match.group(3) or "/"
+            raw_route_path = verb_match.group(3) or "/"
+            mount_prefix, prefix_unresolved = ("", False)
+            if router_prefix_map and file_key:
+                mount_prefix, prefix_unresolved = router_prefix_map.get((file_key, router_var), ("", False))
+            route_path = self._join_route_paths(mount_prefix, raw_route_path)
+
             is_node_file = func.file_path.lower().endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"))
             if framework.startswith("NODE_") or is_node_file:
                 target_fw = "NODE_EXPRESS"
@@ -246,6 +514,8 @@ class EndpointExtractor:
                 target_fw = "PYTHON_FASTAPI"
 
             params = self._normalize_parameters(func.parameters, route_path, target_framework=target_fw)
+            conf = 0.6 if prefix_unresolved else (0.98 if target_fw == "PYTHON_FASTAPI" else 0.95)
+            meta = {"prefix_unresolved": True} if prefix_unresolved else {}
             endpoints.append(
                 APIEndpoint(
                     method=http_method,
@@ -257,7 +527,8 @@ class EndpointExtractor:
                     file_path=func.file_path,
                     line_number=func.line_number,
                     framework=target_fw,
-                    confidence=0.98 if target_fw == "PYTHON_FASTAPI" else 0.95,
+                    confidence=conf,
+                    metadata=meta,
                 )
             )
             return endpoints
@@ -269,13 +540,20 @@ class EndpointExtractor:
             if router_var not in allowed_routers:
                 return endpoints
 
-            route_path = flask_match.group(2) or "/"
+            raw_route_path = flask_match.group(2) or "/"
+            mount_prefix, prefix_unresolved = ("", False)
+            if router_prefix_map and file_key:
+                mount_prefix, prefix_unresolved = router_prefix_map.get((file_key, router_var), ("", False))
+            route_path = self._join_route_paths(mount_prefix, raw_route_path)
+
             methods_raw = flask_match.group(3)
             methods = ["GET"]
             if methods_raw:
                 methods = [m.strip(" \"'") for m in methods_raw.split(",") if m.strip(" \"'")]
 
             params = self._normalize_parameters(func.parameters, route_path, target_framework="PYTHON_FLASK")
+            conf = 0.6 if prefix_unresolved else 0.95
+            meta = {"prefix_unresolved": True} if prefix_unresolved else {}
             for method in methods:
                 endpoints.append(
                     APIEndpoint(
@@ -288,7 +566,8 @@ class EndpointExtractor:
                         file_path=func.file_path,
                         line_number=func.line_number,
                         framework="PYTHON_FLASK",
-                        confidence=0.95,
+                        confidence=conf,
+                        metadata=meta,
                     )
                 )
             return endpoints
@@ -315,6 +594,8 @@ class EndpointExtractor:
         for p in raw_params:
             p_name = p["name"]
             if p.get("kind") in ("var_positional", "var_keyword") or p_name.startswith("*"):
+                continue
+            if target_framework == "NODE_EXPRESS" and p_name in {"req", "res", "next", "request", "response", "ctx"}:
                 continue
             p_type = p.get("type", "Any")
             required = p.get("required", True)

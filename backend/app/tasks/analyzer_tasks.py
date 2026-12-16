@@ -116,8 +116,16 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
                 analysis.progress_percent = 90
                 await db.commit()
 
-                # Insert DiscoveredEndpoints
+                # Insert DiscoveredEndpoints with repo-relative file_path
+                from engine.analyzer.path_utils import normalize_path_key
+                path_to_rel = {
+                    normalize_path_key(k): (sf.relative_path or "").replace("\\", "/").lstrip("./")
+                    for sf in source_files
+                    for k in (getattr(sf, "path", ""), getattr(sf, "relative_path", ""))
+                    if k
+                }
                 for ep in api_endpoints:
+                    rel_ep_path = path_to_rel.get(normalize_path_key(ep.file_path or ""), ep.file_path)
                     db_ep = DiscoveredEndpoint(
                         analysis_id=analysis.id,
                         method=ep.method,
@@ -128,7 +136,7 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
                         response_model=ep.response_model,
                         framework=ep.framework,
                         confidence=ep.confidence,
-                        file_path=ep.file_path,
+                        file_path=rel_ep_path,
                         line_number=ep.line_number
                     )
                     db.add(db_ep)
