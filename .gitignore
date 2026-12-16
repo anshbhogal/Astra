@@ -35,8 +35,13 @@ yarn-error.log*
 *.swp
 *.swo
 
-# Pytest / Coverage
+# Pytest / Lint / Type Caches
 .pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+**/.mypy_cache/
+.ruff_cache/
+**/.ruff_cache/
 .coverage
 htmlcov/
 
@@ -45,9 +50,11 @@ celerybeat-schedule
 celerybeat.pid
 
 # Workspace Scratch
-scratch/
+scratch/*
+!scratch/.gitkeep
 
 # Container Mountpoint Overlays in backend
+backend/benchmark_apps/
 backend/docker-compose.yml
 backend/engine/
 backend/ml/

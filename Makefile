@@ -23,11 +23,10 @@ logs:
 	docker compose logs -f
 
 test-backend:
-	cd backend && pytest -v
+	docker compose exec -e PYTHONPATH=/app backend pytest tests/ engine/tests/ -q
 
 migrate:
 	docker compose exec backend alembic upgrade head
 
 clean:
-	find . -type d -name "__pycache__" -exec rm -rf {} +
-	find . -type d -name ".pytest_cache" -exec rm -rf {} +
+	find . -type d \( -name "__pycache__" -o -name ".pytest_cache" -o -name ".mypy_cache" -o -name ".ruff_cache" \) -exec rm -rf {} +
