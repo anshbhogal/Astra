@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from enum import Enum
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from app.models.domain import TestRunStatus, TestOutcome, TestType
 
 
@@ -37,16 +37,23 @@ class TestRunCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     suite_id: uuid.UUID
-    target_base_url: Optional[str] = Field("https://example.com", description="Target application base URL")
-    environment_type: Optional[str] = Field(None, description="Disallowed override; server enforces EXTERNAL")
+    use_sandbox_server: bool = Field(False, description="Run against the project's managed sandbox mock server")
+    target_base_url: Optional[str] = Field(None, description="Target application base URL (EXTERNAL mode only)")
+    environment_type: Optional[str] = Field(None, description="Disallowed override; server enforces EXTERNAL unless use_sandbox_server=True")
     health_check_path: Optional[str] = Field("/health", description="Pre-flight liveness check endpoint")
 
     @field_validator("environment_type")
     @classmethod
     def _reject_environment_override(cls, v: Optional[str]) -> Optional[str]:
         if v is not None:
-            raise ValueError("environment_type is controlled by server configuration (EXTERNAL only).")
+            raise ValueError("environment_type is controlled by server configuration.")
         return None
+
+    @model_validator(mode="after")
+    def _validate_sandbox_target_policy(self) -> "TestRunCreateRequest":
+        if self.use_sandbox_server and self.target_base_url is not None:
+            raise ValueError("target_base_url cannot be specified when use_sandbox_server=True; the server uses the project's managed sandbox server.")
+        return self
 
 
 class TestResultResponse(BaseModel):

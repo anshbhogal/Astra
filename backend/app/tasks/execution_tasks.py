@@ -2,7 +2,7 @@ import time
 import uuid
 import asyncio
 from datetime import datetime, timezone
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from app.core.celery_app import celery_app
 from app.db.session import async_session_factory
@@ -24,11 +24,20 @@ def utc_now():
 from app.core.config import settings
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 
-async def execute_test_run_pipeline(test_run_id_str: str) -> None:
+from contextlib import asynccontextmanager
+
+async def execute_test_run_pipeline(
+    test_run_id_str: str,
+    session_factory: Optional[Any] = None,
+) -> None:
     test_run_id = uuid.UUID(test_run_id_str)
 
-    task_engine = create_async_engine(settings.DATABASE_URL, echo=False)
-    TaskSessionLocal = async_sessionmaker(bind=task_engine, class_=AsyncSession, expire_on_commit=False)
+    if session_factory is None:
+        task_engine = create_async_engine(settings.DATABASE_URL, echo=False)
+        TaskSessionLocal = async_sessionmaker(bind=task_engine, class_=AsyncSession, expire_on_commit=False)
+    else:
+        task_engine = None
+        TaskSessionLocal = session_factory
 
     try:
         async with TaskSessionLocal() as db:
@@ -197,7 +206,8 @@ async def execute_test_run_pipeline(test_run_id_str: str) -> None:
                 run.completed_at = utc_now()
                 await db.commit()
     finally:
-        await task_engine.dispose()
+        if task_engine is not None:
+            await task_engine.dispose()
 
 
 @celery_app.task(name="tasks.run_test_suite_execution_task")

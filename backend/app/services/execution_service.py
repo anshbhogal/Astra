@@ -106,11 +106,14 @@ async def trigger_test_run(
     db: AsyncSession,
     project_id: uuid.UUID,
     suite_id: uuid.UUID,
-    target_base_url: str,
+    target_base_url: Optional[str],
     health_check_path: str,
-    current_user: User
+    current_user: User,
+    use_sandbox_server: bool = False,
 ) -> TestRun:
+    from urllib.parse import urlparse
     from app.core.config import settings
+    from app.services.sandbox_server_service import SandboxServerService
 
     project = await get_project_by_id(db, project_id, current_user)
 
@@ -122,14 +125,47 @@ async def trigger_test_run(
             detail="Test Suite not found for this project."
         )
 
-    server_env_type = EnvironmentType(settings.TEST_RUN_ENVIRONMENT_TYPE)
-    env_config = TargetEnvironmentConfig(
-        base_url=target_base_url,
-        environment_type=server_env_type,
-        allowed_networks=list(settings.TEST_RUN_ALLOWED_NETWORKS),
-        health_check_path=health_check_path or "/health",
-        verify_ssl=(server_env_type == EnvironmentType.EXTERNAL),
-    )
+    if use_sandbox_server:
+        try:
+            sb_status = SandboxServerService.get_server_status(str(project.id))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Sandbox server status unavailable: {exc}",
+            ) from exc
+        if not isinstance(sb_status, dict) or sb_status.get("status") != "RUNNING":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project sandbox server is not running. Start the sandbox server first.",
+            )
+        sb_url = (sb_status.get("internal_url") or sb_status.get("base_url") or "").strip().rstrip("/")
+        parsed_sb = urlparse(sb_url)
+        sb_host = (parsed_sb.hostname or "").strip().lower()
+        sb_port = sb_status.get("port") or parsed_sb.port or (443 if parsed_sb.scheme == "https" else 80)
+        if not sb_host or not sb_port:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Project sandbox server returned an invalid target address.",
+            )
+        resolved_target_url = sb_url
+        env_config = TargetEnvironmentConfig(
+            base_url=resolved_target_url,
+            environment_type=EnvironmentType.LOCAL_SANDBOX,
+            allowed_networks=[f"{sb_host}:{int(sb_port)}"],
+            health_check_path=health_check_path or "/health",
+            verify_ssl=False,
+            metadata={"strict_allowlist_only": True, "use_sandbox_server": True},
+        )
+    else:
+        resolved_target_url = (target_base_url or "https://example.com").strip()
+        server_env_type = EnvironmentType(settings.TEST_RUN_ENVIRONMENT_TYPE)
+        env_config = TargetEnvironmentConfig(
+            base_url=resolved_target_url,
+            environment_type=server_env_type,
+            allowed_networks=list(settings.TEST_RUN_ALLOWED_NETWORKS),
+            health_check_path=health_check_path or "/health",
+            verify_ssl=(server_env_type == EnvironmentType.EXTERNAL),
+        )
 
     test_run = TestRun(
         project_id=project.id,
@@ -151,7 +187,7 @@ async def trigger_test_run(
         action="TEST_RUN_DISPATCHED",
         resource_type="TEST_RUN",
         resource_id=str(test_run.id),
-        details={"suite_id": str(suite.id), "target_url": target_base_url}
+        details={"suite_id": str(suite.id), "target_url": resolved_target_url, "use_sandbox_server": use_sandbox_server}
     )
     db.add(audit_entry)
     await db.commit()

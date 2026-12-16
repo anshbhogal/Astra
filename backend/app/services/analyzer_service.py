@@ -208,6 +208,63 @@ async def get_analysis_functions(
     return func_dicts
 
 
+def detect_unit_test_origin(
+    repo_dir: str,
+    nodeid: str,
+    generated_sha256: Optional[str] = None,
+    preexisting_user_paths: Optional[set] = None,
+) -> str:
+    """
+    Classify a unit test failure as GENERATED or USER with git provenance checks so a
+    user-committed file under tests/generated/ cannot spoof GENERATED origin.
+    """
+    import os as _os
+    from pathlib import Path as _Path
+
+    rel_file = (nodeid or "").split("::", 1)[0].replace("\\", "/").lstrip("./")
+    if not (rel_file.startswith("tests/generated/") or rel_file == "tests/generated/astra/test_unit_astra.py"):
+        return "USER"
+    if preexisting_user_paths and rel_file in preexisting_user_paths:
+        return "USER"
+
+    repo_p = _Path(repo_dir)
+    target_p = repo_p / rel_file
+    if generated_sha256 and target_p.is_file():
+        import hashlib as _hl
+        actual_sha = _hl.sha256(target_p.read_bytes()).hexdigest()
+        if actual_sha != generated_sha256:
+            return "USER"
+
+    dot_git = repo_p / ".git"
+    if dot_git.is_dir():
+        import subprocess as _sub
+        clean_env = {
+            "PATH": _os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "LANG": _os.environ.get("LANG", "C.UTF-8"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": _os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        res = _sub.run(
+            [
+                "git",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "protocol.ext.allow=never",
+                f"--git-dir={dot_git}",
+                f"--work-tree={repo_p}",
+                "log", "-n", "1", "--format=%ae", "--", rel_file,
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        author_email = (res.stdout or "").strip().lower() if res.returncode == 0 else ""
+        if author_email and author_email != "astra@local":
+            return "USER"
+    return "GENERATED"
+
+
 async def run_project_unit_tests(
     db: AsyncSession, project_id: uuid.UUID, current_user: User
 ) -> dict:
@@ -244,8 +301,18 @@ async def run_project_unit_tests(
         )
 
     analysis = await get_latest_project_analysis(db, project_id, current_user)
+    generated_file_sha: Optional[str] = None
+    preexisting_user_paths: set = set()
     try:
+        import hashlib as _hl
+        gen_rel = "tests/generated/astra/test_unit_astra.py"
+        if detect_unit_test_origin(str(repo_dir), f"{gen_rel}::check") == "USER":
+            if (Path(repo_dir) / gen_rel).exists():
+                preexisting_user_paths.add(gen_rel)
         exec_result = UnitTestExecutor.execute_for_repo(repo_dir, contracts)
+        gen_path = Path(repo_dir) / gen_rel
+        if gen_path.is_file():
+            generated_file_sha = _hl.sha256(gen_path.read_bytes()).hexdigest()
         # Commit generated unit tests inside scratch git repo so APR worktrees include the failing test nodeid
         repo_path_obj = Path(repo_dir)
         dot_git_dir = repo_path_obj / ".git"
@@ -374,12 +441,18 @@ async def run_project_unit_tests(
         for idx, t in enumerate(exec_result.test_outcomes):
             nodeid = t.get("nodeid") or f"test_unit_{idx}"
             fn_label = nodeid.split("::")[-1]
+            test_origin = detect_unit_test_origin(
+                str(repo_dir),
+                nodeid,
+                generated_sha256=generated_file_sha,
+                preexisting_user_paths=preexisting_user_paths,
+            )
             test_case = TestCase(
                 suite_id=suite.id,
                 name=fn_label,
                 test_type=TestType.HAPPY_PATH,
                 execution_order=idx + 1,
-                specification={"nodeid": nodeid, "duration": t.get("duration", 0.0)},
+                specification={"nodeid": nodeid, "duration": t.get("duration", 0.0), "test_origin": test_origin},
                 depends_on=[]
             )
             db.add(test_case)

@@ -173,6 +173,9 @@ def test_repo_cloner_normalizes_allowlisted_git_suffix_and_blocks_302_and_uses_p
         def kill(self):
             pass
 
+        def wait(self, timeout=None):
+            return 0
+
         def communicate(self):
             return b"", b""
 

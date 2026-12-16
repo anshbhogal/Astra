@@ -3,11 +3,14 @@
 import hmac
 import hashlib
 import secrets
-from typing import Any, Dict, Optional
+import time
+from collections import defaultdict
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request, status
+from slowapi.util import get_remote_address
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -84,6 +87,35 @@ def repository_matches_project(payload: Dict[str, Any], project: Project) -> boo
 
 
 WEBHOOK_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB hard cap prior to HMAC verification
+_FAILED_SIG_WINDOW_SECONDS = 60.0
+_FAILED_SIG_MAX_PER_IP = 10
+_FAILED_SIG_BUCKETS: Dict[str, List[float]] = defaultdict(list)
+
+
+def webhook_ip_project_rate_key(request: Request) -> str:
+    """Rate-limit webhook deliveries per (client_ip, project_id) pair."""
+    client_ip = get_remote_address(request) or "127.0.0.1"
+    pid = request.path_params.get("project_id") or "unknown"
+    return f"{client_ip}:{pid}"
+
+
+def _enforce_failed_sig_limit(client_ip: str, *, increment: bool = False) -> None:
+    from app.core.rate_limit import limiter
+
+    if not getattr(limiter, "enabled", True):
+        return
+    now = time.monotonic()
+    cutoff = now - _FAILED_SIG_WINDOW_SECONDS
+    recent = [ts for ts in _FAILED_SIG_BUCKETS.get(client_ip, []) if ts > cutoff]
+    if len(recent) >= _FAILED_SIG_MAX_PER_IP:
+        _FAILED_SIG_BUCKETS[client_ip] = recent
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed webhook signature attempts.",
+        )
+    if increment:
+        recent.append(now)
+    _FAILED_SIG_BUCKETS[client_ip] = recent
 
 
 async def read_bounded_webhook_body(
@@ -122,17 +154,21 @@ async def verify_project_webhook_request(
     raw_body: bytes,
     x_hub_signature_256: Optional[str],
     db: AsyncSession,
+    client_ip: str = "127.0.0.1",
 ) -> Project:
     """
     Look up non-deleted project and verify HMAC-SHA256 using that project's decrypted secret FIRST.
-    Always returns identical HTTP 401 for malformed project_id, unknown project, unconfigured secret, or bad signature.
+    Always computes an HMAC (using a dummy fallback key when unknown/unconfigured) and enforces a strict per-IP failed-signature cap.
     """
     import uuid as _uuid
+
+    _enforce_failed_sig_limit(client_ip, increment=False)
 
     auth_err = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid webhook signature.",
     )
+    parsed_project_id: Optional[_uuid.UUID] = None
     try:
         parsed_project_id = (
             project_id_str_or_uuid
@@ -140,24 +176,27 @@ async def verify_project_webhook_request(
             else _uuid.UUID(str(project_id_str_or_uuid).strip())
         )
     except (ValueError, AttributeError, TypeError):
-        HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, "unused_dummy_key")
-        raise auth_err
+        parsed_project_id = None
 
-    proj = (
-        await db.execute(
-            select(Project).where(
-                Project.id == parsed_project_id,
-                Project.is_deleted == False,
+    proj = None
+    if parsed_project_id is not None:
+        proj = (
+            await db.execute(
+                select(Project).where(
+                    Project.id == parsed_project_id,
+                    Project.is_deleted == False,
+                )
             )
-        )
-    ).scalar_one_or_none()
-    if proj is None:
-        # Constant-ish fallback HMAC verification to reduce timing differences
-        HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, "unused_dummy_key")
-        raise auth_err
+        ).scalar_one_or_none()
 
-    secret = decrypt_webhook_secret(proj.webhook_secret_encrypted)
-    if not secret or not HMACValidator.verify_github_signature(raw_body, x_hub_signature_256, secret):
+    secret = decrypt_webhook_secret(proj.webhook_secret_encrypted) if proj is not None else None
+    sig_ok = HMACValidator.verify_github_signature(
+        raw_body,
+        x_hub_signature_256,
+        secret if secret else "unused_dummy_key",
+    )
+    if proj is None or not secret or not sig_ok:
+        _enforce_failed_sig_limit(client_ip, increment=True)
         raise auth_err
 
     return proj

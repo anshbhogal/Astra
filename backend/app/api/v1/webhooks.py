@@ -14,7 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import webhook_crypto
 from app.core.config import settings
 from app.core.rate_limit import limiter
-from app.core.webhook_crypto import read_bounded_webhook_body, repository_matches_project
+from app.core.webhook_crypto import (
+    read_bounded_webhook_body,
+    repository_matches_project,
+    webhook_ip_project_rate_key,
+)
 from app.core.webhook_dedupe import is_webhook_body_seen, record_webhook_body
 from app.db.session import get_db
 from app.models.domain import Project, WebhookEventModel
@@ -70,6 +74,7 @@ async def _process_github_webhook_payload(
 
     body_sha = hashlib.sha256(raw_body).hexdigest()
     event_type = x_github_event or payload.get("action") or "unknown"
+    body_scope = f"github:{project.id}" if project is not None else "github:global"
 
     existing_delivery = (
         await db.execute(
@@ -86,17 +91,23 @@ async def _process_github_webhook_payload(
             "delivery_id": delivery_id,
         }
 
+    project_filter = (
+        WebhookEventModel.project_id == project.id
+        if project is not None
+        else WebhookEventModel.project_id.is_(None)
+    )
     existing_body = (
         await db.execute(
             select(WebhookEventModel)
             .where(
                 WebhookEventModel.provider == "GITHUB",
+                project_filter,
                 WebhookEventModel.body_sha256 == body_sha,
             )
             .limit(1)
         )
     ).scalar_one_or_none()
-    if existing_body or await is_webhook_body_seen("github", raw_body):
+    if existing_body or await is_webhook_body_seen(body_scope, raw_body):
         return {
             "status": "DUPLICATE_IGNORED",
             "message": "Duplicate webhook payload body has already been processed.",
@@ -149,7 +160,7 @@ async def _process_github_webhook_payload(
     except Exception:
         await db.rollback()
         raise
-    await record_webhook_body("github", raw_body)
+    await record_webhook_body(body_scope, raw_body)
 
     if not project:
         return {
@@ -179,7 +190,7 @@ async def _process_github_webhook_payload(
 
 
 @router.post("/webhooks/github/{project_id}", status_code=status.HTTP_202_ACCEPTED)
-@limiter.limit("60/minute", key_func=get_remote_address)
+@limiter.limit("600/minute", key_func=webhook_ip_project_rate_key)
 async def handle_project_github_webhook(
     project_id: str,
     request: Request,
@@ -190,7 +201,10 @@ async def handle_project_github_webhook(
 ):
     """Per-project GitHub webhook verifying body size cap and project-scoped Fernet secret before payload parsing."""
     raw_body = await read_bounded_webhook_body(request)
-    project = await webhook_crypto.verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
+    client_ip = get_remote_address(request) or "127.0.0.1"
+    project = await webhook_crypto.verify_project_webhook_request(
+        project_id, raw_body, x_hub_signature_256, db, client_ip=client_ip
+    )
     return await _process_github_webhook_payload(
         raw_body=raw_body,
         x_github_event=x_github_event,

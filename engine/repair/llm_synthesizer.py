@@ -131,14 +131,14 @@ class LLMSynthesizer:
         )
 
         safe_stmt = self._neutralize_untrusted(
-            self.redactor.sanitize_text(target_context.statement_snippet), nonce
+            self.redactor.sanitize_code(target_context.statement_snippet), nonce
         )
         safe_fn = self._neutralize_untrusted(
-            self.redactor.sanitize_text(target_context.enclosing_function_snippet), nonce
+            self.redactor.sanitize_code(target_context.enclosing_function_snippet), nonce
         )
-        safe_file = self._neutralize_untrusted(self.redactor.sanitize_text(target_context.file_path), nonce)
+        safe_file = self._neutralize_untrusted(self.redactor.sanitize_code(target_context.file_path), nonce)
         safe_fn_name = self._neutralize_untrusted(
-            self.redactor.sanitize_text(target_context.enclosing_function_name), nonce
+            self.redactor.sanitize_code(target_context.enclosing_function_name), nonce
         )
 
         system_prompt = (

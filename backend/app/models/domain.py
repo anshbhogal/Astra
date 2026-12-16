@@ -980,6 +980,7 @@ class WebhookEventModel(Base):
 
     __table_args__ = (
         UniqueConstraint("provider", "delivery_id", name="uq_provider_delivery_id"),
+        Index("ix_webhook_events_provider_project_body_sha256", "provider", "project_id", "body_sha256"),
     )
 
 

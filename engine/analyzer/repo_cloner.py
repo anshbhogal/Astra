@@ -1,7 +1,9 @@
 import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +64,20 @@ def redact_url(text: str) -> str:
     # Fallback userinfo scrub in case URL parser saw malformed input
     cleaned = re.sub(r"(?i)([a-z][a-z0-9+\-.]*://)[^\s/@'\"<>]+:[^\s/@'\"<>]+@", r"\1[REDACTED]@", cleaned)
     return cleaned
+
+
+def normalize_clone_url(url: str) -> str:
+    """Normalize allowlisted host repository URLs (github.com, gitlab.com, bitbucket.org) to .git form."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return url
+    host_lower = parsed.hostname.lower().rstrip(".")
+    if host_lower not in _get_allowed_repo_hosts():
+        return url
+    path = parsed.path.rstrip("/")
+    if not path or path == "/" or path.lower().endswith(".git"):
+        return urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, "")) if parsed.path != path else url
+    return urlunparse((parsed.scheme, parsed.netloc, f"{path}.git", parsed.params, parsed.query, ""))
 
 
 def _get_allowed_repo_hosts() -> set[str]:
@@ -128,6 +144,20 @@ def validate_repository_url(url: str, *, allow_local_test_repo: bool = False) ->
     return cleaned
 
 
+def normalize_clone_url(url: str) -> str:
+    """Normalize allowlisted host repository URLs (github.com, gitlab.com, bitbucket.org) to .git form."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return url
+    host_lower = parsed.hostname.lower().rstrip(".")
+    if host_lower not in _get_allowed_repo_hosts():
+        return url
+    path = parsed.path.rstrip("/")
+    if not path or path == "/" or path.lower().endswith(".git"):
+        return urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, "")) if parsed.path != path else url
+    return urlunparse((parsed.scheme, parsed.netloc, f"{path}.git", parsed.params, parsed.query, ""))
+
+
 def _validate_branch_name(branch: Optional[str]) -> Optional[str]:
     if branch is None:
         return None
@@ -175,6 +205,34 @@ class GitRepoCloner:
                     pass
         return total
 
+    @staticmethod
+    def _git_objects_size_bytes(root: Path) -> int:
+        objects_dir = root / ".git" / "objects"
+        scan_root = objects_dir if objects_dir.is_dir() else root
+        total = 0
+        for dirpath, _, filenames in os.walk(scan_root, followlinks=False):
+            for fname in filenames:
+                fp = os.path.join(dirpath, fname)
+                try:
+                    if not os.path.islink(fp):
+                        total += os.path.getsize(fp)
+                except OSError:
+                    pass
+        return total
+
+    @staticmethod
+    def _kill_process_group(proc: subprocess.Popen) -> None:
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                return
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
     def clone(
         self,
         repository_url: str,
@@ -188,6 +246,9 @@ class GitRepoCloner:
             )
         except ValueError as exc:
             raise RuntimeError(redact_url(str(exc))) from exc
+
+        if validated_url.lower().startswith("https://"):
+            validated_url = normalize_clone_url(validated_url)
 
         clean_branch = _validate_branch_name(branch)
 
@@ -234,38 +295,53 @@ class GitRepoCloner:
 
         max_bytes = self.max_size_mb * 1024 * 1024
         start_time = time.monotonic()
+        last_size_check = start_time
 
-        proc = subprocess.Popen(
-            cmd,
-            env=clone_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        with (
+            tempfile.TemporaryFile(mode="w+b") as out_tmp,
+            tempfile.TemporaryFile(mode="w+b") as err_tmp,
+        ):
+            popen_kwargs: dict = {
+                "env": clone_env,
+                "stdout": out_tmp,
+                "stderr": err_tmp,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
 
-        try:
-            while proc.poll() is None:
-                if (time.monotonic() - start_time) > self.timeout_seconds:
-                    proc.kill()
-                    proc.communicate()
-                    shutil.rmtree(destination_path, ignore_errors=True)
-                    raise RuntimeError(
-                        f"Git clone timed out after {self.timeout_seconds}s for '{redact_url(validated_url)}'."
-                    )
-                if self._dir_size_bytes(destination_path) > max_bytes:
-                    proc.kill()
-                    proc.communicate()
-                    shutil.rmtree(destination_path, ignore_errors=True)
-                    raise ValueError(
-                        f"Repository size exceeds maximum limit ({self.max_size_mb} MB)."
-                    )
-                time.sleep(0.15)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
 
-            _, stderr_bytes = proc.communicate()
-        except Exception:
-            if proc.poll() is None:
-                proc.kill()
-                proc.communicate()
-            raise
+            try:
+                while proc.poll() is None:
+                    now = time.monotonic()
+                    if (now - start_time) > self.timeout_seconds:
+                        self._kill_process_group(proc)
+                        proc.wait(timeout=5)
+                        shutil.rmtree(destination_path, ignore_errors=True)
+                        raise RuntimeError(
+                            f"Git clone timed out after {self.timeout_seconds}s for '{redact_url(validated_url)}'."
+                        )
+                    if (now - last_size_check) >= 1.0:
+                        last_size_check = now
+                        if self._git_objects_size_bytes(destination_path) > max_bytes:
+                            self._kill_process_group(proc)
+                            proc.wait(timeout=5)
+                            shutil.rmtree(destination_path, ignore_errors=True)
+                            raise ValueError(
+                                f"Repository size exceeds maximum limit ({self.max_size_mb} MB)."
+                            )
+                    time.sleep(0.15)
+            except Exception:
+                if proc.poll() is None:
+                    self._kill_process_group(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                raise
+
+            err_tmp.seek(0)
+            stderr_bytes = err_tmp.read()
 
         if proc.returncode != 0:
             shutil.rmtree(destination_path, ignore_errors=True)

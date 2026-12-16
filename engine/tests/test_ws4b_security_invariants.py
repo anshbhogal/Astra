@@ -208,9 +208,9 @@ def test_git_cloner_disables_http_redirects_enforces_https_protocol_and_no_env_l
 
     seen = {}
 
-    def fake_popen(cmd, env=None, stdout=None, stderr=None):
+    def fake_popen(cmd, **kwargs):
         seen["cmd"] = list(cmd)
-        seen["env"] = dict(env or {})
+        seen["env"] = dict(kwargs.get("env") or {})
         raise RuntimeError("stop-after-capture")
 
     with (

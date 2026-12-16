@@ -75,7 +75,8 @@ async def dispatch_test_run(
         db=db,
         project_id=project_id,
         suite_id=payload.suite_id,
-        target_base_url=payload.target_base_url or "https://example.com",
+        target_base_url=payload.target_base_url,
+        use_sandbox_server=payload.use_sandbox_server,
         health_check_path=payload.health_check_path or "/health",
         current_user=current_user
     )

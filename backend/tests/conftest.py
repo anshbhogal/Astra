@@ -71,9 +71,12 @@ def event_loop():
 def reset_rate_limiter():
     try:
         from app.core.rate_limit import limiter
+        from app.core.webhook_crypto import _FAILED_SIG_BUCKETS
         limiter.reset()
+        _FAILED_SIG_BUCKETS.clear()
         yield
         limiter.reset()
+        _FAILED_SIG_BUCKETS.clear()
     except Exception:
         yield
 

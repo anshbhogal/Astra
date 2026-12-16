@@ -91,24 +91,28 @@ class FailureAnalysisService:
                     domain_analysis.failing_line = non_test_fl.line_number
                     domain_analysis.failing_function = non_test_fl.function_name
 
-            nodeid_str = str(
-                (tc.specification or {}).get("nodeid")
-                or (tr.request_data or {}).get("nodeid")
-                or ""
-            ).replace("\\", "/")
-            if tr.method == "UNIT":
-                is_generated = (
-                    "tests/generated/" in nodeid_str
-                    or nodeid_str.startswith("tests/generated/")
-                    or "test_unit_astra.py" in nodeid_str
-                )
-                defect_test_origin = "GENERATED" if is_generated else "USER"
+            explicit_origin = (tc.specification or {}).get("test_origin")
+            if explicit_origin in ("GENERATED", "USER"):
+                defect_test_origin = explicit_origin
             else:
-                defect_test_origin = (
-                    "GENERATED"
-                    if (ts is not None and (ts.analysis_id is not None or bool(ts.is_immutable)))
-                    else "USER"
-                )
+                nodeid_str = str(
+                    (tc.specification or {}).get("nodeid")
+                    or (tr.request_data or {}).get("nodeid")
+                    or ""
+                ).replace("\\", "/")
+                if tr.method == "UNIT":
+                    is_generated = (
+                        "tests/generated/" in nodeid_str
+                        or nodeid_str.startswith("tests/generated/")
+                        or "test_unit_astra.py" in nodeid_str
+                    )
+                    defect_test_origin = "GENERATED" if is_generated else "USER"
+                else:
+                    defect_test_origin = (
+                        "GENERATED"
+                        if (ts is not None and (ts.analysis_id is not None or bool(ts.is_immutable)))
+                        else "USER"
+                    )
 
             db_model = FailureAnalysisModel(
                 project_id=project_id,

@@ -312,7 +312,8 @@ class SandboxExecutor:
         if proc_ls.returncode != 0:
             return
 
-        test_dir_names = {"test", "tests", "spec", "specs", "fixture", "fixtures", "benchmark", "benchmarks"}
+        test_dir_names = {"test", "tests", "spec", "specs", "fixture", "fixtures"}
+        top_level_benchmark_dirs = {"benchmark", "benchmarks"}
         all_files = self._parse_nul_paths(ls_out)
 
         dir_mounts_set = set()
@@ -322,10 +323,13 @@ class SandboxExecutor:
             if not parts:
                 continue
             matched_dir = None
-            for idx, comp in enumerate(parts[:-1]):
-                if comp.lower() in test_dir_names:
-                    matched_dir = "/".join(parts[: idx + 1])
-                    break
+            if len(parts) > 1 and parts[0].lower() in top_level_benchmark_dirs:
+                matched_dir = parts[0]
+            else:
+                for idx, comp in enumerate(parts[:-1]):
+                    if comp.lower() in test_dir_names:
+                        matched_dir = "/".join(parts[: idx + 1])
+                        break
             if matched_dir:
                 dir_mounts_set.add(matched_dir)
             elif self._is_test_or_config_path(rel):
@@ -437,6 +441,9 @@ class SandboxExecutor:
         """Return (is_valid_git_repo, sorted list of all modified or untracked paths via -z NUL output)."""
         if not self.worktree_dir or not self.is_git_worktree or not self.trusted_worktree_gitdir:
             return False, []
+        ok_lim, _ = await self.check_worktree_limits()
+        if not ok_lim:
+            return False, []
         try:
             proc_diff = await asyncio.create_subprocess_exec(
                 *self._worktree_git_cmd("diff", "--name-only", "-z", "HEAD"),
@@ -464,20 +471,36 @@ class SandboxExecutor:
         except Exception:
             return False, []
 
-    async def check_worktree_limits(self) -> Tuple[bool, str]:
-        """Enforce post-command total size and file count caps inside worktree (excluding .git)."""
+    async def check_worktree_limits(self, max_walk_seconds: float = 5.0) -> Tuple[bool, str]:
+        """Enforce post-command total size, file+directory count, and walk time caps inside worktree (excluding .git)."""
+        import time as _time
+
         if not self.worktree_dir or not os.path.exists(self.worktree_dir):
             return False, "Worktree directory missing."
         total_bytes = 0
-        total_files = 0
+        total_entries = 0
+        walk_start = _time.monotonic()
         root = Path(self.worktree_dir)
         for cur_root, dirs, files in os.walk(root, followlinks=False):
-            dirs[:] = [d for d in dirs if d != ".git" and not (Path(cur_root) / d).is_symlink()]
+            if (_time.monotonic() - walk_start) > max_walk_seconds:
+                return False, f"Anti-tampering violation: worktree walk timed out after {max_walk_seconds}s."
+            kept_dirs = []
+            for d in dirs:
+                if d == ".git":
+                    continue
+                total_entries += 1
+                if total_entries > self.max_worktree_files:
+                    return False, f"Anti-tampering violation: worktree entry count exceeded cap ({total_entries} > {self.max_worktree_files})."
+                if not (Path(cur_root) / d).is_symlink():
+                    kept_dirs.append(d)
+            dirs[:] = kept_dirs
             for fn in files:
+                if (_time.monotonic() - walk_start) > max_walk_seconds:
+                    return False, f"Anti-tampering violation: worktree walk timed out after {max_walk_seconds}s."
                 fp = Path(cur_root) / fn
-                total_files += 1
-                if total_files > self.max_worktree_files:
-                    return False, f"Anti-tampering violation: worktree file count exceeded cap ({total_files} > {self.max_worktree_files})."
+                total_entries += 1
+                if total_entries > self.max_worktree_files:
+                    return False, f"Anti-tampering violation: worktree entry count exceeded cap ({total_entries} > {self.max_worktree_files})."
                 if not fp.is_symlink():
                     try:
                         total_bytes += fp.lstat().st_size
@@ -491,6 +514,9 @@ class SandboxExecutor:
         """Restore test and pytest/build config files from base commit after verifying no symlinks in protected paths."""
         if not self.worktree_dir or not self.is_git_worktree or not self.trusted_worktree_gitdir:
             return False, "Sandbox is not backed by an isolated git worktree."
+        ok_lim, lim_msg = await self.check_worktree_limits()
+        if not ok_lim:
+            return False, lim_msg
         try:
             proc_ls = await asyncio.create_subprocess_exec(
                 *self._worktree_git_cmd("ls-tree", "-r", "-z", "--name-only", "HEAD"),
@@ -540,7 +566,9 @@ class SandboxExecutor:
             return True
         if fnmatch.fnmatch(base, "test_*.py") or fnmatch.fnmatch(base, "*_test.py"):
             return True
-        if any(p in {"test", "tests", "spec", "specs", "fixture", "fixtures", "benchmark", "benchmarks"} for p in parts[:-1]):
+        if len(parts) > 1 and parts[0] in {"benchmark", "benchmarks"}:
+            return True
+        if any(p in {"test", "tests", "spec", "specs", "fixture", "fixtures"} for p in parts[:-1]):
             return True
         return False
 

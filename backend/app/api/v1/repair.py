@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.rate_limit import limiter
+from app.core.webhook_crypto import webhook_ip_project_rate_key
 from app.db.session import get_db
 from app.core.security import get_current_user
 from app.models.domain import FailureAnalysisModel, TestCase, TestResult, User, UserRole, Project
@@ -788,12 +789,19 @@ async def _process_repair_pr_merged_webhook(
         return {"status": "ignored", "message": f"No ASTRA repair PR matching #{pr_number}"}
 
     body_sha = hashlib.sha256(raw_body).hexdigest()
+    body_scope = f"repair_pr_merged:{project.id}" if project is not None else "repair_pr_merged:global"
+    project_filter = (
+        WebhookEventModel.project_id == project.id
+        if project is not None
+        else WebhookEventModel.project_id.is_(None)
+    )
 
     existing_body = (
         await db.execute(
             select(WebhookEventModel)
             .where(
                 WebhookEventModel.provider == "REPAIR_PR_MERGED",
+                project_filter,
                 WebhookEventModel.body_sha256 == body_sha,
             )
             .limit(1)
@@ -805,7 +813,7 @@ async def _process_repair_pr_merged_webhook(
             "message": f"PR #{pr_number} has already been verified and processed.",
             "pr_number": pr_number,
         }
-    if existing_body or await is_webhook_body_seen("repair_pr_merged", raw_body):
+    if existing_body or await is_webhook_body_seen(body_scope, raw_body):
         return {
             "status": "DUPLICATE_IGNORED",
             "message": f"PR #{pr_number} webhook payload has already been verified and processed.",
@@ -851,7 +859,7 @@ async def _process_repair_pr_merged_webhook(
         except Exception:
             await db.rollback()
             raise
-        await record_webhook_body("repair_pr_merged", raw_body)
+        await record_webhook_body(body_scope, raw_body)
         return {
             "status": "verified_and_closed",
             "defect_id": str(pr_record.defect_id),
@@ -862,7 +870,7 @@ async def _process_repair_pr_merged_webhook(
 
 
 @router.post("/webhooks/github/{project_id}/pr-merged", status_code=status.HTTP_200_OK)
-@limiter.limit("60/minute", key_func=get_remote_address)
+@limiter.limit("600/minute", key_func=webhook_ip_project_rate_key)
 async def project_github_pr_merged_webhook(
     project_id: str,
     request: Request,
@@ -874,7 +882,10 @@ async def project_github_pr_merged_webhook(
     from app.core import webhook_crypto
 
     raw_body = await webhook_crypto.read_bounded_webhook_body(request)
-    project = await webhook_crypto.verify_project_webhook_request(project_id, raw_body, x_hub_signature_256, db)
+    client_ip = get_remote_address(request) or "127.0.0.1"
+    project = await webhook_crypto.verify_project_webhook_request(
+        project_id, raw_body, x_hub_signature_256, db, client_ip=client_ip
+    )
     return await _process_repair_pr_merged_webhook(
         raw_body=raw_body,
         x_github_delivery=x_github_delivery,

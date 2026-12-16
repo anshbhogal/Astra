@@ -29,8 +29,7 @@ class HTTPXTestRunner:
         )
         if is_in_memory_asgi:
             orig_host = (urlparse(url).hostname or "asgi-inmemory")
-            pinned_url = url
-            host_header = urlparse(url).netloc or orig_host
+            candidate_targets = [(url, urlparse(url).netloc or orig_host)]
         else:
             try:
                 orig_host, resolved_ips = SSRFProtector.resolve_and_validate(url, config)
@@ -46,18 +45,16 @@ class HTTPXTestRunner:
                     "error_message": f"SSRF Security Violation: {err}"
                 }
 
-            pinned_url, host_header = SSRFProtector.pin_url_to_ip(url, resolved_ips[0])
+            candidate_targets = [SSRFProtector.pin_url_to_ip(url, ip_addr) for ip_addr in resolved_ips]
 
         # Combine Headers
-        req_headers = dict(config.custom_headers)
-        req_headers.update(spec.headers)
-        if not any(k.lower() == "host" for k in req_headers):
-            req_headers["Host"] = host_header
+        base_headers = dict(config.custom_headers)
+        base_headers.update(spec.headers)
 
         if spec.auth_ref and isinstance(spec.auth_ref, dict):
             auth_type = spec.auth_ref.get("type", "").lower()
             if auth_type == "bearer":
-                req_headers["Authorization"] = "Bearer default-test-token"
+                base_headers["Authorization"] = "Bearer default-test-token"
 
         start_time = time.perf_counter()
 
@@ -70,21 +67,35 @@ class HTTPXTestRunner:
 
         try:
             try:
-                extensions = (
-                    {"sni_hostname": orig_host}
-                    if (not is_in_memory_asgi and pinned_url.lower().startswith("https://"))
-                    else None
-                )
-                res = await client_ctx.request(
-                    method=spec.method,
-                    url=pinned_url,
-                    headers=req_headers,
-                    params=spec.query_params,
-                    json=spec.body if spec.body and spec.method in ["POST", "PUT", "PATCH"] else None,
-                    timeout=float(spec.timeout_ms) / 1000.0,
-                    extensions=extensions,
-                    follow_redirects=False,
-                )
+                res = None
+                last_connect_exc: Optional[Exception] = None
+                for pinned_url, host_header in candidate_targets:
+                    req_headers = dict(base_headers)
+                    if not any(k.lower() == "host" for k in req_headers):
+                        req_headers["Host"] = host_header
+                    extensions = (
+                        {"sni_hostname": orig_host}
+                        if (not is_in_memory_asgi and pinned_url.lower().startswith("https://"))
+                        else None
+                    )
+                    try:
+                        res = await client_ctx.request(
+                            method=spec.method,
+                            url=pinned_url,
+                            headers=req_headers,
+                            params=spec.query_params,
+                            json=spec.body if spec.body and spec.method in ["POST", "PUT", "PATCH"] else None,
+                            timeout=float(spec.timeout_ms) / 1000.0,
+                            extensions=extensions,
+                            follow_redirects=False,
+                        )
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
+                        last_connect_exc = conn_exc
+                        continue
+                if res is None:
+                    assert last_connect_exc is not None
+                    raise last_connect_exc
                 duration_ms = (time.perf_counter() - start_time) * 1000.0
 
                 try:
