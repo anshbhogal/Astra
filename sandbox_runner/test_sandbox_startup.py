@@ -226,3 +226,38 @@ def test_cleanup_apr_scratch_blocks_traversal_absolute_symlinks_and_sibling_acce
     assert not job_a.exists()
     assert (sibling / "keep.txt").read_text(encoding="utf-8") == "sibling_data"
 
+
+def test_rmtree_force_owned_does_not_follow_chmod_or_delete_symlink_target_dir(tmp_path):
+    """WS4c (6): _rmtree_force_owned removes symlinks safely without following, chmodding, or deleting target project scratch."""
+    import os
+    import stat
+    try:
+        from sandbox_runner import main as runner_main
+    except ImportError:
+        import main as runner_main
+
+    other_proj = tmp_path / "other_project_scratch"
+    other_proj.mkdir()
+    secret_file = other_proj / "protected.txt"
+    secret_file.write_text("untouched", encoding="utf-8")
+    os.chmod(other_proj, 0o555)
+    os.chmod(secret_file, 0o444)
+
+    job_dir = tmp_path / "apr" / "job_sym"
+    job_dir.mkdir(parents=True)
+    (job_dir / "nested").mkdir()
+    (job_dir / "nested" / "link_to_other_proj").symlink_to(other_proj, target_is_directory=True)
+    (job_dir / "file_link").symlink_to(secret_file)
+
+    try:
+        runner_main._rmtree_force_owned(job_dir)
+        assert not job_dir.exists()
+        assert other_proj.exists()
+        assert secret_file.read_text(encoding="utf-8") == "untouched"
+        # Verify permissions on other_proj were NOT modified to 0o700
+        mode_dir = stat.S_IMODE(other_proj.stat().st_mode)
+        assert mode_dir == 0o555, f"Target directory was chmodded to {oct(mode_dir)}"
+    finally:
+        os.chmod(other_proj, 0o755)
+        os.chmod(secret_file, 0o644)
+
