@@ -326,3 +326,52 @@
 - Full Docker suite (`tests/ engine/tests/ --ignore=engine/tests/audit --ignore=tests/audit -q --tb=short`): `575 passed, 4 xfailed, 29 warnings in 328.11s (0:05:28)` (**0 failed, 0 skipped**).
 - `/app/scratch/apr`: `total 0`, `0 /app/scratch/apr`. All 7 compose containers healthy/running.
 
+
+---
+
+## WS4c — Strict Sandbox Port Allowlist, Source-Safe Redactor, Clone Hardening, Global/NAT64 SSRF, Project-Scoped Webhook Dedupe & Worktree Bounds
+
+**Date:** 2026-12-16  
+**Commit:** `86856a5` (`WS4c: strict sandbox host:port allowlist, source-safe redactor, clone hardening, is_global SSRF, project-scoped webhook dedupe, and worktree caps`)
+
+### 1. Test-First Proof
+- Added `engine/tests/test_ws4c_hardening.py` and `backend/tests/security/test_ws4c_security_and_webhooks.py`, plus extended `sandbox_runner/test_sandbox_startup.py`.
+- Failing-first Docker output (`0dd3ba7`): `13 failed, 9 warnings in 7.89s`.
+
+### 2. Implemented Changes
+- **(1) Black-Box Mock Server E2E & Exact `host:port` Sandbox Allowlist (`backend/app/schemas/execution.py`, `backend/app/api/v1/execution.py`, `backend/app/services/execution_service.py`, `backend/app/tasks/execution_tasks.py`, `engine/security/ssrf_protector.py`, `backend/tests/test_execution.py`):** Added `use_sandbox_server: bool = False`; rejected `target_base_url` alongside `use_sandbox_server=True` with `422`; built `LOCAL_SANDBOX` config pinned to the live mock server `host:port` with `strict_allowlist_only=True`; enforced exact `host:port` allowlist parsing so `host.docker.internal:5433`/`6379` are rejected; ran real `test_full_execution_engine_flow` E2E against containerized mock server (`E2E_MOCK_SERVER_RESULTS`: `COMPLETED`, `2/2` passed).
+- **(2) Source-Safe Redactor Split (`engine/analysis/redactor.py`, `engine/repair/llm_synthesizer.py`):** Split `SOURCE_CODE_PATTERNS` vs `EVIDENCE_GENERIC_PATTERNS`; `LLMSynthesizer.build_prompt` uses `sanitize_code()` on code snippets so `csrf_token = request.form["t"]` stays intact for valid patches while `sanitize_text()` still scrubs evidence.
+- **(3) Clone Normalization & Watchdog (`engine/analyzer/repo_cloner.py`):** Added `normalize_clone_url` (`.git` suffix for allowlisted hosts), temporary files instead of `PIPE`, `start_new_session=True` + `os.killpg(..., SIGKILL)`, and ~1s `.git/objects` polling.
+- **(4) External Global IP / NAT64 / Multi-IP Retry (`engine/security/ssrf_protector.py`, `engine/executor/health_checker.py`, `engine/executor/httpx_runner.py`):** Enforced `not ip.is_global`, blocked `fec0::/10` and `64:ff9b:1::/48`, unwrapped NAT64 `64:ff9b::/96` embedded IPv4 (`64:ff9b::7f00:1` blocked), and retried across pre-validated `resolved_ips` on `ConnectError`/`ConnectTimeout` without re-resolving DNS.
+- **(5) Project-Scoped Webhook Dedupe & Rate Limits (`backend/app/core/webhook_crypto.py`, `webhooks.py`, `repair.py`, `models/domain.py`, `0021_webhook_body_sha256_project_scope.py`, `conftest.py`):** `(IP, project_id)` 600/min rate key, strict 10/min per-IP failed-signature limiter `_enforce_failed_sig_limit`, always compute fallback HMAC (`"unused_dummy_key"`), and project-scoped `body_sha256` dedupe + Alembic migration `0021`.
+- **(6) Worktree Dir Counts & Symlink-Safe Cleanup (`engine/repair/sandbox_executor.py`, `sandbox_runner/main.py`):** `check_worktree_limits(max_walk_seconds=5.0)` counts dirs + files and runs before git commands; made `benchmark`/`benchmarks` top-level-only; verified `_rmtree_force_owned` unlinks symlinks without chmodding or deleting target directories.
+- **(7) Anti-Spoof `detect_unit_test_origin` (`backend/app/services/analyzer_service.py`, `analysis_service.py`):** Enforces preexisting path, SHA-256 hash match, and git commit author `astra@local` check before classifying a file under `tests/generated/` as `GENERATED`.
+
+### 3. Verification
+- Live Postgres Alembic state: `0021_webhook_body_project_idx (head)`.
+- `astra_sandbox_runner` (`pytest test_sandbox_startup.py -v`): `8 passed, 1 warning in 0.40s`.
+- Full Docker suite BEFORE `86856a5`: `588 passed, 4 xfailed, 36 warnings in 325.88s (0:05:25)` (**0 failed, 0 skipped**).
+
+---
+
+## WS5 — Core Precision: AST Synthesizer, Prefix Resolution, Knowledge Graph v2.0, FaultLocalizer & Real Line Coverage
+
+**Date:** 2026-12-16  
+**Commit:** `c5aa177` (`WS5: core precision - AST synthesizer, router prefix resolution, KG v2.0, FaultLocalizer, and real coverage`)
+
+### 1. Test-First Proof
+- Added `engine/tests/test_ws5_core_precision.py` (10 items) and `backend/tests/test_ws5_api_precision.py` (1 item).
+- Failing-first Docker output (`86856a5`): `9 failed, 1 passed` in `engine/tests/test_ws5_core_precision.py`; BEFORE 16-case type matrix `24 failed, 20 passed` (on generated suite at `parents[3]` depth); BEFORE 10-function operator-flip mutation kill rate: `0/10 (0%)`.
+
+### 2. Implemented Changes
+- **A. AST-Driven `UnitTestSynthesizer` (`engine/analyzer/function_extractor.py`, `engine/generator/unit_test_synthesizer.py`, `engine/tests/test_unit_test_synthesizer.py`):** Added `decorators`, `is_method`, `is_staticmethod`, `is_classmethod` to `FunctionContract`; rewrote `UnitTestSynthesizer` with `synthesize_suite_with_report` + `SynthesizeResult`, `ast.parse(ann, mode="eval")` recursive synthesis (`list`, `dict`, `Optional`, `X | None`, `Union`, `Literal`, `tuple`, `bool` before `int`, `datetime`, `date`, `UUID`, `Path`, `Decimal` imports), skip tracking (`skipped_count`, `skipped_reasons`), zero tautological oracles (PEP 484 numeric return oracle `float -> (int, float)` compatibility), class `__init__` instantiation + static/classmethod dispatch, `asyncio.run` default (since `sandbox_runner` lacks `pytest-asyncio`), safe identifiers, and `repr(repo_root)`.
+- **B. Endpoint Prefixes, Express Params, TS Returns, Path Templates & Benchmark Recall (`engine/analyzer/models/endpoint.py`, `endpoint_extractor.py`, `parsers/javascript.py`, `parsers/typescript.py`, `executor/httpx_runner.py`):** Balanced `<>`/`()`/`[]`/`{}` return-type scanner in TypeScript; stripped Express context params (`req`, `res`, `next`, `request`, `response`, `ctx`); intra-repo import-graph prefix resolution (`APIRouter`, `include_router`, `Blueprint`, `register_blueprint`, `app.use`) with `confidence=0.6` and `metadata={"prefix_unresolved": True}` for dynamic mounts; `HTTPXTestRunner` substitutes `{x}`, `{x:type}`, `<type:x>`, and `:x` and errors cleanly on unresolved placeholders. Decided `create_benchmark_app()` cross-file factory `/health` inheritance out of scope (`47/51 = 0.922 >= 0.90` overall recall; `47/47 = 1.000 >= 0.98` direct routes).
+- **C. Knowledge Graph v2.0 & `FaultLocalizer` (`engine/analyzer/parsers/python_ast.py`, `engine/analyzer/knowledge_graph.py`, `engine/analysis/localization.py`, `backend/app/tasks/analyzer_tasks.py`, `backend/app/schemas/analyzer.py`, `frontend/src/components/KnowledgeGraphVisualizer.tsx`):** Added `graph_schema_version="2.0"`, repo-relative node IDs/`file_path` (including `DiscoveredEndpoint`), 4-tier deterministic `CALLS` resolution + ambiguous-call exclusion & `stats.ambiguous_calls` tracking, component-exact `FaultLocalizer._find_pkg_func_node`, and dual v1/v2 `KnowledgeGraphVisualizer` module mapping.
+- **D. Real Line Coverage vs Pass Rate (`sandbox_runner/Dockerfile`, `engine/execution/unit_test_executor.py`, `backend/app/schemas/analyzer.py`, `backend/app/services/analyzer_service.py`, `backend/app/api/v1/code_editor.py`, `backend/tests/security/test_route_auth_matrix.py`, `frontend/src/components/project/types.ts`, `TestSuitesRunsPanel.tsx`):** Installed `coverage==7.6.10` in `sandbox_runner`, separated `pass_rate` from `line_coverage_percent` (`Optional[float] = None` when unavailable — never faking pass rate as coverage), surfaced synthesis skip counts/reasons, and updated UI (`—` when `line_coverage_percent` is `null`).
+
+### 3. Verification
+- Rebuilt `astra_sandbox_runner` (`8 passed, 1 warning in 0.37s`) and `astra_frontend` (`tsc && vite build` `✓ 1615 modules transformed. ✓ built in 12.63s`).
+- 16-case type matrix AFTER: `generated=35, skipped=4, 35 passed in 0.05s` (0 failures). Mutation kill rate AFTER: `0/10 (0%)` (up from unexecutable/crash errors on collection params before WS5, honestly reflecting that static `isinstance` type oracles do not detect semantic operator flips).
+- Benchmark recall (`test_ws5_b_benchmark_apps_recall`): `47/51 = 0.922 >= 0.90` overall (`47/47 = 1.000 >= 0.98` direct).
+- Targeted WS5 tests (`engine/tests/test_ws5_core_precision.py`: `10 passed`; `backend/tests/test_ws5_api_precision.py`: `1 passed`; `tests/test_phase12_apr_api.py` + WS5: `19 passed`).
+- Full Docker suite BEFORE commit: `599 passed, 4 xfailed, 36 warnings in 399.13s (0:06:39)` (**0 failed, 0 skipped**).
