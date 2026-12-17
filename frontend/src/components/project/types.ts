@@ -149,6 +149,7 @@ export interface UnitTestRunResult {
   generation_scope?: string;
   skipped_generation_count?: number;
   skipped_generation_reasons?: Array<{ function: string; reason: string }>;
+  using_edited_test_file?: boolean;
   test_outcomes: UnitTestOutcome[];
   raw_stdout: string;
   exit_code: number;

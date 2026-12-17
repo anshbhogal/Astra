@@ -16,6 +16,8 @@ FROM nginx:1.27-alpine AS production
 
 # Copy compiled static assets from builder stage
 COPY --from=builder /app/dist /usr/share/nginx/html
+# Self-host pre-built Monaco Editor AMD assets to eliminate external CDN dependencies
+COPY --from=builder /app/node_modules/monaco-editor/min/vs /usr/share/nginx/html/monaco-vs
 
 # Copy custom NGINX configuration
 COPY nginx.conf /etc/nginx/conf.d/default.conf

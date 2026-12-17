@@ -20,6 +20,25 @@ from ml.prioritization.baseline import HeuristicPrioritizerBaseline
 logger = logging.getLogger("astra.ml.prioritizer")
 
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_DEV_FALLBACK_MODEL_SIGNING_KEY = "astra-dev-model-signing-key-not-for-production-2026"
+
+
+def _get_model_signing_key() -> bytes:
+    """Resolve HMAC-SHA256 signing key (MODEL_SIGNING_KEY env / Settings).
+
+    NOTE: In production, ``model_dir`` MUST NOT be writable by the web process.
+    """
+    env_key = os.environ.get("MODEL_SIGNING_KEY", "").strip()
+    if env_key:
+        return env_key.encode("utf-8")
+    try:
+        from app.core.config import settings
+        return settings.get_effective_model_signing_key()
+    except Exception:
+        env = (os.environ.get("ENVIRONMENT") or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            return _DEV_FALLBACK_MODEL_SIGNING_KEY.encode("utf-8")
+        raise ValueError("MODEL_SIGNING_KEY must be set in non-development environments.")
 
 FEATURE_COLUMNS = [
     "historical_failure_rate_prev",
@@ -123,7 +142,10 @@ class XGBoostTestPrioritizer:
         return candidate
 
     def save_model(self, project_id: str, version: str = "v1.0") -> str:
-        """Serializes model weights to disk via joblib with a SHA-256 integrity sidecar."""
+        """Serializes model weights to disk via joblib with an HMAC-SHA256 integrity sidecar.
+
+        Security boundary: ``model_dir`` must not be writable by the web process in production.
+        """
         if not self.is_trained or self.model is None:
             raise ValueError("Cannot save un-trained model.")
 
@@ -137,23 +159,28 @@ class XGBoostTestPrioritizer:
             },
             target_path,
         )
-        digest = hashlib.sha256(target_path.read_bytes()).hexdigest()
-        sidecar_path = Path(f"{target_path}.sha256")
-        sidecar_path.write_text(digest, encoding="ascii")
+        signing_key = _get_model_signing_key()
+        mac_hex = hmac.new(signing_key, target_path.read_bytes(), hashlib.sha256).hexdigest()
+        sidecar_path = Path(f"{target_path}.hmac")
+        sidecar_path.write_text(mac_hex, encoding="ascii")
+        legacy_sha = Path(f"{target_path}.sha256")
+        if legacy_sha.exists():
+            legacy_sha.unlink(missing_ok=True)
         return str(target_path)
 
     def load_model(self, project_id: str, version: str = "v1.0") -> bool:
-        """Verifies UUID/version path jail and SHA-256 sidecar before loading serialized model."""
+        """Verifies UUID/version path jail and HMAC-SHA256 sidecar before loading serialized model."""
         target_path = self._resolve_model_path(project_id, version)
-        sidecar_path = Path(f"{target_path}.sha256")
+        sidecar_path = Path(f"{target_path}.hmac")
         if not target_path.is_file() or not sidecar_path.is_file():
             return False
 
         try:
-            expected_digest = sidecar_path.read_text(encoding="ascii").strip().lower()
-            actual_digest = hashlib.sha256(target_path.read_bytes()).hexdigest().lower()
-            if not expected_digest or not hmac.compare_digest(actual_digest, expected_digest):
-                logger.warning("ML model integrity check failed for %s; refusing joblib.load", target_path.name)
+            signing_key = _get_model_signing_key()
+            expected_mac = sidecar_path.read_text(encoding="ascii").strip().lower()
+            actual_mac = hmac.new(signing_key, target_path.read_bytes(), hashlib.sha256).hexdigest().lower()
+            if not expected_mac or not hmac.compare_digest(actual_mac, expected_mac):
+                logger.warning("ML model HMAC verification failed for %s; refusing joblib.load", target_path.name)
                 return False
             data = joblib.load(target_path)
             self.model = data["model"]

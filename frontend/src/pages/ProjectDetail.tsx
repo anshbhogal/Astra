@@ -58,6 +58,7 @@ export const ProjectDetail: React.FC = () => {
   const [analyzing, setAnalyzing] = useState(false);
   const [generatingSuite, setGeneratingSuite] = useState(false);
   const [runningUnitTests, setRunningUnitTests] = useState(false);
+  const [resettingGeneratedTests, setResettingGeneratedTests] = useState(false);
   const [unitTestResult, setUnitTestResult] = useState<UnitTestRunResult | null>(null);
 
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -206,15 +207,26 @@ export const ProjectDetail: React.FC = () => {
   const runUnitTests = async () => {
     setRunningUnitTests(true);
     try {
-      const res = await api.post(`/projects/${id}/code/run-tests`, {
-        generate_if_missing: true,
-      });
+      const res = await api.post(`/projects/${id}/unit-tests/run`);
       setUnitTestResult(res.data);
       setActiveTab('testruns');
     } catch (err: any) {
       alert(err.response?.data?.detail || 'Failed to execute unit test suite.');
     } finally {
       setRunningUnitTests(false);
+    }
+  };
+
+  const resetGeneratedUnitTests = async () => {
+    setResettingGeneratedTests(true);
+    try {
+      await api.post(`/projects/${id}/unit-tests/reset-generated`);
+      setUnitTestResult(null);
+      await fetchTestSuites();
+    } catch (err: any) {
+      alert(err.response?.data?.detail || 'Failed to reset generated unit tests.');
+    } finally {
+      setResettingGeneratedTests(false);
     }
   };
 
@@ -529,6 +541,8 @@ export const ProjectDetail: React.FC = () => {
           serverIsRunning={serverIsRunning}
           serverPort={serverPort}
           onRunUnitTests={runUnitTests}
+          onResetGeneratedUnitTests={resetGeneratedUnitTests}
+          resettingGeneratedTests={resettingGeneratedTests}
           onGenerateSuite={generateTestSuite}
           onServerStateChange={handleServerStateChange}
           onViewSuite={(s) => setViewingSuite(s)}

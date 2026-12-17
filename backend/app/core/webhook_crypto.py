@@ -95,10 +95,27 @@ _FAILED_SIG_BUCKETS: "OrderedDict[Tuple[str, str], List[float]]" = OrderedDict()
 _FAILED_SIG_IP_BUCKETS: "OrderedDict[str, List[float]]" = OrderedDict()
 
 
+def canonicalize_webhook_project_key(raw_key: Any) -> str:
+    """Canonicalize project key to a lowercase 36-char UUID string, or 'invalid'."""
+    import uuid as _uuid
+
+    if isinstance(raw_key, _uuid.UUID):
+        return str(raw_key)
+    if not isinstance(raw_key, str):
+        return "invalid"
+    trimmed = raw_key.strip()
+    if not trimmed or len(trimmed) > 64:
+        return "invalid"
+    try:
+        return str(_uuid.UUID(trimmed))
+    except (ValueError, AttributeError, TypeError):
+        return "invalid"
+
+
 def webhook_ip_project_rate_key(request: Request) -> str:
-    """Rate-limit webhook deliveries per (client_ip, project_id) pair."""
-    client_ip = get_remote_address(request) or "127.0.0.1"
-    pid = request.path_params.get("project_id") or "unknown"
+    """Rate-limit webhook deliveries per (client_ip, canonical project_id) pair."""
+    client_ip = (get_remote_address(request) or "127.0.0.1").strip()[:64]
+    pid = canonicalize_webhook_project_key(request.path_params.get("project_id"))
     return f"{client_ip}:{pid}"
 
 
@@ -130,7 +147,7 @@ def _update_lru_bucket(
 
 def _enforce_failed_sig_limit(
     client_ip: str,
-    project_key: str = "unknown",
+    project_key: str = "invalid",
     *,
     increment: bool = False,
 ) -> None:
@@ -140,8 +157,9 @@ def _enforce_failed_sig_limit(
         return
     now = time.monotonic()
     cutoff = now - _FAILED_SIG_WINDOW_SECONDS
-    ip_key = client_ip or "127.0.0.1"
-    pair_key = (ip_key, str(project_key or "unknown"))
+    ip_key = (client_ip or "127.0.0.1").strip()[:64]
+    canon_key = canonicalize_webhook_project_key(project_key)
+    pair_key = (ip_key, canon_key)
 
     pair_ok = _update_lru_bucket(
         _FAILED_SIG_BUCKETS,
@@ -182,6 +200,56 @@ def _enforce_failed_sig_limit(
             _FAILED_SIG_MAX_PER_IP,
             increment=True,
         )
+
+
+async def enforce_failed_sig_limit(
+    client_ip: str,
+    project_key: str = "invalid",
+    *,
+    increment: bool = False,
+) -> None:
+    """Enforce per-(IP, canonical project) and per-IP failed-signature limits in Redis with bounded LRU fallback."""
+    from app.core.rate_limit import limiter
+    import app.core.security as security_mod
+
+    if not getattr(limiter, "enabled", True):
+        return
+
+    ip_key = (client_ip or "127.0.0.1").strip()[:64]
+    canon_key = canonicalize_webhook_project_key(project_key)
+    pair_rkey = f"webhook:failed_sig:{ip_key}:{canon_key}"
+    ip_rkey = f"webhook:failed_sig_ip:{ip_key}"
+    window_sec = int(_FAILED_SIG_WINDOW_SECONDS)
+
+    redis = await security_mod.get_redis_client()
+    if redis is not None:
+        try:
+            raw_pair = await redis.get(pair_rkey)
+            raw_ip = await redis.get(ip_rkey)
+            if int(raw_pair or 0) >= _FAILED_SIG_MAX_PER_KEY or int(raw_ip or 0) >= _FAILED_SIG_MAX_PER_IP:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed webhook signature attempts.",
+                )
+            if increment:
+                new_pair = await redis.incr(pair_rkey)
+                if new_pair == 1:
+                    await redis.expire(pair_rkey, window_sec)
+                new_ip = await redis.incr(ip_rkey)
+                if new_ip == 1:
+                    await redis.expire(ip_rkey, window_sec)
+                if new_pair > _FAILED_SIG_MAX_PER_KEY or new_ip > _FAILED_SIG_MAX_PER_IP:
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail="Too many failed webhook signature attempts.",
+                    )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            security_mod._redis_client = None
+
+    _enforce_failed_sig_limit(ip_key, canon_key, increment=increment)
 
 
 async def read_bounded_webhook_body(
@@ -228,8 +296,10 @@ async def verify_project_webhook_request(
     """
     import uuid as _uuid
 
-    project_key = str(project_id_str_or_uuid or "unknown").strip()
-    _enforce_failed_sig_limit(client_ip, project_key, increment=False)
+    project_key = canonicalize_webhook_project_key(
+        str(project_id_str_or_uuid) if project_id_str_or_uuid is not None else "invalid"
+    )
+    await enforce_failed_sig_limit(client_ip, project_key, increment=False)
 
     auth_err = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -263,7 +333,7 @@ async def verify_project_webhook_request(
         secret if secret else "unused_dummy_key",
     )
     if proj is None or not secret or not sig_ok:
-        _enforce_failed_sig_limit(client_ip, project_key, increment=True)
+        await enforce_failed_sig_limit(client_ip, project_key, increment=True)
         raise auth_err
 
     return proj

@@ -67,6 +67,41 @@ class UnitTestExecutor:
     """Orchestrates test file generation, sandbox execution, and result ingestion."""
 
     @classmethod
+    def prepare_repo_tests(
+        cls,
+        repo_root: str,
+        contracts: List[FunctionContract],
+        output_dir: Optional[str] = None,
+        reuse_existing_test_file: bool = False,
+    ) -> tuple[Path, int, List[Dict[str, str]]]:
+        """Materialize conftest.py and (unless edited/reused) synthesized test_unit_astra.py before execution."""
+        root_path = Path(repo_root).resolve()
+        tests_dir = Path(output_dir or (root_path / "tests" / "generated" / "astra")).resolve()
+        tests_dir.mkdir(parents=True, exist_ok=True)
+
+        conftest_path = tests_dir / "conftest.py"
+        conftest_path.write_text(MockSynthesizer.generate_conftest_content(), encoding="utf-8")
+
+        test_file = tests_dir / "test_unit_astra.py"
+        if reuse_existing_test_file and test_file.is_file():
+            return test_file, 0, []
+
+        synth_report = UnitTestSynthesizer.synthesize_suite_with_report(
+            contracts=contracts,
+            module_name=root_path.name,
+            repo_root=(
+                "/workspace"
+                if (
+                    Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).is_dir()
+                    and root_path.is_relative_to(Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).resolve())
+                )
+                else str(root_path)
+            ),
+        )
+        test_file.write_text(synth_report.code, encoding="utf-8")
+        return test_file, synth_report.skipped_count, synth_report.skipped_reasons
+
+    @classmethod
     def execute_for_repo(
         cls,
         repo_root: str,
@@ -74,29 +109,33 @@ class UnitTestExecutor:
         output_dir: Optional[str] = None,
         reuse_existing_test_file: bool = False,
     ) -> UnitTestExecutionResult:
+        test_file, synth_skipped_count, synth_skipped_reasons = cls.prepare_repo_tests(
+            repo_root,
+            contracts,
+            output_dir=output_dir,
+            reuse_existing_test_file=reuse_existing_test_file,
+        )
+        return cls.run_prepared_tests(
+            repo_root,
+            test_file,
+            output_dir=output_dir,
+            synth_skipped_count=synth_skipped_count,
+            synth_skipped_reasons=synth_skipped_reasons,
+        )
+
+    @classmethod
+    def run_prepared_tests(
+        cls,
+        repo_root: str,
+        test_file: Path,
+        *,
+        output_dir: Optional[str] = None,
+        synth_skipped_count: int = 0,
+        synth_skipped_reasons: Optional[List[Dict[str, str]]] = None,
+    ) -> UnitTestExecutionResult:
+        synth_skipped_reasons = list(synth_skipped_reasons or [])
         root_path = Path(repo_root).resolve()
         tests_dir = Path(output_dir or (root_path / "tests" / "generated" / "astra")).resolve()
-        tests_dir.mkdir(parents=True, exist_ok=True)
-
-        # 1. Write conftest.py
-        conftest_path = tests_dir / "conftest.py"
-        conftest_path.write_text(MockSynthesizer.generate_conftest_content(), encoding="utf-8")
-
-        # 2. Write synthesized unit tests unless caller preserved an edited test file
-        test_file = tests_dir / "test_unit_astra.py"
-        if reuse_existing_test_file and test_file.is_file():
-            synth_skipped_count = 0
-            synth_skipped_reasons: List[Dict[str, str]] = []
-        else:
-            synth_report = UnitTestSynthesizer.synthesize_suite_with_report(
-                contracts=contracts,
-                module_name=root_path.name,
-                repo_root="/workspace" if (Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).is_dir() and root_path.is_relative_to(Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).resolve())) else str(root_path),
-            )
-            suite_code = synth_report.code
-            test_file.write_text(suite_code, encoding="utf-8")
-            synth_skipped_count = synth_report.skipped_count
-            synth_skipped_reasons = synth_report.skipped_reasons
 
         report_json_path = tests_dir / ".report.json"
         if report_json_path.exists():

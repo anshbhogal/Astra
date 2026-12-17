@@ -1,5 +1,5 @@
 import axios, { InternalAxiosRequestConfig } from 'axios';
-import { useAuthStore } from '../store/authStore';
+import { refreshSessionSingleFlight, useAuthStore } from '../store/authStore';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 
@@ -40,7 +40,7 @@ const processQueue = (error: unknown, token: string | null = null) => {
   failedQueue = [];
 };
 
-// Response interceptor with automatic token refresh on 401
+// Response interceptor with automatic single-flight token refresh on 401
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -50,10 +50,12 @@ api.interceptors.response.use(
     const isAuthRoute =
       originalRequest?.url?.includes('/auth/login') ||
       originalRequest?.url?.includes('/auth/refresh') ||
-      originalRequest?.url?.includes('/auth/register');
+      originalRequest?.url?.includes('/auth/register') ||
+      originalRequest?.url?.includes('/auth/logout');
 
     if (error.response?.status === 401 && originalRequest && !originalRequest._retry && !isAuthRoute) {
       if (isRefreshing) {
+        originalRequest._retry = true;
         return new Promise((resolve, reject) => {
           failedQueue.push({ resolve, reject });
         })
@@ -70,14 +72,10 @@ api.interceptors.response.use(
       isRefreshing = true;
 
       try {
-        const refreshResponse = await axios.post(
-          `${API_BASE_URL}/api/v1/auth/refresh`,
-          {},
-          { withCredentials: true }
-        );
+        const refreshData = await refreshSessionSingleFlight();
 
-        const newAccessToken = refreshResponse.data.access_token;
-        const refreshedUser = refreshResponse.data.user;
+        const newAccessToken = refreshData.access_token;
+        const refreshedUser = refreshData.user;
 
         useAuthStore.getState().setAuth(refreshedUser, newAccessToken);
         processQueue(null, newAccessToken);
@@ -89,16 +87,16 @@ api.interceptors.response.use(
       } catch (refreshErr) {
         processQueue(refreshErr, null);
         // Do NOT destroy unsaved developer work with unconditional window.location.href = '/login'.
-        // Hard page unloads immediately wipe out open Code Studio editor tabs and unsaved buffers.
-        useAuthStore.getState().setSessionExpired(true);
+        // Clear in-memory credentials once without retry loops.
+        useAuthStore.getState().expireSessionOnce();
         return Promise.reject(refreshErr);
       } finally {
         isRefreshing = false;
       }
     }
 
-    if (error.response?.status === 401 && !isAuthRoute && useAuthStore.getState().token) {
-      useAuthStore.getState().setSessionExpired(true);
+    if (error.response?.status === 401 && !isAuthRoute && (originalRequest?._retry || useAuthStore.getState().token)) {
+      useAuthStore.getState().expireSessionOnce();
     }
 
     return Promise.reject(error);

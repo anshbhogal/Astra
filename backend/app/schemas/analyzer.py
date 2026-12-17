@@ -123,6 +123,7 @@ class UnitTestRunResponse(BaseModel):
     generation_scope: str = "contract_smoke"
     skipped_generation_count: int = 0
     skipped_generation_reasons: List[Dict[str, str]] = Field(default_factory=list)
+    using_edited_test_file: bool = False
     test_outcomes: List[Dict[str, Any]] = Field(default_factory=list)
     raw_stdout: str
     exit_code: int

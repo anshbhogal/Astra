@@ -135,3 +135,14 @@ async def run_unit_tests(
     """Execute synthesized unit test suite for the project in sandbox."""
     res = await analyzer_service.run_project_unit_tests(db, project_id, current_user)
     return UnitTestRunResponse.model_validate(res)
+
+
+@router.post("/{project_id}/unit-tests/reset-generated")
+async def reset_generated_unit_tests(
+    project_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
+):
+    """Delete generated unit test file and clear stored generated_test_sha256 so next run regenerates."""
+    return await analyzer_service.reset_generated_unit_tests(db, project_id, current_user)

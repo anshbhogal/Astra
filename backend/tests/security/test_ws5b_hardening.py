@@ -112,16 +112,16 @@ async def test_ws5b_failed_sig_isolated_per_project_and_lru_bounded(
         _FAILED_SIG_BUCKETS.clear()
         _FAILED_SIG_IP_BUCKETS.clear()
         for i in range(200):
-            _enforce_failed_sig_limit("198.51.100.77", f"proj-{i}", increment=True)
+            _enforce_failed_sig_limit("198.51.100.77", str(uuid.UUID(int=i + 1)), increment=True)
         with pytest.raises(Exception) as exc_201:
-            _enforce_failed_sig_limit("198.51.100.77", "proj-201", increment=True)
+            _enforce_failed_sig_limit("198.51.100.77", str(uuid.UUID(int=201)), increment=True)
         assert getattr(exc_201.value, "status_code", None) == 429
 
         # Populate >10k keys and verify LRU eviction keeps size <= 10_000
         _FAILED_SIG_BUCKETS.clear()
         _FAILED_SIG_IP_BUCKETS.clear()
         for i in range(10_050):
-            _enforce_failed_sig_limit(f"10.0.{(i // 256) % 256}.{i % 256}", f"p-{i}", increment=True)
+            _enforce_failed_sig_limit(f"10.0.{(i // 256) % 256}.{i % 256}", str(uuid.UUID(int=i + 1)), increment=True)
         assert len(_FAILED_SIG_BUCKETS) <= 10_000
         assert len(_FAILED_SIG_IP_BUCKETS) <= 10_000
     finally:

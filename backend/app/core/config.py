@@ -20,6 +20,9 @@ _DEV_DEFAULT_SECRETS = {
     "SANDBOX_SERVICE_TOKEN": {
         "astra_sandbox_runner_internal_token_2026",
     },
+    "MODEL_SIGNING_KEY": {
+        "astra-dev-model-signing-key-not-for-production-2026",
+    },
     "DATABASE_URL_PASSWORD": {
         "astra_secret_password",
     },
@@ -28,6 +31,7 @@ _DEV_DEFAULT_SECRETS = {
 _DEV_FALLBACK_FERNET_KEY = base64.urlsafe_b64encode(
     hashlib.sha256(b"astra-dev-webhook-fernet-key-2026").digest()
 ).decode("ascii")
+_DEV_FALLBACK_MODEL_SIGNING_KEY = "astra-dev-model-signing-key-not-for-production-2026"
 
 
 def _is_valid_fernet_key(val: Optional[str]) -> bool:
@@ -106,6 +110,10 @@ class Settings(BaseSettings):
         default=None,
         description="Fernet key used to encrypt per-project webhook secrets (required outside dev/test).",
     )
+    MODEL_SIGNING_KEY: Optional[str] = Field(
+        default=None,
+        description="HMAC-SHA256 signing key for ML model sidecars (required outside dev/test).",
+    )
     ALLOW_GLOBAL_WEBHOOK_SECRET: Optional[bool] = Field(
         default=None,
         description="Enable legacy global GITHUB_WEBHOOK_SECRET webhook routes (defaults False outside dev/test).",
@@ -133,6 +141,18 @@ class Settings(BaseSettings):
             return _DEV_FALLBACK_FERNET_KEY.encode("ascii")
         raise ValueError("WEBHOOK_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
 
+    def get_effective_model_signing_key(self) -> bytes:
+        if self.MODEL_SIGNING_KEY and not _is_unsafe_secret(
+            self.MODEL_SIGNING_KEY, _DEV_DEFAULT_SECRETS["MODEL_SIGNING_KEY"]
+        ):
+            return self.MODEL_SIGNING_KEY.strip().encode("utf-8")
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            if self.MODEL_SIGNING_KEY and self.MODEL_SIGNING_KEY.strip():
+                return self.MODEL_SIGNING_KEY.strip().encode("utf-8")
+            return _DEV_FALLBACK_MODEL_SIGNING_KEY.encode("utf-8")
+        raise ValueError("MODEL_SIGNING_KEY must be set to a non-default secret outside development.")
+
     def _find_default_secrets(self) -> List[str]:
         flagged: List[str] = []
         if _is_unsafe_secret(self.JWT_SECRET, _DEV_DEFAULT_SECRETS["JWT_SECRET"]):
@@ -147,6 +167,10 @@ class Settings(BaseSettings):
             or not _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY)
         ):
             flagged.append("WEBHOOK_ENCRYPTION_KEY")
+        if not self.MODEL_SIGNING_KEY or _is_unsafe_secret(
+            self.MODEL_SIGNING_KEY, _DEV_DEFAULT_SECRETS["MODEL_SIGNING_KEY"]
+        ):
+            flagged.append("MODEL_SIGNING_KEY")
         parsed_db = urlparse(self.DATABASE_URL or "")
         if parsed_db.password is not None and _is_unsafe_secret(
             parsed_db.password, _DEV_DEFAULT_SECRETS["DATABASE_URL_PASSWORD"]

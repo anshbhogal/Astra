@@ -23,9 +23,41 @@ interface AuthState {
   logout: () => void;
   bootstrapSession: () => Promise<void>;
   setSessionExpired: (expired: boolean) => void;
+  expireSessionOnce: () => void;
 }
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+
+let inflightRefreshPromise: Promise<{ access_token: string; user: User } | null> | null = null;
+
+async function runWithNavigatorLock<T>(fn: () => Promise<T>): Promise<T> {
+  const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+  const locks = nav && (nav as Navigator & { locks?: LockManager }).locks;
+  if (locks && typeof locks.request === 'function') {
+    return locks.request('astra-refresh', { mode: 'exclusive' }, fn);
+  }
+  return fn();
+}
+
+export async function refreshSessionSingleFlight(): Promise<{ access_token: string; user: User }> {
+  if (!inflightRefreshPromise) {
+    inflightRefreshPromise = runWithNavigatorLock(async () => {
+      const res = await axios.post(
+        `${API_BASE_URL}/api/v1/auth/refresh`,
+        {},
+        { withCredentials: true }
+      );
+      return res.data;
+    }).finally(() => {
+      inflightRefreshPromise = null;
+    });
+  }
+  const data = await inflightRefreshPromise;
+  if (!data || !data.access_token) {
+    throw new Error('Refresh response missing access_token');
+  }
+  return data;
+}
 
 // Purge any legacy token keys from localStorage so access tokens exist in memory only.
 try {
@@ -107,12 +139,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return;
     }
     try {
-      const res = await axios.post(
-        `${API_BASE_URL}/api/v1/auth/refresh`,
-        {},
-        { withCredentials: true }
-      );
-      const { access_token, user } = res.data || {};
+      const { access_token, user } = await refreshSessionSingleFlight();
       if (access_token && user) {
         try {
           localStorage.setItem('astra_user', JSON.stringify(user));
@@ -133,5 +160,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
   setSessionExpired: (expired: boolean) => {
     set({ isSessionExpired: expired });
+  },
+  expireSessionOnce: () => {
+    if (get().isSessionExpired && get().token === null) {
+      return;
+    }
+    try {
+      localStorage.removeItem('astra_token');
+      localStorage.removeItem('token');
+      localStorage.removeItem('astra_user');
+    } catch {
+      // Ignore storage errors
+    }
+    set({ user: null, token: null, isSessionExpired: true, isAuthInitializing: false });
   },
 }));

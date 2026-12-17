@@ -74,10 +74,10 @@ def test_ws6a_ml_model_uuid_version_and_sha256_sidecar(tmp_path):
         with pytest.raises(ValueError):
             prioritizer.load_model(valid_pid, version=bad_ver)
 
-    # Save writes SHA-256 sidecar and load_model verifies it
+    # Save writes HMAC-SHA256 sidecar and load_model verifies it
     saved_path = Path(prioritizer.save_model(valid_pid, version="v1.0"))
-    sidecar = Path(str(saved_path) + ".sha256")
-    assert sidecar.is_file(), "Expected .sha256 sidecar next to saved joblib model"
+    sidecar = Path(str(saved_path) + ".hmac")
+    assert sidecar.is_file(), "Expected .hmac sidecar next to saved joblib model"
 
     fresh = XGBoostTestPrioritizer(model_dir=str(tmp_path))
     assert fresh.load_model(valid_pid, version="v1.0") is True

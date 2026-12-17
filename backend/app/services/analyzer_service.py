@@ -307,14 +307,38 @@ async def run_project_unit_tests(
             reuse_existing = True
             generated_file_sha = None
 
+    # Generate tests and persist generated_test_sha256 BEFORE sandbox execution so an outage
+    # never leaves an untracked test_unit_astra.py attributed as USER on subsequent runs.
+    gen_test_file, synth_skipped_count, synth_skipped_reasons = UnitTestExecutor.prepare_repo_tests(
+        repo_dir,
+        contracts,
+        reuse_existing_test_file=reuse_existing,
+    )
+    if not reuse_existing and gen_path.is_file():
+        generated_file_sha = _hl.sha256(gen_path.read_bytes()).hexdigest()
+        if not existing_suite:
+            existing_suite = TestSuite(
+                project_id=project.id,
+                analysis_id=analysis.id if analysis else None,
+                name="Multi-Layer Unit Test Suite",
+                description="Contract and smoke invariant checks synthesized from AST signatures and annotations.",
+                total_cases=0,
+                version="1.0.0",
+                is_immutable=True,
+                generated_test_sha256=generated_file_sha,
+            )
+            db.add(existing_suite)
+        else:
+            existing_suite.generated_test_sha256 = generated_file_sha
+        await db.commit()
+
     try:
-        exec_result = UnitTestExecutor.execute_for_repo(
+        exec_result = UnitTestExecutor.run_prepared_tests(
             repo_dir,
-            contracts,
-            reuse_existing_test_file=reuse_existing,
+            gen_test_file,
+            synth_skipped_count=synth_skipped_count,
+            synth_skipped_reasons=synth_skipped_reasons,
         )
-        if not reuse_existing and gen_path.is_file():
-            generated_file_sha = _hl.sha256(gen_path.read_bytes()).hexdigest()
         # Commit generated unit tests inside scratch git repo when freshly synthesized
         repo_path_obj = Path(repo_dir)
         dot_git_dir = repo_path_obj / ".git"
@@ -502,7 +526,48 @@ async def run_project_unit_tests(
         "generation_scope": getattr(exec_result, "generation_scope", "contract_smoke"),
         "skipped_generation_count": exec_result.skipped_generation_count,
         "skipped_generation_reasons": exec_result.skipped_generation_reasons,
+        "using_edited_test_file": bool(reuse_existing),
         "test_outcomes": exec_result.test_outcomes,
         "raw_stdout": exec_result.raw_stdout,
         "exit_code": exec_result.exit_code
+    }
+
+
+async def reset_generated_unit_tests(
+    db: AsyncSession, project_id: uuid.UUID, current_user: User
+) -> dict:
+    """Delete synthesized tests/generated/astra/test_unit_astra.py and clear stored hash."""
+    from app.models.domain import TestSuite
+
+    project = await get_project_by_id(db, project_id, current_user)
+    candidates = [
+        SCRATCH_BASE_DIR / str(project.id),
+        Path(f"/app/workspaces/{project.id}/repository"),
+    ]
+    deleted_file = False
+    for cand in candidates:
+        if not cand.exists() or cand.is_symlink():
+            continue
+        root_res = cand.resolve()
+        gen_file = (root_res / "tests" / "generated" / "astra" / "test_unit_astra.py").resolve(strict=False)
+        if gen_file.is_relative_to(root_res) and gen_file.is_file() and not gen_file.is_symlink():
+            gen_file.unlink()
+            deleted_file = True
+
+    suites = (
+        await db.execute(
+            select(TestSuite).where(
+                TestSuite.project_id == project.id,
+                TestSuite.generated_test_sha256.isnot(None),
+            )
+        )
+    ).scalars().all()
+    for s in suites:
+        s.generated_test_sha256 = None
+    await db.commit()
+
+    return {
+        "status": "RESET",
+        "deleted_file": deleted_file,
+        "cleared_suites": len(suites),
     }

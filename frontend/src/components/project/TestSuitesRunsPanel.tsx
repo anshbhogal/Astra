@@ -39,6 +39,8 @@ interface TestSuitesRunsPanelProps {
   serverIsRunning: boolean;
   serverPort: number | null;
   onRunUnitTests: () => void;
+  onResetGeneratedUnitTests?: () => void;
+  resettingGeneratedTests?: boolean;
   onGenerateSuite: () => void;
   onServerStateChange: (isRunning: boolean, port: number | null) => void;
   onViewSuite: (suite: TestSuite) => void;
@@ -70,6 +72,8 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
   serverIsRunning,
   serverPort,
   onRunUnitTests,
+  onResetGeneratedUnitTests,
+  resettingGeneratedTests = false,
   onGenerateSuite,
   onServerStateChange,
   onViewSuite,
@@ -174,6 +178,11 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
                 <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-field text-secondary border border-border-card shadow-tactile-sm">
                   {unitTestResult.generation_scope === 'contract_smoke' ? 'Contract & Smoke Checks' : 'Contract Checks'} • Offline
                 </span>
+                {unitTestResult.using_edited_test_file && (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-500 border border-amber-500/30 shadow-tactile-sm">
+                    Using edited test file
+                  </span>
+                )}
               </div>
               <p className="text-xs text-muted mt-0.5">
                 AST-synthesized contract and smoke checks executed in isolated runner sandbox.
@@ -181,6 +190,17 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
+              {unitTestResult.using_edited_test_file && onResetGeneratedUnitTests && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={onResetGeneratedUnitTests}
+                  disabled={resettingGeneratedTests}
+                  isLoading={resettingGeneratedTests}
+                >
+                  Reset Generated Tests
+                </Button>
+              )}
               <Button variant="ghost" size="sm" onClick={() => setShowStdout(!showStdout)}>
                 {showStdout ? 'Hide Logs' : 'View Pytest Stdout'}
               </Button>

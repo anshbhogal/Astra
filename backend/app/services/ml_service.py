@@ -21,6 +21,9 @@ from ml.healing.healing_engine import HealingEngine
 from ml.healing.versioning import SpecVersionManager
 
 
+MIN_REAL_TRAINING_ROWS = 20
+
+
 class MLService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -55,6 +58,8 @@ class MLService:
         # Save serialized model artifact to disk
         file_path = prioritizer.save_model(str(project_id), version=version)
 
+        training_data_nature = "REAL" if len(features_df) >= MIN_REAL_TRAINING_ROWS else "NONE"
+
         # Register MLModelArtifactModel in DB
         artifact = MLModelArtifactModel(
             project_id=project_id,
@@ -66,7 +71,7 @@ class MLService:
             metrics={
                 "sample_count": len(features_df),
                 "train_res": train_res,
-                "training_data_nature": "REAL",
+                "training_data_nature": training_data_nature,
             },
             file_path=file_path,
             status="ACTIVE",
@@ -79,7 +84,7 @@ class MLService:
             "model_id": str(artifact.id),
             "model_type": prioritizer.algorithm,
             "is_trained": True,
-            "training_data_nature": "REAL",
+            "training_data_nature": training_data_nature,
             "algorithm": prioritizer.algorithm,
             "file_path": file_path,
             "sample_count": len(features_df),
@@ -113,8 +118,18 @@ class MLService:
                 .limit(1)
             )
             art = (await self.db.execute(art_stmt)).scalar_one_or_none()
-            nature = (art.metrics or {}).get("training_data_nature") if art else None
-            training_data_nature = nature if nature in ("REAL", "SIMULATED") else "REAL"
+            art_metrics = (art.metrics or {}) if art else {}
+            nature = art_metrics.get("training_data_nature")
+            try:
+                sample_count = int(art_metrics.get("sample_count") or 0)
+            except (TypeError, ValueError):
+                sample_count = 0
+            if nature == "SIMULATED":
+                training_data_nature = "SIMULATED"
+            elif nature == "REAL" and sample_count >= MIN_REAL_TRAINING_ROWS:
+                training_data_nature = "REAL"
+            else:
+                training_data_nature = "NONE"
 
         if features_df.empty:
             return {

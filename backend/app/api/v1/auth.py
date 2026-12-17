@@ -48,6 +48,24 @@ def _should_use_secure_cookie(request: Request) -> bool:
     )
 
 
+def _verify_csrf_origin(request: Request) -> None:
+    """Reject /auth/refresh and /auth/logout requests carrying a disallowed Origin header."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    normalized_origin = origin.strip().rstrip("/").lower()
+    allowed_origins = {
+        o.strip().rstrip("/").lower()
+        for o in (settings.CORS_ORIGINS or [])
+        if isinstance(o, str) and o.strip()
+    }
+    if not normalized_origin or normalized_origin == "null" or normalized_origin not in allowed_origins:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origin not allowed for cookie authentication.",
+        )
+
+
 @router.post("/login", response_model=Token)
 @limiter.limit("5/minute")
 async def login(
@@ -86,6 +104,7 @@ async def refresh_tokens(
     request: Request,
     response: Response,
     payload: Optional[RefreshTokenRequest] = None,
+    _: None = Depends(_verify_csrf_origin),
     db: AsyncSession = Depends(get_db)
 ):
     """Rotate refresh token and issue new 15-minute access token."""
@@ -125,6 +144,7 @@ async def refresh_tokens(
 async def logout(
     request: Request,
     response: Response,
+    _: None = Depends(_verify_csrf_origin),
     token: str = Depends(oauth2_scheme),
     current_user: User = Depends(get_current_user)
 ):
