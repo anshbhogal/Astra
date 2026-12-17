@@ -3,7 +3,7 @@ Pydantic v2 Schemas for Advanced Test Suite Generation & Generation Jobs.
 """
 
 from pydantic import BaseModel, Field
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 from datetime import datetime
 from engine.generator.strategy import StrategyPreset
 

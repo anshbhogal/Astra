@@ -5,7 +5,6 @@ Pydantic Validation Schemas for Requirement Intelligence APIs.
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional
 from datetime import datetime
-import uuid
 
 
 class RequirementUploadRequest(BaseModel):

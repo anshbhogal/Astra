@@ -2,7 +2,6 @@
 Unit tests for numeric, string, format, collections, and security data generators.
 """
 
-import pytest
 from engine.schema.type_inferencer import SchemaInferencer
 from engine.generator.data_generators.numeric import NumericBoundaryGenerator
 from engine.generator.data_generators.string import StringBoundaryGenerator

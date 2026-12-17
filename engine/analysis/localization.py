@@ -5,8 +5,8 @@ Correlates normalized stack trace frames with Knowledge Graph nodes to output ra
 reasons, and attribution confidence metrics.
 """
 
-from typing import List, Tuple, Optional, Any
-from engine.analysis.models import ParsedException, StackFrame, FaultLocation, ReasoningType
+from typing import List, Tuple, Optional
+from engine.analysis.models import ParsedException, FaultLocation, ReasoningType
 from engine.analyzer.knowledge_graph import ProjectKnowledgeGraph
 
 

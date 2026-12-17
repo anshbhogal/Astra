@@ -2,7 +2,7 @@
 Requirement-to-Endpoint Mapper with Multi-Signal Status Assignment.
 """
 
-from typing import List, Dict, Any
+from typing import List
 from app.models.domain import DiscoveredEndpoint
 from engine.intelligence.models import (
     RequirementSpec, RequirementEndpointMapping, MappingStatus, RequirementStatus

@@ -6,8 +6,8 @@ calculating deterministic bounding regions, scopes, local symbol tables, and AST
 """
 
 import ast
-from dataclasses import dataclass, field
-from typing import Any, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import List, Optional, Set
 
 from engine.repair.context import compute_ast_node_hash
 

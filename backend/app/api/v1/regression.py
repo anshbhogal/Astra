@@ -1,10 +1,9 @@
 """REST Router for Phase 8 Selective Regression Engine & Change Impact Analysis."""
 
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import Optional
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -24,7 +23,7 @@ class AnalyzeRegressionRequest(BaseModel):
     async_mode: bool = Field(False, description="Whether to dispatch to Celery background task")
 
 
-from app.core.permissions import get_project_or_403, record_task_owner, require_owned_resource, require_project_access
+from app.core.permissions import get_project_or_403, require_owned_resource, require_project_access
 
 
 async def _verify_project_access(project_id: uuid.UUID, current_user: User, db: AsyncSession) -> Project:

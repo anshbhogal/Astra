@@ -1,6 +1,6 @@
 """Quarantine Recommendation & Non-Blocking Execution Manager."""
 
-from typing import List, Dict, Any
+from typing import Dict, Any
 from ml.common.schemas import FlakinessEvalResult
 
 

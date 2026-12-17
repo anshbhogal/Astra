@@ -1,4 +1,3 @@
-import pytest
 from engine.cicd.quality_gate import QualityGateEvaluator
 
 

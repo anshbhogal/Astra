@@ -1,9 +1,8 @@
 """Deterministic Heuristic Prioritization Baselines."""
 
-import random
 import numpy as np
 import pandas as pd
-from typing import List, Dict, Any
+from typing import List
 
 from ml.common.schemas import PrioritizedItem, RankingStrategy
 

@@ -3,7 +3,7 @@ Supports Personal Access Tokens (PAT) and GitHub App installation access tokens.
 """
 
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Optional
+from typing import Dict, Optional
 import time
 import jwt
 

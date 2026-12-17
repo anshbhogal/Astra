@@ -1,7 +1,7 @@
 """
 Sample FastAPI target application fixture for Phase 3.5 E2E hardening tests.
 """
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException
 import asyncio
 
 app = FastAPI(title="ASTRA Hardening Target Fixture")

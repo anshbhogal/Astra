@@ -5,7 +5,7 @@ E2E Integration Test Suite for Phase 4 Advanced Rule-Based Generator Engine.
 import pytest
 import uuid
 from httpx import AsyncClient
-from app.models.domain import DiscoveredEndpoint, ProjectAnalysis
+from app.models.domain import DiscoveredEndpoint
 
 
 @pytest.mark.asyncio

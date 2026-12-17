@@ -31,7 +31,6 @@ from app.models.domain import (
     UserRole,
 )
 from app.services.ml_service import MLService
-from engine.cicd.hmac_validator import HMACValidator
 from ml.prioritization.prioritizer import XGBoostTestPrioritizer
 
 
@@ -174,7 +173,7 @@ async def test_ws6b0_webhook_canonical_key_redis_counter_and_isolation(
     client: AsyncClient, db_session: AsyncSession
 ):
     from app.core.rate_limit import limiter
-    from app.core.webhook_crypto import canonicalize_webhook_project_key, enforce_failed_sig_limit
+    from app.core.webhook_crypto import canonicalize_webhook_project_key
 
     raw_uid = str(uuid.uuid4()).upper()
     assert canonicalize_webhook_project_key(f"  {raw_uid}  ") == raw_uid.lower()

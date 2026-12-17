@@ -6,7 +6,7 @@ Synthesizes null/None guards for NoneType dereferences (AttributeError & TypeErr
 
 import ast
 import re
-from typing import List, Optional
+from typing import List
 
 from engine.repair.ast_pinpointer import ASTTargetContext
 from engine.repair.mutators.base import BaseMutator, generate_unidiff

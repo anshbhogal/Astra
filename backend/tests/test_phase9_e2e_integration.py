@@ -9,17 +9,14 @@ import hmac
 import hashlib
 import json
 from httpx import AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.domain import (
-    User, Project, TestSuite, TestCase, WebhookEventModel, CIPipelineRunModel, NotificationChannelModel, LanguageFramework
+    User, Project, TestSuite, TestCase, LanguageFramework
 )
 from app.services.cicd_service import CICDService
 from app.core.security import create_access_token
-from engine.cicd.hmac_validator import HMACValidator
-from engine.cicd.quality_gate import QualityGateEvaluator
 
 
 @pytest.mark.asyncio

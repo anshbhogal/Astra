@@ -1,6 +1,6 @@
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 import jsonschema
-from engine.models.test_spec import TestSpecification, AssertionRule, AssertionType
+from engine.models.test_spec import TestSpecification, AssertionType
 
 
 class AssertionEvaluator:

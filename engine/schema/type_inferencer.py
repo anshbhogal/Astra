@@ -3,7 +3,7 @@ SchemaInferencer: Converts AST endpoints, Pydantic models, and type annotations
 into NormalizedFieldSchema objects with property-level InferredValue provenance.
 """
 
-from typing import List, Dict, Any, Optional
+from typing import List, Any, Optional
 from engine.schema.models import (
     NormalizedFieldSchema,
     FieldType,

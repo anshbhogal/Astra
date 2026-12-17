@@ -4,7 +4,7 @@ Computes selection recall, precision, false negative rate, and time savings.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Set, Any
+from typing import List, Dict, Any
 from engine.regression.selective_selector import SelectionResult
 
 

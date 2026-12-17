@@ -2,7 +2,7 @@
 import pytest
 from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.models.domain import Base, DiscoveredEndpoint, AuditLog, TestRun, TestResult
+from app.models.domain import DiscoveredEndpoint, AuditLog, TestRun, TestResult
 
 TestRun.__test__ = False
 TestResult.__test__ = False

@@ -10,7 +10,6 @@ Create Date: 2026-10-11 18:45:00.000000
 
 from typing import Sequence, Union
 from alembic import op
-import sqlalchemy as sa
 
 revision: str = "0013_canonical_constraints"
 down_revision: Union[str, None] = "0012_legacy_compatibility"

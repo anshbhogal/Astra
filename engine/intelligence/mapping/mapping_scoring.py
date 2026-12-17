@@ -2,7 +2,7 @@
 Multi-Signal Endpoint Mapping Scoring Engine.
 """
 
-from typing import List, Dict, Any, Tuple
+from typing import List
 from app.models.domain import DiscoveredEndpoint
 from engine.intelligence.models import RequirementSpec, RequirementEndpointMapping, MappingStatus
 

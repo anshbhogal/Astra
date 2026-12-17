@@ -1,6 +1,5 @@
 """Unit tests for ML Dataset Builder, Feature Extractor, and Temporal Splitter."""
 
-import pytest
 import pandas as pd
 from datetime import datetime, timedelta
 

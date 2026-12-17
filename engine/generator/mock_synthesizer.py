@@ -6,8 +6,6 @@ Generates shape-accurate fakes and point-of-use fixtures for AI/ML and I/O libra
 
 from __future__ import annotations
 
-import os
-from typing import Dict, List, Any
 
 
 class MockSynthesizer:

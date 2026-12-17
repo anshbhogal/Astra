@@ -1,4 +1,3 @@
-import pytest
 from engine.cicd.event_abstraction import GitHubEventAdapter
 
 

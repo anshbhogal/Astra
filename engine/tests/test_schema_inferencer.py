@@ -2,7 +2,6 @@
 Unit tests for SchemaInferencer and property-level InferredValue provenance.
 """
 
-import pytest
 from engine.schema.type_inferencer import SchemaInferencer
 from engine.schema.models import FieldType
 

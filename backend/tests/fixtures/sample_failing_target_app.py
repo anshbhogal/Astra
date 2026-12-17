@@ -4,8 +4,7 @@ Emits 10+ failure endpoints covering all Phase 6 taxonomic failure categories an
 """
 
 import time
-from fastapi import FastAPI, HTTPException, Response, status
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, status
 
 sample_failing_app = FastAPI(title="Phase 6 Golden Target App")
 

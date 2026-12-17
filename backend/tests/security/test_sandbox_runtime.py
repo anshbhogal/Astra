@@ -1,7 +1,6 @@
 """Runtime security verification tests for WS3b against a live sandbox_runner."""
 
 import os
-import time
 import uuid
 from pathlib import Path
 import httpx

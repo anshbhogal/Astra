@@ -7,8 +7,8 @@ Evaluates whether a test execution:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
-from benchmark_apps.catalog import GroundTruthBug, DefectCategory
+from typing import Any, Dict, Optional
+from benchmark_apps.catalog import GroundTruthBug
 from engine.evaluation.execution_profiles import ProfileExecutionResult
 
 

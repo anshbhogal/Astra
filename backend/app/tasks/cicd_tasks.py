@@ -2,7 +2,7 @@
 
 import asyncio
 import uuid
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
 from app.core.celery_app import celery_app
 from app.db.session import async_session_factory

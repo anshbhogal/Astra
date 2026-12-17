@@ -1,5 +1,4 @@
 import logging
-import pytest
 from engine.analyzer.parsers.python_ast import PythonASTParser
 from engine.analyzer.endpoint_extractor import EndpointExtractor
 

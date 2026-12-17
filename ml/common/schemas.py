@@ -1,6 +1,6 @@
 """ML Common Schemas & Data Contracts."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Dict, Any, Optional
 from enum import Enum
 

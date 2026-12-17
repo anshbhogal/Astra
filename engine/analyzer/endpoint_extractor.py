@@ -2,7 +2,6 @@ import ast
 import logging
 import posixpath
 import re
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from engine.analyzer.models.endpoint import APIEndpoint, APIParameter

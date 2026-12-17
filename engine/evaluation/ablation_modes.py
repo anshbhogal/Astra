@@ -10,8 +10,8 @@ Implements 5 standardized evaluation modes:
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
-from benchmark_apps.catalog import GroundTruthBug, BenchmarkBugCatalog
+from typing import Any, Dict, List, Optional
+from benchmark_apps.catalog import BenchmarkBugCatalog
 
 
 class OperationalMode(str, Enum):

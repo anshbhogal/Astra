@@ -2,7 +2,6 @@
 Unit tests for Phase 6 Structural Diff Isolator
 """
 
-import pytest
 from engine.analysis.diff.json_diff_isolator import JsonDiffIsolator
 from engine.analysis.models import DiffType
 

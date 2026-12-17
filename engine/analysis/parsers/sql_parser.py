@@ -4,8 +4,8 @@ Parses SQLSTATE codes and database constraint errors into normalized ParsedExcep
 """
 
 import re
-from typing import Optional, List
-from engine.analysis.models import ParsedException, StackFrame
+from typing import Optional
+from engine.analysis.models import ParsedException
 from engine.analysis.parsers.base import BaseStackTraceParser
 
 

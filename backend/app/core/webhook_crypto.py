@@ -1,14 +1,12 @@
 """Per-project webhook secret generation, Fernet encryption, and repository/HMAC helpers."""
 
-import hmac
-import hashlib
 import secrets
 import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException, Request, status
 from slowapi.util import get_remote_address
 from sqlalchemy import select

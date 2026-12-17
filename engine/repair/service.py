@@ -7,14 +7,13 @@ Sandbox -> Zero-Observed-Regression Gate -> Candidate Ranking.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 from uuid import UUID, uuid4
 
-from engine.repair.ast_pinpointer import ASTPinpointer, ASTTargetContext
+from engine.repair.ast_pinpointer import ASTPinpointer
 from engine.repair.context import (
     RepairContext,
     RepairScope,
-    compute_dict_hash,
 )
 from engine.repair.eligibility_policy import RepairEligibilityPolicy
 from engine.repair.llm_synthesizer import LLMSynthesizer

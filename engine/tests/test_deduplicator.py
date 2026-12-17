@@ -2,7 +2,6 @@
 Unit tests for PayloadDeduplicator multi-part SHA256 payload fingerprinting.
 """
 
-import pytest
 from engine.generator.deduplicator import PayloadDeduplicator
 from engine.models.test_spec import TestSpecification, TestType
 

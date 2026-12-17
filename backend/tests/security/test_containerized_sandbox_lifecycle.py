@@ -6,7 +6,6 @@ isolated astra_sandbox_runner service.
 """
 
 import ast
-import asyncio
 import os
 import time
 import uuid
@@ -394,7 +393,7 @@ def test_mock_server_security_isolation_labels_and_config():
             assert hcfg.get("Memory") == 512 * 1024 * 1024
             assert hcfg.get("PidsLimit") == 64
             assert hcfg.get("NanoCpus") == 1_000_000_000
-        except Exception as e:
+        except Exception:
             # If docker library cannot reach daemon directly from test container, that is acceptable
             # (test ran against sandbox_runner API)
             pass

@@ -1,5 +1,4 @@
 import ast
-from pathlib import Path
 from typing import List, Dict, Any, Optional
 from engine.analyzer.parsers.base import BaseASTParser
 from engine.analyzer.models.function import FunctionInfo

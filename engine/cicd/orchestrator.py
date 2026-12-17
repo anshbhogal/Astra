@@ -3,7 +3,7 @@ Orchestrates state machine transitions for CIPipelineRun records and enforces 'n
 """
 
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Any
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.domain import CIPipelineRunModel, CIPipelineStatus

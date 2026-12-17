@@ -2,7 +2,6 @@
 E2E Integration unit tests for Phase 6 Root Cause Analyzer Orchestrator
 """
 
-import pytest
 from engine.analysis.root_cause_analyzer import RootCauseAnalyzer
 from engine.analysis.models import FailureCategory, ReasoningType
 

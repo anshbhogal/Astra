@@ -5,7 +5,7 @@ from engine.evaluation.ablation_modes import OperationalMode, TestBudget, Ablati
 from engine.evaluation.bug_matcher import BugMatcher
 from engine.evaluation.execution_profiles import ProfileExecutionResult
 from engine.evaluation.benchmark_runner import BenchmarkRunner
-from benchmark_apps.catalog import BenchmarkBugCatalog, DefectCategory, DefectSeverity, GroundTruthBug
+from benchmark_apps.catalog import BenchmarkBugCatalog
 
 
 def test_ablation_mode_generator():

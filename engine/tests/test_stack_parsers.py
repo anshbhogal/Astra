@@ -2,7 +2,6 @@
 Unit tests for Phase 6 Stack Trace & Log Parsers
 """
 
-import pytest
 from engine.analysis.parsers.python_parser import PythonStackTraceParser
 from engine.analysis.parsers.nodejs_parser import NodejsStackTraceParser
 from engine.analysis.parsers.java_parser import JavaStackTraceParser

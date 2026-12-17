@@ -1,17 +1,17 @@
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete
+from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.db.session import get_db
 from app.models.domain import User, UserRole, Project, ProjectMember, AuditLog
-from app.schemas.auth import UserResponse, AdminUserCreate
+from app.schemas.auth import AdminUserCreate
 from app.core.security import get_password_hash
 from app.core.rbac import require_roles
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 
 router = APIRouter(prefix="/admin", tags=["Admin Management"])
 

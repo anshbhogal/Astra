@@ -1,7 +1,6 @@
 """WS4b failing-first & permanent security tests: TLS verify_ssl/SNI, ASGITransport pinning, Git clone flags."""
 
 import datetime as _dt
-import ipaddress
 import socket
 import ssl
 import threading

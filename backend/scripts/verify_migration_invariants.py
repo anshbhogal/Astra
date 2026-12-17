@@ -10,7 +10,7 @@ import json
 import logging
 from typing import Any, Dict, List
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from app.db.session import AsyncSessionLocal
 from app.models.canonical import (

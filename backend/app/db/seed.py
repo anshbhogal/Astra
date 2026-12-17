@@ -1,6 +1,5 @@
 import os
 import asyncio
-import sys
 from sqlalchemy import select
 from app.db.session import AsyncSessionLocal, engine, Base
 from app.models.domain import User, UserRole, Project, LanguageFramework

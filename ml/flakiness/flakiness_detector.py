@@ -1,7 +1,7 @@
 """Flakiness Score Calculator & Detector Engine."""
 
 import numpy as np
-from typing import List, Dict, Any
+from typing import List
 
 from ml.common.schemas import FlakinessEvalResult
 from ml.flakiness.state_machine import FlakinessStateMachine

@@ -1,6 +1,4 @@
 """Tests for Soft Deletes & Cascade Deletion Safeguards (P3-3)."""
-import uuid
-from datetime import datetime, timezone
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select

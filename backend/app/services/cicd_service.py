@@ -13,10 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.webhook_crypto import decrypt_notification_target, encrypt_notification_target
 from app.models.domain import (
-    Project, WebhookEventModel, CIPipelineRunModel, NotificationChannelModel, NotificationDeliveryModel,
+    WebhookEventModel, NotificationChannelModel, NotificationDeliveryModel,
     CIPipelineStatus
 )
-from engine.cicd.event_abstraction import CIPipelineEvent, GitHubEventAdapter
+from engine.cicd.event_abstraction import GitHubEventAdapter
 from engine.cicd.github_service import GitHubService
 from engine.cicd.pr_commenter import PRCommenter
 from engine.cicd.quality_gate import QualityGateEvaluator, QualityGateResult

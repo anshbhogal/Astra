@@ -1,12 +1,11 @@
 """Dataset Builder querying DB history and building ML DataFrames."""
 
 import uuid
-from typing import List, Dict, Any, Optional
 import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import TestResult, TestCase, TestRun, FailureAnalysisModel
+from app.models.domain import TestResult, TestRun, FailureAnalysisModel
 from ml.features.feature_extractor import FeatureExtractor
 from ml.dataset.validator import LeakageValidator
 

@@ -1,7 +1,7 @@
 """Human-in-the-Loop Test Healing Engine Orchestrator."""
 
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import List
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 

@@ -6,18 +6,14 @@ Computes the complete confusion matrix (TP, FP, TN, FN), statistical metrics,
 and bootstrap confidence intervals.
 """
 
-import asyncio
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from benchmark_apps.catalog import (
     BenchmarkBugCatalog,
-    GroundTruthBug,
-    NegativeControl,
     DefectSeverity,
-    DefectCategory,
     BenchmarkExecutionProfile
 )
 from benchmark_apps.base_app import BenchmarkEnvironment
@@ -27,8 +23,8 @@ from benchmark_apps.student_service.app import app as stud_app, reset_student_db
 from benchmark_apps.banking_service.app import app as bank_app, reset_banking_db
 
 from engine.evaluation.ablation_modes import OperationalMode, TestBudget, AblationModeGenerator
-from engine.evaluation.execution_profiles import ExecutionProfileRunner, ProfileExecutionResult
-from engine.evaluation.bug_matcher import BugMatcher, BugMatchResult
+from engine.evaluation.execution_profiles import ExecutionProfileRunner
+from engine.evaluation.bug_matcher import BugMatcher
 
 
 @dataclass

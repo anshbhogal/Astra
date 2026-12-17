@@ -1,7 +1,6 @@
 """Security tests for Phase 1 Task P1-3: JWT, Refresh Tokens, and Revocation."""
 
 import uuid
-from datetime import datetime, timezone, timedelta
 import pytest
 from httpx import AsyncClient
 from pydantic import ValidationError

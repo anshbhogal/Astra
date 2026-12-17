@@ -4,7 +4,7 @@ Calculates telemetry metrics (reduction %, estimated time saved, confidence scor
 """
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Set, Any, Optional
+from typing import List, Dict, Set, Any
 from engine.regression.test_impact_mapper import MappedTestCase
 from engine.regression.safety_gate import SafetyCheckResult
 

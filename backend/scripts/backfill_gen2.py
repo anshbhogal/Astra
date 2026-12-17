@@ -9,22 +9,17 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from sqlalchemy import select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import select
 
 from app.db.session import AsyncSessionLocal
 from app.models.canonical import (
     G2Build,
     G2Defect,
-    G2DefectOccurrence,
     G2Environment,
     G2ExecutionAttempt,
     G2ExecutionJob,
-    G2Requirement,
-    G2RequirementVersion,
     G2TestDefinition,
     G2TestDefinitionVersion,
     G2TestResult,
@@ -34,7 +29,6 @@ from app.models.canonical import (
 )
 from app.models.domain import (
     DefectClusterModel,
-    FailureAnalysisModel,
     Project,
     TestCase,
     TestResult as LegacyTestResult,

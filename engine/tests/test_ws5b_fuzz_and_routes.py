@@ -4,7 +4,6 @@ import time
 from types import SimpleNamespace
 
 from engine.analyzer.endpoint_extractor import EndpointExtractor
-from engine.analyzer.models.function import FunctionInfo
 from engine.analyzer.parsers.python_ast import PythonASTParser
 from engine.analyzer.function_extractor import FunctionContract, ParameterSchema
 from engine.generator import unit_test_synthesizer as uts

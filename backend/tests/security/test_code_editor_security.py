@@ -1,12 +1,11 @@
 """Security tests for Code Studio path traversal and workspace isolation (P4-3)."""
 import os
-import uuid
 import pytest
 from pathlib import Path
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import User, UserRole, Project, LanguageFramework
+from app.models.domain import User, Project, LanguageFramework
 
 
 @pytest.mark.asyncio

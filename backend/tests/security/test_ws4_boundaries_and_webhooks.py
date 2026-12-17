@@ -3,9 +3,7 @@
 import hashlib
 import hmac
 import json
-import os
 import uuid
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -17,8 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.code_editor import safe_resolve
 from app.core.config import Settings, settings
 from app.models.canonical import G2Defect, G2RepairCandidate, G2RepairJob, G2RepairPullRequest
-from app.models.domain import LanguageFramework, Project, ProjectAnalysis, AnalysisStatus, User, UserRole, WebhookEventModel
-from app.core.security import get_password_hash
+from app.models.domain import LanguageFramework, Project, User, WebhookEventModel
 
 
 def _sign(body: bytes, secret: str) -> str:

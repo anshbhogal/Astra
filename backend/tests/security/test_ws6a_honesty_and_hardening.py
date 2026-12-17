@@ -11,7 +11,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, get_password_hash
-from app.models.canonical import G2Defect, G2RepairCandidate, G2RepairJob, G2RepairVerification
+from app.models.canonical import G2Defect, G2RepairCandidate, G2RepairJob
 from app.models.domain import (
     DiscoveredEndpoint,
     LanguageFramework,

@@ -4,7 +4,7 @@ core engine decisions from external GitHub and notification dispatches.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import List
 
 
 @dataclass

@@ -1,12 +1,10 @@
-import os
 import pytest
 import uuid
 from contextlib import asynccontextmanager
 from httpx import AsyncClient
-from app.models.domain import DiscoveredEndpoint, ProjectAnalysis
+from app.models.domain import DiscoveredEndpoint
 from app.services.sandbox_server_service import SandboxServerService
 from app.tasks.execution_tasks import execute_test_run_pipeline
-from sqlalchemy import select
 
 
 @pytest.mark.asyncio

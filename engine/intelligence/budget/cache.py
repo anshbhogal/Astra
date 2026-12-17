@@ -3,8 +3,7 @@ LLM Response SHA256 Cache.
 """
 
 import hashlib
-import json
-from typing import Dict, Any, Optional
+from typing import Dict, Optional
 from engine.intelligence.providers.base import LLMResponse
 
 

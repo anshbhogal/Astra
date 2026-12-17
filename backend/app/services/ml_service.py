@@ -1,24 +1,20 @@
 """ML Service Layer Orchestrating ML Engines & DB Persistence."""
 
 import uuid
-from typing import List, Dict, Any, Optional
-import pandas as pd
-from sqlalchemy import select, update
+from typing import List, Dict, Any
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import (
-    Project, TestRun, TestCase, TestResult, FailureAnalysisModel,
-    MLModelArtifactModel, FlakyTestRecordModel, TestPriorityRankingModel,
-    HealingCandidateModel, FlakyTestStatus, HealingCandidateStatus
+    TestRun, TestResult, FailureAnalysisModel,
+    MLModelArtifactModel, FlakyTestRecordModel, FlakyTestStatus
 )
 from ml.dataset.builder import DatasetBuilder
 from ml.dataset.temporal_split import TemporalSplitter
 from ml.prioritization.prioritizer import XGBoostTestPrioritizer
 from ml.flakiness.flakiness_detector import FlakinessDetector
-from ml.flakiness.quarantine import QuarantineManager
 from ml.clustering.semantic_clusterer import SemanticFailureClusterer
 from ml.healing.healing_engine import HealingEngine
-from ml.healing.versioning import SpecVersionManager
 
 
 MIN_REAL_TRAINING_ROWS = 20

@@ -7,16 +7,10 @@ Patch Validation, Anti-Tampering, Zero-Observed-Regression Gate, and PR Dispatch
 
 import pytest
 import os
-import tempfile
-from uuid import uuid4
 
 from engine.repair.ast_pinpointer import ASTPinpointer
 from engine.repair.context import (
-    FaultLocationSnapshot,
-    RepairContext,
     RepairScope,
-    compute_candidate_hash,
-    compute_sha256_text,
 )
 from engine.repair.eligibility_policy import RepairEligibilityPolicy
 from engine.repair.mutators import (
@@ -29,7 +23,6 @@ from engine.repair.patch_validator import PatchValidator
 from engine.repair.pr_dispatcher import AutonomousPRDispatcher
 from engine.repair.regression_gate import ZeroObservedRegressionGate
 from engine.repair.sandbox_executor import SandboxExecutor
-from engine.repair.service import RepairJobService
 
 
 SAMPLE_PYTHON_CODE = """import os
@@ -962,7 +955,6 @@ class TestWS3dHardenings:
     async def test_get_changed_files_flags_pycache_and_untracked_files_with_nul(self, tmp_path):
         """WS3d (1): get_changed_files uses -z output and flags both app/x__pycache__.py and __pycache__/evil.pyc."""
         from pathlib import Path as _Path
-        from engine.repair.patch_validator import PatchSanityResult
         sha = self._init_git_repo(tmp_path, {
             "app/calc.py": "def f(payload):\n    return payload['k']\n",
             "tests/test_calc.py": "from app.calc import f\ndef test_f():\n    assert f({}) is None\n",

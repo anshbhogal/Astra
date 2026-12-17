@@ -1,4 +1,3 @@
-import pytest
 from engine.regression.selective_selector import SelectiveSelector
 from engine.regression.test_impact_mapper import MappedTestCase
 from engine.regression.safety_gate import SafetyCheckResult

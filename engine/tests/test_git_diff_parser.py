@@ -1,4 +1,3 @@
-import pytest
 from engine.regression.git_diff_parser import GitDiffParser
 
 

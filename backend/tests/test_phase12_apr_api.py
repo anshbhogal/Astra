@@ -162,7 +162,6 @@ async def test_real_flow_benchmark_git_workspace_and_apr_verified_candidate(
     """
     import shutil
     import subprocess
-    from pathlib import Path
     from benchmark_apps.git_fixture.setup_fixture import init_git_benchmark_fixture
     from app.api.v1 import repair as repair_api
 
@@ -335,7 +334,6 @@ async def test_real_unit_test_run_creates_defect_with_nodeid_and_repairs_to_veri
     from benchmark_apps.git_fixture.setup_fixture import init_git_benchmark_fixture
     from app.api.v1 import repair as repair_api
     from app.models.domain import TestResult
-    from app.models.canonical import G2DefectOccurrence
 
     origin_dir = tmp_path / "bench_origin_unit"
     init_git_benchmark_fixture(origin_dir)

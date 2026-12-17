@@ -1,4 +1,3 @@
-import pytest
 import hmac
 import hashlib
 from engine.cicd.hmac_validator import HMACValidator

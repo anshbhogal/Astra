@@ -12,11 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import (
     User, Project, TestSuite, TestCase, LanguageFramework,
-    RegressionAnalysisModel, CodeChangeManifestModel, EndpointImpactRecordModel, SelectiveExecutionRunModel
+    RegressionAnalysisModel, CodeChangeManifestModel
 )
 from app.services.regression_service import RegressionService
 from app.core.security import create_access_token
-from engine.regression.evaluators import RegressionOracleEvaluator
 
 
 @pytest.mark.asyncio

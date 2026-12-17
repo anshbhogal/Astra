@@ -3,16 +3,15 @@ Prioritization Metrics Evaluator (APFD vs Baseline Comparison & Multi-Cycle Expe
 """
 
 import json
-import math
 import os
 import random
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 import numpy as np
 import pandas as pd
 from scipy import stats
 
 from ml.common.metrics import compute_apfd, compute_apfd_distinct_faults, compute_ndcg_at_k
-from ml.common.schemas import PrioritizedItem, RankingStrategy
+from ml.common.schemas import RankingStrategy
 from ml.features.feature_extractor import FeatureExtractor
 from ml.prioritization.baseline import HeuristicPrioritizerBaseline
 from ml.prioritization.prioritizer import XGBoostTestPrioritizer

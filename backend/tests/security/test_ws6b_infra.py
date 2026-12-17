@@ -1,7 +1,5 @@
 """WS6b Infrastructure, Celery/Redis Resilience, Notification MultiFernet, Private Repos & Prod Profile Tests."""
 
-import json
-import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.fernet import Fernet
 from httpx import AsyncClient
-from sqlalchemy import event, select
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings

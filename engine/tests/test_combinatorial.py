@@ -2,7 +2,6 @@
 Unit tests for CombinatorialSynthesizer (N-wise algorithm).
 """
 
-import pytest
 from engine.schema.type_inferencer import SchemaInferencer
 from engine.generator.combinatorial import CombinatorialSynthesizer
 

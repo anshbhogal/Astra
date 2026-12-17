@@ -1,10 +1,8 @@
 import asyncio
-import mimetypes
 import os
 import re
 import shutil
 import subprocess
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.db.session import get_db
-from app.models.domain import User, UserRole, Project, ProjectMember, FailureAnalysisModel
+from app.models.domain import User, UserRole, Project, FailureAnalysisModel
 from app.core.permissions import require_project_access
 from app.core.security import get_current_user
 from app.core.rate_limit import limiter

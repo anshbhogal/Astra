@@ -1,5 +1,4 @@
 import time
-import pytest
 from engine.analyzer.parsers.python_ast import PythonASTParser
 
 SAMPLE_FASTAPI_CODE = """

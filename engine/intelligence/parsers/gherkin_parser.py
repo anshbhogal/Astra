@@ -4,11 +4,11 @@ Deterministic Gherkin Feature Parser & Step Classifier IR.
 
 import re
 import hashlib
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 from engine.intelligence.parsers.base import BaseRequirementParser
 from engine.intelligence.models import (
     RequirementSpec, RequirementType, RequirementSource, SourceLocation, BusinessRule,
-    GherkinScenario, GherkinScenarioStep
+    GherkinScenarioStep
 )
 
 

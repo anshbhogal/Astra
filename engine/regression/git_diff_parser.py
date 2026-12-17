@@ -4,7 +4,7 @@ Parses git diff outputs into structured file diff records with exact line range 
 
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict
 
 
 @dataclass

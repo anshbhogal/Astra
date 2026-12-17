@@ -3,20 +3,16 @@ Unit & Integration Verification Tests for Phase 5 Requirement Intelligence & AI 
 """
 
 import pytest
-import asyncio
 from uuid import uuid4
 from app.models.domain import DiscoveredEndpoint
 
-from engine.intelligence.models import RequirementSpec, RequirementSource, RequirementStatus, MappingStatus, LLMScenarioCandidate
+from engine.intelligence.models import RequirementSpec, RequirementSource, LLMScenarioCandidate
 from engine.intelligence.parsers.markdown_parser import MarkdownRequirementParser
 from engine.intelligence.parsers.gherkin_parser import GherkinRequirementParser
-from engine.intelligence.parsers.openapi_parser import OpenAPIRequirementParser
 from engine.intelligence.mapping.mapping_scoring import MappingScorer
-from engine.intelligence.mapping.requirement_mapper import RequirementMapper
 from engine.intelligence.security.sanitizer import PromptSanitizer
 from engine.intelligence.security.prompt_guard import PromptGuard
 from engine.intelligence.validators.scenario_validator import CandidateValidator
-from engine.intelligence.budget.budget_manager import AIBudgetManager
 from engine.intelligence.hybrid_suite_generator import HybridSuiteGenerator
 from engine.generator.strategy import TestGenerationStrategy, StrategyPreset
 from engine.generator.models import TestType, ParameterMutation, MutationReason

@@ -5,7 +5,6 @@ ports are strictly restricted to 127.0.0.1 loopback interfaces.
 
 import os
 import yaml
-import pytest
 
 
 def test_docker_compose_restricts_sensitive_ports():

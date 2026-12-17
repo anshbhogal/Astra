@@ -5,14 +5,14 @@ Service managing database persistence of failure analysis reports and defect clu
 correctly retrieving TestCase specifications and TestResult outcome fields.
 """
 
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.models.domain import FailureAnalysisModel, DefectClusterModel, TestResult, TestCase, TestOutcome, TestSuite
 from engine.analysis.root_cause_analyzer import RootCauseAnalyzer
 from engine.analysis.fingerprint import FingerprintEngine
-from engine.analysis.models import FailureAnalysis, DefectCluster
+from engine.analysis.models import FailureAnalysis
 
 
 class FailureAnalysisService:

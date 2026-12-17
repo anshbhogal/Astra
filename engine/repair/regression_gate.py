@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
 from engine.repair.patch_validator import PatchSanityResult, PatchValidator
-from engine.repair.sandbox_executor import ExecutionResult, SandboxExecutor
+from engine.repair.sandbox_executor import SandboxExecutor
 
 
 @dataclass

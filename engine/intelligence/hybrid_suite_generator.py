@@ -10,9 +10,8 @@ from engine.generator.models import TestScenario
 from engine.models.test_spec import TestSpecification
 from engine.generator.deduplicator import PayloadDeduplicator
 from engine.generator.prioritizer import TestPrioritizer
-from engine.compiler.test_compiler import TestCompiler
 
-from engine.intelligence.models import RequirementSpec, LLMScenarioCandidate
+from engine.intelligence.models import RequirementSpec
 from engine.intelligence.exploration.boundary_explorer import LLMBoundaryExplorer
 from engine.intelligence.validators.scenario_validator import CandidateValidator
 from engine.intelligence.budget.budget_manager import AIBudgetManager

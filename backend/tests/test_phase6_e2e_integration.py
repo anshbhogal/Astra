@@ -6,15 +6,13 @@ FailureAnalysisModel + DefectClusterModel -> REST API JSON serialization.
 
 import pytest
 import uuid
-from httpx import AsyncClient, ASGITransport
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.main import app
-from app.db.session import async_session_factory
 from app.models.domain import (
     User, Project, TestSuite, TestCase, TestRun, TestResult,
-    TestRunStatus, TestOutcome, TestType, FailureAnalysisModel, DefectClusterModel, LanguageFramework
+    TestRunStatus, TestOutcome, TestType, DefectClusterModel, LanguageFramework
 )
 from app.services.analysis_service import FailureAnalysisService
 from app.core.security import create_access_token

@@ -1,20 +1,17 @@
 """WS4c failing-first & permanent tests: exact host:port allowlist, source-safe redactor, clone hardening, SSRF is_global/NAT64/multi-IP retry, worktree limits & app/benchmark."""
 
-import asyncio
 import http.server
 import os
 import signal
-import socket
 import subprocess
 import threading
 import uuid
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
 
-from engine.analysis.redactor import EvidenceRedactor
 from engine.analyzer.repo_cloner import GitRepoCloner
 from engine.executor.health_checker import HealthChecker
 from engine.executor.httpx_runner import HTTPXTestRunner

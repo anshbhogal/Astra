@@ -2,7 +2,7 @@
 
 import pytest
 
-from engine.execution.sandbox_client import SandboxClient, SandboxResult
+from engine.execution.sandbox_client import SandboxClient
 
 
 def test_sandbox_client_fallback_execution(monkeypatch):
@@ -155,12 +155,10 @@ async def test_unit_test_outage_marks_run_failed_without_defects_or_clusters(
 ):
     """WS3a2 (2): Sandbox outage must mark TestRun FAILED and create 0 TestResults, 0 defects, 0 clusters."""
     import uuid
-    import os
     from sqlalchemy import select
     from app.models.domain import (
         Project, LanguageFramework, TestRun, TestRunStatus, TestResult, FailureAnalysisModel, DefectClusterModel
     )
-    from app.api.v1 import code_editor as code_editor_api
 
     proj = Project(
         id=uuid.uuid4(),

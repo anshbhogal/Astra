@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Any
 from engine.analyzer.models.function import FunctionInfo
 
 

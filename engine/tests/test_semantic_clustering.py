@@ -1,6 +1,5 @@
 """Unit tests for Dynamic Value Text Normalizer & Cosine DBSCAN Semantic Failure Clusterer."""
 
-import pytest
 from ml.clustering.normalizer import FailureTextNormalizer
 from ml.clustering.semantic_clusterer import SemanticFailureClusterer
 

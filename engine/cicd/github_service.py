@@ -2,9 +2,8 @@
 Manages GitHub Checks API runs, commit status updates, in-place PR comments, and rate-limit tracking.
 """
 
-import asyncio
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 import httpx
 from engine.cicd.github_credentials import GitHubCredentialProvider, PATCredentialProvider
 

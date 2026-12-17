@@ -1,7 +1,6 @@
-import pytest
 from engine.cicd.pr_commenter import PRCommenter
 from engine.cicd.quality_gate import QualityGateResult
-from engine.regression.selective_selector import SelectionResult, TestSelectionDetail
+from engine.regression.selective_selector import SelectionResult
 
 
 def test_pr_commenter_format():

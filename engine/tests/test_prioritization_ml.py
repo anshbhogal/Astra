@@ -4,7 +4,7 @@ import pytest
 import pandas as pd
 from ml.prioritization.prioritizer import XGBoostTestPrioritizer
 from ml.prioritization.baseline import HeuristicPrioritizerBaseline
-from ml.common.metrics import compute_apfd, compute_ndcg_at_k
+from ml.common.metrics import compute_apfd
 from ml.common.schemas import RankingStrategy
 
 

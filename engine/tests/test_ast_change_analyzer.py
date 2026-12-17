@@ -1,6 +1,5 @@
-import pytest
 from engine.regression.ast_change_analyzer import ASTChangeAnalyzer
-from engine.regression.git_diff_parser import FileDiff, ChangedSymbol
+from engine.regression.git_diff_parser import FileDiff
 
 
 def test_ast_change_analyzer_symbol_extraction():

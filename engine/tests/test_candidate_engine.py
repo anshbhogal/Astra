@@ -2,7 +2,6 @@
 Unit tests for Phase 6 Root Cause Candidate Engine
 """
 
-import pytest
 from engine.analysis.candidate_engine import RootCauseCandidateEngine
 from engine.analysis.models import (
     FailureCategory,

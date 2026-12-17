@@ -1,6 +1,5 @@
 """Unit tests for Flakiness State Machine and Quarantine Recommendation."""
 
-import pytest
 from ml.flakiness.state_machine import FlakinessStateMachine
 from ml.flakiness.flakiness_detector import FlakinessDetector
 from ml.flakiness.quarantine import QuarantineManager

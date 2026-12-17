@@ -4,8 +4,8 @@ Exposes endpoints testing integer/float BVA, string length/regex, EmailStr, UUID
 booleans, arrays, nested objects, and passive security probe inputs.
 """
 
-from fastapi import FastAPI, Header, HTTPException, Query, Path
-from pydantic import BaseModel, Field, EmailStr
+from fastapi import FastAPI, Query, Path
+from pydantic import BaseModel, Field
 from typing import List, Optional, Literal
 from uuid import UUID
 

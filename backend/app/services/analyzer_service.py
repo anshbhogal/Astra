@@ -5,9 +5,8 @@ from typing import Tuple, List, Optional
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
-from sqlalchemy.orm import selectinload
 
-from app.models.domain import Project, ProjectAnalysis, DiscoveredEndpoint, User, AuditLog, AnalysisStatus, AnalysisStage
+from app.models.domain import ProjectAnalysis, DiscoveredEndpoint, User, AuditLog, AnalysisStatus, AnalysisStage
 from app.services.project_service import get_project_by_id
 from engine.analyzer.repo_cloner import redact_url, validate_repository_url
 

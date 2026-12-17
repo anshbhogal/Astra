@@ -12,12 +12,12 @@ mappings, code churn, and latency metrics for temporal train/val/test evaluation
 import json
 import os
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 import pandas as pd
 
-from benchmark_apps.catalog import BenchmarkBugCatalog, GroundTruthBug, NegativeControl
+from benchmark_apps.catalog import BenchmarkBugCatalog
 
 
 @dataclass

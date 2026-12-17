@@ -3,10 +3,7 @@
 import pytest
 import httpx
 from benchmark_apps.catalog import (
-    BenchmarkBugCatalog,
-    DefectCategory,
-    DefectSeverity,
-    BenchmarkExecutionProfile
+    BenchmarkBugCatalog
 )
 from benchmark_apps.base_app import BenchmarkEnvironment
 from benchmark_apps.auth_service.app import app as auth_app, reset_auth_db

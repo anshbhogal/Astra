@@ -10,7 +10,6 @@ from engine.analysis.models import (
     FailureAnalysis,
     FailureEvidence,
     EvidenceType,
-    FailureCategory,
     ParsedException,
 )
 from engine.analysis.redactor import EvidenceRedactor

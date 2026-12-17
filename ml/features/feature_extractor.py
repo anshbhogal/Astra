@@ -1,9 +1,8 @@
 """Feature Extractor & Feature Vector Generator."""
 
-import math
 import numpy as np
 import pandas as pd
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 
 CATEGORY_SEVERITY_MAP = {
     "SERVER_CRASH": 1.0,

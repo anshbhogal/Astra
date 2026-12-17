@@ -2,7 +2,7 @@
 Prompt Injection Guard & Untrusted Text Isolation.
 """
 
-from engine.intelligence.security.sanitizer import PromptSanitizer, SanitizerReport
+from engine.intelligence.security.sanitizer import PromptSanitizer
 
 
 class PromptGuard:

@@ -2,24 +2,18 @@
 
 import os
 import socket
-import subprocess
-import sys
-import tempfile
 import uuid
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import git
 import httpx
 import pytest
 
 from engine.analysis.redactor import EvidenceRedactor
-from engine.analyzer.endpoint_extractor import EndpointExtractor
 from engine.analyzer.framework_detector import FrameworkDetector
 from engine.analyzer import path_utils as _path_utils
 from engine.analyzer import repo_cloner as _repo_cloner
 from engine.analyzer.repo_cloner import GitRepoCloner
-from engine.executor.health_checker import HealthChecker
 from engine.executor.httpx_runner import HTTPXTestRunner
 from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
 from engine.models.test_spec import TestSpecification, TestType

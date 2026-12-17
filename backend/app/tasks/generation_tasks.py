@@ -5,12 +5,10 @@ Celery Worker Tasks for Advanced Test Suite Generation.
 import uuid
 import asyncio
 from datetime import datetime, timezone
-from typing import Dict, Any
 
 from app.core.celery_app import celery_app
-from app.db.session import AsyncSessionLocal
 from app.models.domain import (
-    GenerationJob, GenerationJobStatus, ProjectAnalysis, DiscoveredEndpoint, TestSuite, TestCase
+    GenerationJob, GenerationJobStatus, ProjectAnalysis, DiscoveredEndpoint, TestSuite
 )
 from sqlalchemy import select
 

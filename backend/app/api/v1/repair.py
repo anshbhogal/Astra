@@ -11,7 +11,7 @@ import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
 from slowapi.util import get_remote_address
 from pydantic import BaseModel, ConfigDict
@@ -40,12 +40,11 @@ from app.models.canonical import (
 from engine.repair.context import (
     FaultLocationSnapshot,
     RepairContext,
-    compute_dict_hash,
     compute_sha256_text,
 )
 from engine.repair.ast_pinpointer import ASTPinpointer
 from engine.repair.eligibility_policy import RepairEligibilityPolicy
-from engine.repair.pr_dispatcher import AutonomousPRDispatcher, create_git_commit
+from engine.repair.pr_dispatcher import AutonomousPRDispatcher
 from engine.repair.regression_gate import CandidateVerificationReport
 from engine.cicd.hmac_validator import HMACValidator
 from engine.intelligence.providers.gemini import GeminiProvider

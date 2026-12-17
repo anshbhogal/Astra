@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 from typing import Any, Dict, List, Optional
 import uuid
-from sqlalchemy import select, func, desc, case
+from sqlalchemy import select, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import (
@@ -24,7 +24,6 @@ from app.models.domain import (
     FlakyTestRecordModel,
     FlakyTestStatus,
     RegressionAnalysisModel,
-    SelectiveExecutionRunModel,
     CIPipelineRunModel,
     BenchmarkRunModel,
     BenchmarkBugResultModel,

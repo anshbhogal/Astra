@@ -2,7 +2,7 @@
 Parameter Existence Validator.
 """
 
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 from app.models.domain import DiscoveredEndpoint
 from engine.intelligence.models import LLMScenarioCandidate
 

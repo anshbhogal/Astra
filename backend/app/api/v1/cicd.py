@@ -1,10 +1,9 @@
 """REST Router for Phase 9 CI/CD Pipelines, Webhook Logs & Notification Channels."""
 
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import List, Optional
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db

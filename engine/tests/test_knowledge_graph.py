@@ -1,4 +1,3 @@
-import pytest
 from engine.analyzer.models.source_file import SourceFile
 from engine.analyzer.models.function import FunctionInfo
 from engine.analyzer.models.endpoint import APIEndpoint, APIParameter

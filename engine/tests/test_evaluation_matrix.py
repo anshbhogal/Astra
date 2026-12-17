@@ -2,7 +2,6 @@
 Comprehensive unit test suite for Phase 6 Diagnostic Evaluation Matrix (13 Taxonomy Categories).
 """
 
-import pytest
 from engine.analysis.evaluator import DiagnosticEvaluator, EvaluationScenario
 from engine.analysis.models import FailureCategory
 

@@ -5,7 +5,7 @@ Deterministic OpenAPI 3.x Requirement Parser.
 import json
 import yaml
 import hashlib
-from typing import List, Dict, Any
+from typing import List
 from engine.intelligence.parsers.base import BaseRequirementParser
 from engine.intelligence.models import (
     RequirementSpec, RequirementType, RequirementSource, SourceLocation, BusinessRule

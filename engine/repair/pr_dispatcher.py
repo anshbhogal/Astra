@@ -5,12 +5,11 @@ Creates dedicated branches, commits signed changes, dispatches pull requests
 via least-privilege GitHub APIs, and handles closed-loop post-merge webhook re-testing.
 """
 
-import asyncio
 import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Optional
 import httpx
 
 from engine.repair.regression_gate import CandidateVerificationReport

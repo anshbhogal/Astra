@@ -16,7 +16,6 @@ from engine.analyzer.file_scanner import FileScanner
 from engine.analyzer.language_detector import LanguageDetector
 from engine.analyzer.framework_detector import FrameworkDetector
 from engine.analyzer.parsers import ParserRegistry
-from engine.analyzer.parsers.python_ast import PythonASTParser
 from engine.analyzer.endpoint_extractor import EndpointExtractor
 from engine.analyzer.knowledge_graph import ProjectKnowledgeGraph
 

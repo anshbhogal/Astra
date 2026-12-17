@@ -2,7 +2,7 @@
 AI Budget & Cost Manager.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass

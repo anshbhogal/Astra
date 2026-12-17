@@ -2,9 +2,8 @@
 Unit tests for Phase 6 Failure Classifier & Priority Rules
 """
 
-import pytest
 from engine.analysis.classifier import FailureClassifier
-from engine.analysis.models import FailureCategory, ParsedException, JsonDiffItem, DiffType
+from engine.analysis.models import FailureCategory, ParsedException
 
 
 def test_classifier_server_crash():

@@ -21,7 +21,7 @@ from app.tasks.analysis_tasks import analyze_test_run_failures_task
 router = APIRouter(prefix="/projects", tags=["Failure Analysis & Defects"])
 
 
-from app.core.permissions import get_project_or_403, record_task_owner, require_owned_resource, require_project_access
+from app.core.permissions import get_project_or_403, require_owned_resource, require_project_access
 
 
 async def _ensure_defect_in_project(

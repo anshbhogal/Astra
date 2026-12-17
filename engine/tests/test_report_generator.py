@@ -1,6 +1,5 @@
 """Unit tests for HTML/PDF Report Generators, MetricsCalculator, and TrendAggregator."""
 
-import pytest
 from engine.analytics.metrics_calculator import MetricsCalculator, QualityScorePolicy
 from engine.analytics.trend_aggregator import TrendAggregator
 from engine.reporting.html_report_generator import HTMLReportGenerator

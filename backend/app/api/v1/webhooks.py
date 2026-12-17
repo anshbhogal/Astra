@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import uuid
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status

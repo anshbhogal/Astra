@@ -1,28 +1,24 @@
 """REST Router for ML Intelligence, Flakiness & Human-in-the-Loop Test Healing."""
 
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Body
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.models.domain import User, UserRole, Project, FlakyTestRecordModel, HealingCandidateModel, HealingCandidateStatus, TestCase
+from app.models.domain import User, UserRole, Project, HealingCandidateModel, TestCase
 from app.core.security import get_current_user
-from app.core.rbac import require_roles
 from app.services.ml_service import MLService
 from ml.healing.versioning import SpecVersionManager
 from app.tasks.ml_tasks import (
-    train_prioritization_model_task,
-    evaluate_flakiness_task,
-    cluster_semantic_defects_task,
-    generate_healing_candidates_task
+    train_prioritization_model_task
 )
 
 router = APIRouter()
 
 
-from app.core.permissions import get_project_or_403, record_task_owner, require_owned_resource, require_project_access
+from app.core.permissions import get_project_or_403, require_owned_resource, require_project_access
 
 
 async def _verify_project_access(project_id: uuid.UUID, current_user: User, db: AsyncSession) -> Project:

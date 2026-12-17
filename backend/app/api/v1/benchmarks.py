@@ -1,9 +1,9 @@
 """REST Router for Phase 10 Benchmark Evaluation & Comparative Ablation Study."""
 
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Optional
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 

@@ -11,17 +11,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import (
-    Project, TestSuite, TestCase, TestRun, TestResult,
-    RegressionAnalysisModel, CodeChangeManifestModel, EndpointImpactRecordModel, SelectiveExecutionRunModel,
-    RegressionAnalysisStatus, ExecutionTier
+    TestSuite, TestCase, RegressionAnalysisModel, CodeChangeManifestModel, EndpointImpactRecordModel, RegressionAnalysisStatus
 )
-from engine.regression.git_diff_parser import GitDiffParser, FileDiff
+from engine.regression.git_diff_parser import GitDiffParser
 from engine.regression.ast_change_analyzer import ASTChangeAnalyzer
 from engine.regression.impact_analyzer import PKGImpactAnalyzer
 from engine.regression.test_impact_mapper import TestImpactMapper
 from engine.regression.safety_gate import SafetyGate
 from engine.regression.selective_selector import SelectiveSelector
-from engine.regression.evaluators import RegressionOracleEvaluator
 
 
 class RegressionService:

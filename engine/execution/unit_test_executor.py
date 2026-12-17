@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 import uuid
@@ -21,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from engine.analyzer.function_extractor import FunctionContract
 from engine.generator.mock_synthesizer import MockSynthesizer
 from engine.generator.unit_test_synthesizer import UnitTestSynthesizer
-from engine.execution.sandbox_client import SandboxClient, SandboxUnavailableError
+from engine.execution.sandbox_client import SandboxClient
 
 
 @dataclass

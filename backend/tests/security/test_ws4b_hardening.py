@@ -3,9 +3,7 @@
 import ast
 import hashlib
 import hmac
-import json
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,15 +12,13 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings, _DEV_FALLBACK_FERNET_KEY, settings
+from app.core.config import Settings, _DEV_FALLBACK_FERNET_KEY
 from app.core.rate_limit import limiter
 from app.core.security import create_access_token
 from app.models.canonical import G2Defect
 from app.models.domain import (
-    FailureAnalysisModel,
     LanguageFramework,
     Project,
-    ProjectMember,
     TestCase,
     TestOutcome,
     TestResult,
@@ -31,7 +27,6 @@ from app.models.domain import (
     TestSuite,
     TestType,
     User,
-    UserRole,
 )
 from app.services.analysis_service import FailureAnalysisService
 

@@ -1,7 +1,7 @@
 import uuid
 from typing import List
 from engine.models.test_spec import TestSpecification, TestType
-from app.models.domain import TestCase, TestSuite
+from app.models.domain import TestCase
 
 
 class TestCompiler:

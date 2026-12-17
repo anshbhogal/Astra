@@ -1,4 +1,3 @@
-import pytest
 import networkx as nx
 from engine.regression.impact_analyzer import PKGImpactAnalyzer
 

@@ -3,7 +3,7 @@ LLM Boundary Explorer Engine.
 """
 
 import uuid
-from typing import List, Dict, Any
+from typing import List
 from app.models.domain import DiscoveredEndpoint
 from engine.intelligence.models import RequirementSpec, LLMScenarioCandidate
 from engine.intelligence.providers.factory import LLMProviderFactory

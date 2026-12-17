@@ -16,7 +16,6 @@ from app.models.canonical import G2Defect, G2RepairCandidate, G2RepairJob
 from app.models.domain import (
     BenchmarkRunModel,
     BenchmarkRunStatus,
-    DefectClusterModel,
     FailureAnalysisModel,
     GenerationJob,
     GenerationJobStatus,

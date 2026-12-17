@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import hashlib
 import html
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 
 class HTMLReportGenerator:

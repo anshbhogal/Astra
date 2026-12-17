@@ -1,12 +1,11 @@
 """Tests for Code Studio Async Non-Blocking Test Runner & Execution Timeout (P4-2)."""
-import uuid
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from unittest.mock import patch
 import asyncio
 
-from app.models.domain import User, UserRole, Project, LanguageFramework
+from app.models.domain import User, Project, LanguageFramework
 
 
 @pytest.mark.asyncio

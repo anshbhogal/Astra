@@ -4,7 +4,6 @@ Dedicated Phase 5 Golden Target Application Fixture with Complex Business Logic.
 
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
-from typing import Optional
 
 app = FastAPI(title="Phase 5 Target Application", version="5.0.0")
 

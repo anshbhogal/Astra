@@ -1,10 +1,9 @@
 """REST Router for Phase 10 Quality Analytics, Defect Metrics & Executive Reporting."""
 
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Optional
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException, Response, status, Query
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Response, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db

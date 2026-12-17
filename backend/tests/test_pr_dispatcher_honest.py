@@ -7,8 +7,8 @@ import os
 import subprocess
 import tempfile
 import pytest
-from unittest.mock import AsyncMock, patch
-from engine.repair.pr_dispatcher import AutonomousPRDispatcher, PullRequestDispatchResult, create_git_commit
+from unittest.mock import patch
+from engine.repair.pr_dispatcher import AutonomousPRDispatcher, create_git_commit
 from engine.repair.regression_gate import CandidateVerificationReport
 
 

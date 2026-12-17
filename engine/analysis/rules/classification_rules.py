@@ -5,7 +5,7 @@ Defines deterministic rule definitions for failure categorization with semantic 
 """
 
 from dataclasses import dataclass
-from typing import Callable, List, Dict, Any, Optional
+from typing import Callable, List, Optional
 from engine.analysis.models import FailureCategory, ParsedException, JsonDiffItem
 
 

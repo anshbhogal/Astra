@@ -40,7 +40,7 @@ else:
     )
     _db_session_mod.AsyncSessionLocal.configure(bind=_db_session_mod.engine)
 from app.core.security import get_password_hash, create_access_token
-from app.models.domain import User, UserRole, Project, LanguageFramework
+from app.models.domain import User, UserRole
 
 # In-memory SQLite for fast, isolated async testing
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"

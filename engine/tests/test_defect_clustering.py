@@ -2,7 +2,6 @@
 Unit tests for Phase 6 Canonical Fingerprinting & Defect Clustering
 """
 
-import pytest
 from engine.analysis.fingerprint import FingerprintEngine
 from engine.analysis.models import FailureAnalysis, FailureCategory, ClusterMatchPrecision
 

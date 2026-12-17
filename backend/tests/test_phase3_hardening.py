@@ -9,7 +9,6 @@ Validates:
 """
 
 import pytest
-import json
 from httpx import ASGITransport, AsyncClient
 
 from engine.models.test_spec import (

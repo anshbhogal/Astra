@@ -1,4 +1,3 @@
-import pytest
 from engine.regression.git_diff_parser import FileDiff
 from engine.regression.safety_gate import SafetyGate, UnknownImpactCategory
 

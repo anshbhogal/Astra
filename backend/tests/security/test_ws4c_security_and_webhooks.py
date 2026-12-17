@@ -13,22 +13,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rate_limit import limiter
-from app.models.canonical import G2Defect
 from app.models.domain import (
-    FailureAnalysisModel,
     LanguageFramework,
     Project,
-    TestCase,
-    TestOutcome,
-    TestResult,
     TestRun,
-    TestRunStatus,
     TestSuite,
-    TestType,
     User,
-    WebhookEventModel,
 )
-from app.services.analysis_service import FailureAnalysisService
 from app.services.sandbox_server_service import SandboxServerService
 from engine.security.ssrf_protector import SSRFProtector, SSRFValidationError
 

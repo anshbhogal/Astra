@@ -3,20 +3,19 @@ REST API Router for Advanced Test Suite Generation & Generation Jobs.
 """
 
 import uuid
-from typing import Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.db.session import get_db
 from app.core.security import get_current_user
-from app.core.permissions import get_owned_or_404, get_project_or_403, record_task_owner, require_owned_resource, require_project_access
+from app.core.permissions import get_owned_or_404, require_owned_resource, require_project_access
 from app.models.domain import User, UserRole, Project, ProjectAnalysis, GenerationJob, GenerationJobStatus
 from app.schemas.generator import (
     AdvancedSuiteGenerationRequest,
     GenerationJobResponse,
 )
-from engine.generator.strategy import TestGenerationStrategy, StrategyPreset
+from engine.generator.strategy import TestGenerationStrategy
 from app.tasks.generation_tasks import run_advanced_suite_generation_task
 
 router = APIRouter()

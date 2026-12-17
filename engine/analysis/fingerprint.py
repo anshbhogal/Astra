@@ -7,7 +7,7 @@ with repetition and intermittent flake tracking.
 
 import hashlib
 import json
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Optional
 from engine.analysis.models import (
     FailureAnalysis,
     DefectCluster,

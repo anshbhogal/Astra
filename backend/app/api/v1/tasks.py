@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from celery.result import AsyncResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.celery_app import celery_app, health_check_task
-from app.core.permissions import record_task_owner, verify_task_access
+from app.core.permissions import verify_task_access
 from app.core.security import get_current_user
 from app.core.rbac import require_roles
 from app.db.session import get_db

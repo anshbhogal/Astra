@@ -5,9 +5,8 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
 from app.core.celery_app import celery_app
-from app.db.session import async_session_factory
 from app.models.domain import (
-    TestRun, TestSuite, TestCase, TestResult, TestRunStatus, TestOutcome, TestType
+    TestRun, TestCase, TestResult, TestRunStatus, TestOutcome, TestType
 )
 from sqlalchemy import select
 
@@ -24,7 +23,6 @@ def utc_now():
 from app.core.config import settings
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 
-from contextlib import asynccontextmanager
 
 async def execute_test_run_pipeline(
     test_run_id_str: str,

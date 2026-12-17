@@ -2,10 +2,8 @@
 Unit tests for Phase 6 Fault Localizer & PKG Integration
 """
 
-import pytest
 from engine.analysis.localization import FaultLocalizer
 from engine.analysis.models import ParsedException, StackFrame, ReasoningType
-from engine.analyzer.knowledge_graph import ProjectKnowledgeGraph
 
 
 def test_fault_localization_origin_and_caller():

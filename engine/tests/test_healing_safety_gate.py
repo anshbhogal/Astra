@@ -1,6 +1,5 @@
 """Unit tests for Human-in-the-Loop Test Spec Healing Safety Gate & Candidate Generator."""
 
-import pytest
 from ml.healing.patch_operations import PatchOperationEnforcer
 from ml.healing.safety_validator import HealingSafetyValidator
 from ml.healing.candidate_generator import CandidateGenerator

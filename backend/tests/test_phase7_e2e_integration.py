@@ -7,13 +7,12 @@ Semantic DBSCAN Clustering -> Healing Safety Gate -> REST API Endpoints.
 import pytest
 import uuid
 from httpx import AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import (
     User, Project, TestSuite, TestCase, TestRun, TestResult,
     TestRunStatus, TestOutcome, TestType, FailureAnalysisModel,
-    FlakyTestRecordModel, HealingCandidateModel, LanguageFramework
+    LanguageFramework
 )
 from app.services.ml_service import MLService
 from app.core.security import create_access_token

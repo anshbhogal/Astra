@@ -1,7 +1,6 @@
 """Unit tests for Phase 2 Task P2-1: Honest Unit Test Synthesizer without Tautologies or Hardcoding."""
 
 import ast
-import pytest
 from engine.analyzer.function_extractor import FunctionContract, ParameterSchema
 from engine.generator.unit_test_synthesizer import UnitTestSynthesizer
 

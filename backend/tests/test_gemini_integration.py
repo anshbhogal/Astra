@@ -13,12 +13,9 @@ from uuid import uuid4
 from app.core.config import settings
 from engine.intelligence.providers.gemini import GeminiProvider, SUPPORTED_GEMINI_MODELS
 from engine.intelligence.providers.factory import LLMProviderFactory
-from engine.intelligence.providers.base import LLMResponse
 from engine.repair.context import FaultLocationSnapshot, RepairContext, compute_sha256_text
 from engine.repair.llm_synthesizer import LLMSynthesizer
 from engine.repair.service import RepairJobService
-from engine.repair.ast_pinpointer import ASTPinpointer
-from engine.repair.regression_gate import ZeroObservedRegressionGate
 
 
 # ─────────────────────────────────────────────────────────────────────────────

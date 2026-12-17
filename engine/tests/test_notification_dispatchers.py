@@ -1,6 +1,5 @@
 import pytest
 from engine.cicd.notifications.slack_dispatcher import SlackNotificationDispatcher
-from engine.cicd.notifications.teams_dispatcher import TeamsNotificationDispatcher
 from engine.cicd.notifications.email_dispatcher import EmailNotificationDispatcher
 
 

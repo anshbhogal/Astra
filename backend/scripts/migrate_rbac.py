@@ -1,7 +1,6 @@
 import asyncio
 from sqlalchemy import text
 from app.db.session import engine, Base
-import app.models # ensure all models are registered
 
 async def run_migration():
     print("Running RBAC & Team Collaboration schema migration...")

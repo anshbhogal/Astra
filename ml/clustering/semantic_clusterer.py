@@ -1,14 +1,11 @@
 """Cosine DBSCAN Semantic Failure Clusterer."""
 
 import uuid
-import numpy as np
 from typing import List, Dict, Any
 from sklearn.cluster import DBSCAN
-from sklearn.metrics.pairwise import cosine_similarity
 
 from ml.common.schemas import SemanticClusterResult
 from ml.clustering.vectorizer import FailureVectorizer
-from ml.clustering.normalizer import FailureTextNormalizer
 
 
 class SemanticFailureClusterer:

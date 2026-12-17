@@ -6,7 +6,7 @@ and detect signature, body, decorator, or structural AST changes.
 import ast
 import hashlib
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Set, Any
+from typing import List, Optional, Set
 from engine.regression.git_diff_parser import FileDiff, ChangedSymbol
 
 

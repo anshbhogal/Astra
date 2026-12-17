@@ -6,7 +6,6 @@ import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from engine.analyzer.models.function import FunctionInfo
 from engine.analyzer.parsers.base import BaseASTParser
 
 logger = logging.getLogger(__name__)
