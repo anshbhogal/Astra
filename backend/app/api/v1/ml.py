@@ -60,10 +60,14 @@ async def get_prioritized_test_suite(
 ):
     await _verify_project_access(project_id, current_user, db)
     service = MLService(db)
-    items = await service.get_prioritized_test_cases(project_id, strategy=strategy)
+    res = await service.get_prioritized_test_cases_with_meta(project_id, strategy=strategy)
+    items = res["items"]
     return {
         "project_id": str(project_id),
         "strategy": strategy,
+        "model_type": res["model_type"],
+        "is_trained": res["is_trained"],
+        "training_data_nature": res["training_data_nature"],
         "total_test_cases": len(items),
         "prioritized_suite": items,
     }

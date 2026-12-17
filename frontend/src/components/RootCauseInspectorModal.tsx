@@ -50,8 +50,14 @@ interface RepairCandidate {
   mutator_type: string;
   target_file: string;
   patch_diff: string;
-  ranking_score: number;
+  ranking_score?: number | null;
   status: string;
+  defect_test_origin?: 'GENERATED' | 'USER' | string | null;
+  defect_test_passed?: boolean | null;
+  sanity_result?: boolean | null;
+  regressions_count?: number | null;
+  verified?: boolean;
+  plausible?: boolean | null;
   created_at: string;
 }
 
@@ -452,10 +458,12 @@ export const RootCauseInspectorModal: React.FC<RootCauseInspectorModalProps> = (
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-mono font-bold text-emerald-400">
-                          {Math.round((cand.ranking_score || 0.92) * 100)}% Score
+                          {typeof cand.ranking_score === 'number'
+                            ? `${Math.round(cand.ranking_score * 100)}% Score`
+                            : 'Not scored'}
                         </span>
                         <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 font-mono border border-slate-700">
-                          {cand.status}
+                          {cand.verified === false ? 'Not verified' : cand.status}
                         </span>
                       </div>
                     </div>
@@ -467,18 +475,81 @@ export const RootCauseInspectorModal: React.FC<RootCauseInspectorModalProps> = (
                       </span>
                     </div>
 
-                    {/* Verification Evidence */}
-                    <div className="grid grid-cols-3 gap-2 text-[10px] font-mono">
-                      <div className="p-2 rounded-lg bg-slate-950/60 border border-slate-800/80 text-emerald-400 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Defect Test: PASS
-                      </div>
-                      <div className="p-2 rounded-lg bg-slate-950/60 border border-slate-800/80 text-emerald-400 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Syntax & Policy: VALID
-                      </div>
-                      <div className="p-2 rounded-lg bg-slate-950/60 border border-slate-800/80 text-emerald-400 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> 0 Regressions
-                      </div>
-                    </div>
+                    {/* Backend-provided Verification Evidence (no fabricated passes) */}
+                    {(() => {
+                      const origin = (cand.defect_test_origin || diagnosticData?.defect_test_origin || '').toUpperCase();
+                      const testKindLabel =
+                        origin === 'GENERATED'
+                          ? 'Passes the generated test'
+                          : origin === 'USER'
+                          ? 'Passes the user test'
+                          : 'Passes the linked test';
+                      const defectTestText =
+                        cand.defect_test_passed === true
+                          ? testKindLabel
+                          : cand.defect_test_passed === false
+                          ? 'Fails linked test'
+                          : 'Not verified';
+                      const sanityText =
+                        cand.sanity_result === true
+                          ? 'Sanity & Policy: VALID'
+                          : cand.sanity_result === false
+                          ? 'Sanity & Policy: REJECTED'
+                          : 'Sanity & Policy: Not verified';
+                      const regressionText =
+                        typeof cand.regressions_count === 'number'
+                          ? `${cand.regressions_count} Regression(s)`
+                          : cand.plausible === false
+                          ? 'Regressions: Failed'
+                          : 'Not verified';
+
+                      const badgeClass = (state: boolean | null | undefined, positiveIsGood = true) => {
+                        if (state === null || state === undefined) {
+                          return 'text-slate-400 border-slate-800/80';
+                        }
+                        const ok = positiveIsGood ? state : !state;
+                        return ok
+                          ? 'text-emerald-400 border-emerald-500/30'
+                          : 'text-rose-400 border-rose-500/30';
+                      };
+
+                      return (
+                        <div className="grid grid-cols-3 gap-2 text-[10px] font-mono">
+                          <div className={`p-2 rounded-lg bg-slate-950/60 border flex items-center gap-1.5 ${badgeClass(cand.defect_test_passed)}`}>
+                            {cand.defect_test_passed === true ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{defectTestText}</span>
+                          </div>
+                          <div className={`p-2 rounded-lg bg-slate-950/60 border flex items-center gap-1.5 ${badgeClass(cand.sanity_result)}`}>
+                            {cand.sanity_result === true ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{sanityText}</span>
+                          </div>
+                          <div
+                            className={`p-2 rounded-lg bg-slate-950/60 border flex items-center gap-1.5 ${
+                              typeof cand.regressions_count === 'number'
+                                ? cand.regressions_count === 0
+                                  ? 'text-emerald-400 border-emerald-500/30'
+                                  : 'text-rose-400 border-rose-500/30'
+                                : 'text-slate-400 border-slate-800/80'
+                            }`}
+                          >
+                            {typeof cand.regressions_count === 'number' && cand.regressions_count === 0 ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{regressionText}</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Patch Diff Box */}
                     {cand.patch_diff && (

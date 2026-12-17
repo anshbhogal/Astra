@@ -55,7 +55,12 @@ export const BenchmarkMatrixTable: React.FC<BenchmarkMatrixTableProps> = ({ rows
             <FlaskConical className="w-5 h-5" />
           </div>
           <div>
-            <h3 className="text-base font-bold text-primary">Ablation Study Empirical Comparison Matrix</h3>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-base font-bold text-primary">Ablation Study Empirical Comparison Matrix</h3>
+              <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-400 text-[10px] font-mono font-bold uppercase">
+                Simulated
+              </span>
+            </div>
             <p className="text-xs text-secondary">
               Rigorous confusion matrix evaluation across 50 ground-truth bugs & 100 negative controls
             </p>
@@ -66,6 +71,15 @@ export const BenchmarkMatrixTable: React.FC<BenchmarkMatrixTableProps> = ({ rows
         </span>
       </div>
 
+      {rows.length === 0 ? (
+        <div className="py-10 px-4 text-center rounded-xl bg-field border border-border-card space-y-2">
+          <AlertCircle className="w-8 h-8 text-muted mx-auto" />
+          <p className="text-sm font-semibold text-primary">No benchmark evaluation runs recorded yet</p>
+          <p className="text-xs text-secondary max-w-md mx-auto">
+            Launch an ablation trial above to execute the simulated harness and populate verified empirical metrics.
+          </p>
+        </div>
+      ) : (
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs font-mono">
           <thead className="bg-field text-secondary border-b border-border-card uppercase text-[10px] font-semibold tracking-wider">
@@ -152,6 +166,7 @@ export const BenchmarkMatrixTable: React.FC<BenchmarkMatrixTableProps> = ({ rows
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 };

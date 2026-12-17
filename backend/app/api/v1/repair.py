@@ -196,8 +196,14 @@ class CandidateResponse(BaseModel):
     patch_diff: str
     candidate_hash: str
     patch_scope: str
-    ranking_score: float
+    ranking_score: Optional[float] = None
     status: str
+    defect_test_origin: Optional[str] = None
+    defect_test_passed: Optional[bool] = None
+    sanity_result: Optional[bool] = None
+    regressions_count: Optional[int] = None
+    verified: bool = False
+    plausible: Optional[bool] = None
     created_at: datetime
 
 
@@ -594,13 +600,78 @@ async def list_defect_candidates(
     current_user: User = Depends(get_current_user),
     defect: G2Defect = _require_repair_defect(),
 ):
-    """Lists all candidate patches generated for a defect, ranked by score."""
+    """Lists all candidate patches generated for a defect, with backend-verified telemetry only."""
     res_cands = await db.execute(
         select(G2RepairCandidate)
         .where(G2RepairCandidate.defect_id == defect.id)
         .order_by(G2RepairCandidate.candidate_rank.asc())
     )
-    return res_cands.scalars().all()
+    candidates = res_cands.scalars().all()
+    if not candidates:
+        return []
+
+    cand_ids = [c.id for c in candidates]
+    ver_rows = (
+        await db.execute(
+            select(G2RepairVerification)
+            .where(G2RepairVerification.candidate_id.in_(cand_ids))
+            .order_by(G2RepairVerification.created_at.desc())
+        )
+    ).scalars().all()
+    ver_by_cand: Dict[uuid.UUID, G2RepairVerification] = {}
+    for v in ver_rows:
+        if v.candidate_id not in ver_by_cand:
+            ver_by_cand[v.candidate_id] = v
+
+    defect_origin = getattr(defect, "defect_test_origin", None)
+    enriched: List[CandidateResponse] = []
+    for c in candidates:
+        v = ver_by_cand.get(c.id)
+        details = v.details if (v and isinstance(v.details, dict)) else {}
+        sanity_val: Optional[bool] = (
+            bool(c.syntax_valid and c.policy_valid)
+            if (v is not None or c.status in ("VERIFIED", "REJECTED", "PR_CREATED"))
+            else None
+        )
+        defect_passed: Optional[bool] = None
+        regressions_cnt: Optional[int] = None
+        plausible_val: Optional[bool] = None
+        if v is not None:
+            if "defect_test_passed" in details and details["defect_test_passed"] is not None:
+                defect_passed = bool(details["defect_test_passed"])
+            else:
+                defect_passed = v.status == "PASSED"
+            regressions_cnt = v.tests_failed if v.tests_failed is not None else None
+            plausible_val = (
+                bool(details["plausible"])
+                if "plausible" in details and details["plausible"] is not None
+                else (v.status == "PASSED")
+            )
+        verified_val = c.status in ("VERIFIED", "PR_CREATED")
+        enriched.append(
+            CandidateResponse(
+                id=c.id,
+                repair_job_id=c.repair_job_id,
+                defect_id=c.defect_id,
+                candidate_rank=c.candidate_rank,
+                generation_method=c.generation_method,
+                mutator_type=c.mutator_type,
+                target_file=c.target_file,
+                patch_diff=c.patch_diff,
+                candidate_hash=c.candidate_hash,
+                patch_scope=c.patch_scope,
+                ranking_score=c.ranking_score,
+                status=c.status,
+                defect_test_origin=defect_origin,
+                defect_test_passed=defect_passed,
+                sanity_result=sanity_val,
+                regressions_count=regressions_cnt,
+                verified=verified_val,
+                plausible=plausible_val,
+                created_at=c.created_at,
+            )
+        )
+    return enriched
 
 
 @router.post("/candidates/{candidate_id}/authorize-pr", response_model=PullRequestResponse)

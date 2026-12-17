@@ -58,7 +58,6 @@ class DatasetBuilder:
                 "execution_time_ms": float(r["execution_time_ms"] or 100.0),
                 "created_at": r["created_at"],
                 "category": r["category"] or "UNKNOWN_FAILURE",
-                "code_churn": 0.0,
             })
 
         features_df = FeatureExtractor.extract_features_from_history(history_list)

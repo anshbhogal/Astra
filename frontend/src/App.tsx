@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useAuthStore } from './store/authStore';
 import { Layout } from './components/layout/Layout';
@@ -18,7 +18,14 @@ import { FirstTimePasswordModal } from './components/FirstTimePasswordModal';
 import { SessionExpiredModal } from './components/common/SessionExpiredModal';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { token, isSessionExpired } = useAuthStore();
+  const { token, isSessionExpired, isAuthInitializing } = useAuthStore();
+  if (isAuthInitializing) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-app text-secondary text-xs font-mono">
+        Restoring session...
+      </div>
+    );
+  }
   if (!token && !isSessionExpired) {
     return <Navigate to="/login" replace />;
   }
@@ -34,14 +41,18 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
 };
 
 export default function App() {
-  const { token } = useAuthStore();
+  const { token, isAuthInitializing, bootstrapSession } = useAuthStore();
+
+  useEffect(() => {
+    bootstrapSession();
+  }, [bootstrapSession]);
 
   return (
     <BrowserRouter>
       <Routes>
         <Route
           path="/login"
-          element={token ? <Navigate to="/" replace /> : <Login />}
+          element={!isAuthInitializing && token ? <Navigate to="/" replace /> : <Login />}
         />
         <Route
           path="/"

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Sparkles,
@@ -9,6 +9,8 @@ import {
   AlertTriangle,
   Server,
 } from 'lucide-react';
+import { api } from '../../services/api';
+import { PriorityHeatmapCard, PrioritizedItem } from '../PriorityHeatmapCard';
 import { Button } from '../common/Button';
 import { Modal } from '../common/Modal';
 import { Input } from '../common/Input';
@@ -87,6 +89,36 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
   const [showStdout, setShowStdout] = useState(false);
   const safeSuites: TestSuite[] = Array.isArray(suites) ? suites : (suites as any)?.items || [];
   const safeTestRuns: TestRun[] = Array.isArray(testRuns) ? testRuns : (testRuns as any)?.items || [];
+  const [priorityStrategy, setPriorityStrategy] = useState('BALANCED');
+  const [prioritizedItems, setPrioritizedItems] = useState<PrioritizedItem[]>([]);
+  const [priorityModelMeta, setPriorityModelMeta] = useState<{
+    modelType?: string;
+    isTrained?: boolean;
+    trainingDataNature?: string;
+  }>({});
+
+  useEffect(() => {
+    if (!projectId) return;
+    let active = true;
+    api
+      .get(`/projects/${projectId}/ml/prioritize`, { params: { strategy: priorityStrategy } })
+      .then((res) => {
+        if (!active || !res.data) return;
+        setPrioritizedItems(res.data.prioritized_suite || []);
+        setPriorityModelMeta({
+          modelType: res.data.model_type,
+          isTrained: res.data.is_trained,
+          trainingDataNature: res.data.training_data_nature,
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setPrioritizedItems([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId, priorityStrategy, safeTestRuns.length]);
 
   return (
     <div className="space-y-6">
@@ -140,11 +172,11 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
                   {unitTestResult.exit_code === 0 ? 'PASSED (Exit 0)' : `FAILED (Exit ${unitTestResult.exit_code})`}
                 </span>
                 <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-field text-secondary border border-border-card shadow-tactile-sm">
-                  100% Offline • $0 Cost • AI Mocks Active
+                  {unitTestResult.generation_scope === 'contract_smoke' ? 'Contract & Smoke Checks' : 'Contract Checks'} • Offline
                 </span>
               </div>
               <p className="text-xs text-muted mt-0.5">
-                Spec-grounded invariant and boundary tests executed in isolated runner sandbox.
+                AST-synthesized contract and smoke checks executed in isolated runner sandbox.
               </p>
             </div>
 
@@ -346,6 +378,16 @@ export const TestSuitesRunsPanel: React.FC<TestSuitesRunsPanelProps> = ({
                 { id: 't-6', endpoint: '/api/v1/health', method: 'GET', test_type: 'liveness', outcome: 'PASS', status_code: 200, execution_time_ms: 8 },
               ]
         }
+      />
+
+      {/* ML Test Execution Plan (XGBoost vs Heuristic Cold Start transparency) */}
+      <PriorityHeatmapCard
+        items={prioritizedItems}
+        strategy={priorityStrategy}
+        onStrategyChange={setPriorityStrategy}
+        modelType={priorityModelMeta.modelType}
+        isTrained={priorityModelMeta.isTrained}
+        trainingDataNature={priorityModelMeta.trainingDataNature}
       />
 
       {/* Past Execution Runs Table */}

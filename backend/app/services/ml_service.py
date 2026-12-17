@@ -63,7 +63,11 @@ class MLService:
             dataset_version="v1.0",
             algorithm=prioritizer.algorithm,
             hyperparameters={"n_estimators": 100, "max_depth": 4, "learning_rate": 0.05},
-            metrics={"sample_count": len(features_df), "train_res": train_res},
+            metrics={
+                "sample_count": len(features_df),
+                "train_res": train_res,
+                "training_data_nature": "REAL",
+            },
             file_path=file_path,
             status="ACTIVE",
         )
@@ -73,35 +77,58 @@ class MLService:
         return {
             "status": "COMPLETED",
             "model_id": str(artifact.id),
+            "model_type": prioritizer.algorithm,
+            "is_trained": True,
+            "training_data_nature": "REAL",
             "algorithm": prioritizer.algorithm,
             "file_path": file_path,
             "sample_count": len(features_df),
             "feature_importances": train_res.get("feature_importances", {}),
         }
 
-    async def get_prioritized_test_cases(
+    async def get_prioritized_test_cases_with_meta(
         self,
         project_id: uuid.UUID,
         strategy: str = "BALANCED",
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
         """
-        Generates prioritized test execution ordering for a project using trained model or heuristic fallback.
+        Generates prioritized test execution ordering and exposes model provenance metadata.
         """
         builder = DatasetBuilder(self.db)
         features_df = await builder.build_project_dataset(project_id)
 
+        prioritizer = XGBoostTestPrioritizer()
+        loaded = prioritizer.load_model(str(project_id), version="v1.0")
+        is_trained = bool(loaded and prioritizer.is_trained)
+        model_type = prioritizer.algorithm if is_trained else "HeuristicColdStart"
+        training_data_nature = "NONE"
+        if is_trained:
+            art_stmt = (
+                select(MLModelArtifactModel)
+                .where(
+                    MLModelArtifactModel.project_id == project_id,
+                    MLModelArtifactModel.status == "ACTIVE",
+                )
+                .order_by(MLModelArtifactModel.created_at.desc())
+                .limit(1)
+            )
+            art = (await self.db.execute(art_stmt)).scalar_one_or_none()
+            nature = (art.metrics or {}).get("training_data_nature") if art else None
+            training_data_nature = nature if nature in ("REAL", "SIMULATED") else "REAL"
+
         if features_df.empty:
-            return []
+            return {
+                "model_type": model_type,
+                "is_trained": is_trained,
+                "training_data_nature": training_data_nature,
+                "items": [],
+            }
 
         # Latest features per test_case_id
         latest_df = features_df.groupby("test_case_id").last().reset_index()
-
-        prioritizer = XGBoostTestPrioritizer()
-        prioritizer.load_model(str(project_id), version="v1.0")
-
         items = prioritizer.predict_priorities(latest_df, strategy=strategy)
 
-        return [
+        serialized = [
             {
                 "test_case_id": item.test_case_id,
                 "failure_probability": item.failure_probability,
@@ -114,14 +141,29 @@ class MLService:
             }
             for item in items
         ]
+        return {
+            "model_type": model_type,
+            "is_trained": is_trained,
+            "training_data_nature": training_data_nature,
+            "items": serialized,
+        }
+
+    async def get_prioritized_test_cases(
+        self,
+        project_id: uuid.UUID,
+        strategy: str = "BALANCED",
+    ) -> List[Dict[str, Any]]:
+        """Generates prioritized test execution ordering for a project using trained model or heuristic fallback."""
+        res = await self.get_prioritized_test_cases_with_meta(project_id, strategy=strategy)
+        return res["items"]
 
     async def evaluate_project_flakiness(self, project_id: uuid.UUID) -> List[Dict[str, Any]]:
         """
-        Evaluates outcome histories across test runs to identify flaky tests and manage quarantine status.
+        Evaluates outcome histories across test runs to identify flaky tests and manage quarantine status
+        using batched queries instead of per-test-case N+1 lookups.
         """
         detector = FlakinessDetector(fi_threshold=0.60)
 
-        # Query latest 10 TestResult outcomes per test case
         stmt = (
             select(TestResult.test_case_id, TestResult.outcome, TestResult.execution_time_ms)
             .join(TestRun, TestRun.id == TestResult.test_run_id)
@@ -133,26 +175,31 @@ class MLService:
 
         history_map: Dict[str, List[str]] = {}
         latency_map: Dict[str, List[float]] = {}
+        tc_uuids: List[uuid.UUID] = []
         for tc_id, outcome, lat in rows:
             sid = str(tc_id)
             if sid not in history_map:
                 history_map[sid] = []
                 latency_map[sid] = []
+                tc_uuids.append(tc_id if isinstance(tc_id, uuid.UUID) else uuid.UUID(sid))
             history_map[sid].append(str(outcome).split(".")[-1].upper())
             latency_map[sid].append(float(lat or 100.0))
+
+        if not history_map:
+            return []
+
+        existing_stmt = select(FlakyTestRecordModel).where(
+            FlakyTestRecordModel.project_id == project_id,
+            FlakyTestRecordModel.test_case_id.in_(tc_uuids),
+        )
+        existing_rows = (await self.db.execute(existing_stmt)).scalars().all()
+        existing_by_tc = {str(rec.test_case_id): rec for rec in existing_rows}
 
         records = []
         for tc_id, outcomes in history_map.items():
             lats = latency_map[tc_id]
             eval_res = detector.evaluate_test_case_flakiness(tc_id, outcomes, lats)
-
-            # Check existing record in DB
-            rec_stmt = select(FlakyTestRecordModel).where(
-                FlakyTestRecordModel.project_id == project_id,
-                FlakyTestRecordModel.test_case_id == uuid.UUID(tc_id)
-            )
-            rec_res = await self.db.execute(rec_stmt)
-            existing = rec_res.scalar_one_or_none()
+            existing = existing_by_tc.get(tc_id)
 
             if existing:
                 existing.flakiness_score = eval_res.flakiness_score

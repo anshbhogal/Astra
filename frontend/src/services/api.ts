@@ -11,11 +11,10 @@ export const api = axios.create({
   withCredentials: true,
 });
 
-// Request interceptor to attach JWT token from Zustand memory store or localStorage fallback
+// Request interceptor to attach JWT token strictly from in-memory Zustand store
 api.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
-    const memoryToken = useAuthStore.getState().token;
-    const token = memoryToken || localStorage.getItem('astra_token');
+    const token = useAuthStore.getState().token;
     if (token && config.headers) {
       config.headers.Authorization = `Bearer ${token}`;
     }

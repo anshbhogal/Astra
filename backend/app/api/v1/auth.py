@@ -39,6 +39,15 @@ async def register(
     return user
 
 
+def _should_use_secure_cookie(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return (
+        settings.ENVIRONMENT == "production"
+        or request.url.scheme == "https"
+        or proto == "https"
+    )
+
+
 @router.post("/login", response_model=Token)
 @limiter.limit("5/minute")
 async def login(
@@ -52,12 +61,12 @@ async def login(
     access_token = create_access_token(subject=user.id, token_version=user.token_version)
     refresh_token = await create_refresh_token(user_id=user.id, token_version=user.token_version)
 
-    # Set httpOnly cookie for refresh token
+    # Set httpOnly cookie for refresh token (Secure on HTTPS or production)
     response.set_cookie(
         key=settings.REFRESH_TOKEN_COOKIE_NAME,
         value=refresh_token,
         httponly=True,
-        secure=settings.ENVIRONMENT == "production",
+        secure=_should_use_secure_cookie(request),
         samesite="lax",
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
         path="/api/v1/auth"
@@ -98,7 +107,7 @@ async def refresh_tokens(
         key=settings.REFRESH_TOKEN_COOKIE_NAME,
         value=new_refresh_token,
         httponly=True,
-        secure=settings.ENVIRONMENT == "production",
+        secure=_should_use_secure_cookie(request),
         samesite="lax",
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
         path="/api/v1/auth"

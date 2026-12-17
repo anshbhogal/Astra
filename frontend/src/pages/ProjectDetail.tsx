@@ -121,7 +121,7 @@ export const ProjectDetail: React.FC = () => {
   const fetchEndpoints = async () => {
     try {
       const res = await api.get(`/projects/${id}/endpoints`);
-      setEndpoints(res.data || []);
+      setEndpoints(Array.isArray(res.data) ? res.data : res.data?.items || []);
     } catch {
       setEndpoints([]);
     }
@@ -157,7 +157,7 @@ export const ProjectDetail: React.FC = () => {
   const fetchFunctions = async () => {
     try {
       const res = await api.get(`/projects/${id}/functions`);
-      setFunctions(res.data?.functions || []);
+      setFunctions(Array.isArray(res.data) ? res.data : res.data?.items || res.data?.functions || []);
     } catch {
       setFunctions([]);
     }
@@ -321,6 +321,7 @@ export const ProjectDetail: React.FC = () => {
         analyzing={analyzing}
         functionsCount={functions.length}
         graphNodesCount={analysis?.graph_node_count || 0}
+        scanStats={graph?.stats?.scan_stats || null}
         onTriggerAnalysis={triggerAnalysis}
         onSelectFunctionsTab={() => setActiveTab('functions')}
       />

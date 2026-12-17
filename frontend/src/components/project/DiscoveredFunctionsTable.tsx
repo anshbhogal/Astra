@@ -30,12 +30,20 @@ export const DiscoveredFunctionsTable: React.FC<DiscoveredFunctionsTableProps> =
       <div className="bg-card rounded-2xl p-5 border border-border-card shadow-card space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <h3 className="text-base font-bold text-primary flex items-center gap-2">
+            <h3 className="text-base font-bold text-primary flex items-center gap-2 flex-wrap">
               <Sparkles className="w-4 h-4 text-brand" />
               Discovered Functions ({functions.length})
+              {functions.length >= 50 && (
+                <span
+                  title="Extraction capped at 50 function contracts for unit test synthesis"
+                  className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-400 text-[10px] font-mono font-bold uppercase"
+                >
+                  50-Contract Cap Reached
+                </span>
+              )}
             </h3>
             <p className="text-xs text-secondary">
-              Functions extracted via AST analysis with cyclomatic complexity, purity estimation, and side-effect detection.
+              Contract &amp; smoke analysis extracted via AST with cyclomatic complexity, purity estimation, and side-effect detection.
             </p>
           </div>
 

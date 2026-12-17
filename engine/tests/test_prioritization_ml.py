@@ -57,9 +57,10 @@ def test_xgboost_prioritizer_train_and_predict(tmp_path):
     assert train_res["status"] == "TRAINED"
     assert prioritizer.is_trained is True
 
-    # Save & Load
-    file_path = prioritizer.save_model("proj_1", version="v1.0")
-    assert prioritizer.load_model("proj_1", version="v1.0") is True
+    # Save & Load (UUID project_id required)
+    proj_uuid = "11111111-1111-4111-8111-111111111111"
+    file_path = prioritizer.save_model(proj_uuid, version="v1.0")
+    assert prioritizer.load_model(proj_uuid, version="v1.0") is True
 
     # Predict
     test_df = df.iloc[:5].copy()

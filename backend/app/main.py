@@ -2,6 +2,7 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Optional
 from fastapi import FastAPI, status, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,32 +30,6 @@ async def lifespan(app: FastAPI):
     logger.info(f"Shutting down {settings.PROJECT_NAME}")
 
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    version=settings.VERSION,
-    description="ASTRA — Intelligent Automated Software Testing & Defect Detection Platform API",
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    lifespan=lifespan
-)
-
-# Configure CORS Middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Configure Rate Limiting via slowapi
-from app.core.rate_limit import limiter, RateLimitExceeded, _rate_limit_exceeded_handler
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-
-@app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     request_id = str(uuid.uuid4())
     logger.error(
@@ -74,72 +49,100 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
-@app.get("/health", status_code=status.HTTP_200_OK, tags=["Health"])
-@app.get(f"{settings.API_V1_STR}/health", status_code=status.HTTP_200_OK, tags=["Health"])
-async def health_check():
-    """Basic process liveness probe."""
-    return {
-        "status": "healthy",
-        "service": settings.PROJECT_NAME,
-        "version": settings.VERSION,
-        "timestamp": datetime.now(timezone.utc).isoformat()
-    }
+def create_app(environment: Optional[str] = None) -> FastAPI:
+    effective_env = (environment or settings.ENVIRONMENT or "development").strip().lower()
+    is_dev = effective_env == "development"
+
+    application = FastAPI(
+        title=settings.PROJECT_NAME,
+        version=settings.VERSION,
+        description="ASTRA — Intelligent Automated Software Testing & Defect Detection Platform API",
+        openapi_url=f"{settings.API_V1_STR}/openapi.json" if is_dev else None,
+        docs_url="/docs" if is_dev else None,
+        redoc_url="/redoc" if is_dev else None,
+        lifespan=lifespan,
+    )
+
+    # Configure CORS Middleware
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Configure Rate Limiting via slowapi
+    from app.core.rate_limit import limiter, RateLimitExceeded, _rate_limit_exceeded_handler
+    application.state.limiter = limiter
+    application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    application.add_exception_handler(Exception, unhandled_exception_handler)
+
+    @application.get("/health", status_code=status.HTTP_200_OK, tags=["Health"])
+    @application.get(f"{settings.API_V1_STR}/health", status_code=status.HTTP_200_OK, tags=["Health"])
+    async def health_check():
+        """Basic process liveness probe."""
+        return {
+            "status": "healthy",
+            "service": settings.PROJECT_NAME,
+            "version": settings.VERSION,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    @application.get("/health/ready", status_code=status.HTTP_200_OK, tags=["Health"])
+    @application.get(f"{settings.API_V1_STR}/health/ready", status_code=status.HTTP_200_OK, tags=["Health"])
+    async def readiness_check():
+        """Readiness probe checking PostgreSQL database and Redis connectivity."""
+        db_status = False
+        redis_status = False
+
+        try:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+                db_status = True
+        except Exception as exc:
+            logger.error(f"Readiness check failed for PostgreSQL: {exc}")
+
+        try:
+            r = aioredis.from_url(settings.REDIS_URL)
+            await r.ping()
+            await r.aclose()
+            redis_status = True
+        except Exception as exc:
+            logger.error(f"Readiness check failed for Redis: {exc}")
+
+        is_ready = db_status and redis_status
+        return {
+            "status": "ready" if is_ready else "not_ready",
+            "dependencies": {
+                "database": "online" if db_status else "offline",
+                "redis": "online" if redis_status else "offline",
+            },
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    # Register V1 API Routers
+    application.include_router(auth.router, prefix=settings.API_V1_STR)
+    application.include_router(admin.router, prefix=settings.API_V1_STR)
+    application.include_router(projects.router, prefix=settings.API_V1_STR)
+    application.include_router(tasks.router, prefix=settings.API_V1_STR)
+    application.include_router(analyzer.router, prefix=settings.API_V1_STR)
+    application.include_router(execution.router, prefix=settings.API_V1_STR)
+    application.include_router(generator.router, prefix=settings.API_V1_STR)
+    application.include_router(intelligence.router, prefix=settings.API_V1_STR)
+    application.include_router(failure_analysis.router, prefix=settings.API_V1_STR)
+    application.include_router(ml.router, prefix=settings.API_V1_STR)
+    application.include_router(regression.router, prefix=settings.API_V1_STR)
+    application.include_router(webhooks.router, prefix=settings.API_V1_STR)
+    application.include_router(cicd.router, prefix=settings.API_V1_STR)
+    application.include_router(analytics.router, prefix=f"{settings.API_V1_STR}/analytics")
+    application.include_router(benchmarks.router, prefix=f"{settings.API_V1_STR}/benchmarks")
+    application.include_router(repair.router, prefix=settings.API_V1_STR)
+    application.include_router(code_editor.router, prefix=settings.API_V1_STR)
+    return application
 
 
-@app.get("/health/ready", status_code=status.HTTP_200_OK, tags=["Health"])
-@app.get(f"{settings.API_V1_STR}/health/ready", status_code=status.HTTP_200_OK, tags=["Health"])
-async def readiness_check():
-    """Readiness probe checking PostgreSQL database and Redis connectivity."""
-    db_status = False
-    redis_status = False
-
-    # 1. Test PostgreSQL DB connection
-    try:
-        async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-            db_status = True
-    except Exception as exc:
-        logger.error(f"Readiness check failed for PostgreSQL: {exc}")
-
-    # 2. Test Redis connection
-    try:
-        r = aioredis.from_url(settings.REDIS_URL)
-        await r.ping()
-        await r.aclose()
-        redis_status = True
-    except Exception as exc:
-        logger.error(f"Readiness check failed for Redis: {exc}")
-
-    is_ready = db_status and redis_status
-    status_code = status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE
-
-    return {
-        "status": "ready" if is_ready else "not_ready",
-        "dependencies": {
-            "database": "online" if db_status else "offline",
-            "redis": "online" if redis_status else "offline"
-        },
-        "timestamp": datetime.now(timezone.utc).isoformat()
-    }
-
-# Register V1 API Routers
-app.include_router(auth.router, prefix=settings.API_V1_STR)
-app.include_router(admin.router, prefix=settings.API_V1_STR)
-app.include_router(projects.router, prefix=settings.API_V1_STR)
-app.include_router(tasks.router, prefix=settings.API_V1_STR)
-app.include_router(analyzer.router, prefix=settings.API_V1_STR)
-app.include_router(execution.router, prefix=settings.API_V1_STR)
-app.include_router(generator.router, prefix=settings.API_V1_STR)
-app.include_router(intelligence.router, prefix=settings.API_V1_STR)
-app.include_router(failure_analysis.router, prefix=settings.API_V1_STR)
-app.include_router(ml.router, prefix=settings.API_V1_STR)
-app.include_router(regression.router, prefix=settings.API_V1_STR)
-app.include_router(webhooks.router, prefix=settings.API_V1_STR)
-app.include_router(cicd.router, prefix=settings.API_V1_STR)
-app.include_router(analytics.router, prefix=f"{settings.API_V1_STR}/analytics")
-app.include_router(benchmarks.router, prefix=f"{settings.API_V1_STR}/benchmarks")
-app.include_router(repair.router, prefix=settings.API_V1_STR)
-app.include_router(code_editor.router, prefix=settings.API_V1_STR)
+app = create_app()
 
 
 

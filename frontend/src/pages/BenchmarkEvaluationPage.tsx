@@ -66,100 +66,10 @@ export const BenchmarkEvaluationPage: React.FC = () => {
     try {
       const res = await api.get('/benchmarks/runs/matrix');
       const matrix = res.data.matrix || [];
-      if (matrix.length > 0) {
-        setMatrixRows(matrix);
-      } else {
-        // Fallback initial benchmark data
-        setMatrixRows([
-          {
-            mode: 'MODE_0',
-            mode_name: 'Mode 0: Baseline (No Faults)',
-            total_bugs: 50,
-            total_controls: 100,
-            tp: 0,
-            fp: 0,
-            tn: 100,
-            fn: 50,
-            recall: 0.0,
-            precision: 0.0,
-            specificity: 1.0,
-            f1_score: 0.0,
-            false_positive_rate: 0.0,
-            efficiency_ratio: 0.0,
-            bootstrap_ci_95: [0.0, 0.0],
-          },
-          {
-            mode: 'MODE_A',
-            mode_name: 'Mode A: Deterministic Rules',
-            total_bugs: 50,
-            total_controls: 100,
-            tp: 38,
-            fp: 2,
-            tn: 98,
-            fn: 12,
-            recall: 0.76,
-            precision: 0.95,
-            specificity: 0.98,
-            f1_score: 0.844,
-            false_positive_rate: 0.02,
-            efficiency_ratio: 3.2,
-            bootstrap_ci_95: [0.72, 0.80],
-          },
-          {
-            mode: 'MODE_B',
-            mode_name: 'Mode B: ML Failure Prioritization',
-            total_bugs: 50,
-            total_controls: 100,
-            tp: 32,
-            fp: 1,
-            tn: 99,
-            fn: 18,
-            recall: 0.64,
-            precision: 0.97,
-            specificity: 0.99,
-            f1_score: 0.771,
-            false_positive_rate: 0.01,
-            efficiency_ratio: 1.8,
-            bootstrap_ci_95: [0.60, 0.68],
-          },
-          {
-            mode: 'MODE_C',
-            mode_name: 'Mode C: AI Replay & Synthetic Tests',
-            total_bugs: 50,
-            total_controls: 100,
-            tp: 37,
-            fp: 5,
-            tn: 95,
-            fn: 13,
-            recall: 0.74,
-            precision: 0.88,
-            specificity: 0.95,
-            f1_score: 0.804,
-            false_positive_rate: 0.05,
-            efficiency_ratio: 2.7,
-            bootstrap_ci_95: [0.69, 0.78],
-          },
-          {
-            mode: 'MODE_D',
-            mode_name: 'Mode D: Full Hybrid Astra',
-            total_bugs: 50,
-            total_controls: 100,
-            tp: 47,
-            fp: 1,
-            tn: 99,
-            fn: 3,
-            recall: 0.94,
-            precision: 0.979,
-            specificity: 0.99,
-            f1_score: 0.959,
-            false_positive_rate: 0.01,
-            efficiency_ratio: 2.1,
-            bootstrap_ci_95: [0.91, 0.97],
-          },
-        ]);
-      }
+      setMatrixRows(matrix);
     } catch (err) {
       console.error('Failed to fetch ablation comparison matrix', err);
+      setMatrixRows([]);
     }
   };
 
@@ -212,7 +122,10 @@ export const BenchmarkEvaluationPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
+          <span className="px-3 py-1 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 font-mono text-xs font-bold uppercase tracking-wider">
+            Simulated Harness Data
+          </span>
           <span className="px-3.5 py-1.5 rounded-xl bg-field border border-border-card text-secondary font-mono text-xs">
             Ground Truth: <span className="text-status-passed font-bold">50 Bugs</span> + <span className="text-secondaryAccent font-bold">100 Controls</span>
           </span>
@@ -319,18 +232,7 @@ export const BenchmarkEvaluationPage: React.FC = () => {
       {/* Bug Traceability Grid */}
       <BenchmarkBugGrid
         bugs={bugs}
-        detectedBugIds={[
-          'BUG-AUTH-001', 'BUG-AUTH-002', 'BUG-AUTH-003', 'BUG-AUTH-004', 'BUG-AUTH-005',
-          'BUG-AUTH-006', 'BUG-AUTH-007', 'BUG-AUTH-008', 'BUG-AUTH-009', 'BUG-AUTH-010',
-          'BUG-ECOM-001', 'BUG-ECOM-002', 'BUG-ECOM-003', 'BUG-ECOM-004', 'BUG-ECOM-005',
-          'BUG-ECOM-006', 'BUG-ECOM-007', 'BUG-ECOM-008', 'BUG-ECOM-009', 'BUG-ECOM-010',
-          'BUG-ECOM-011', 'BUG-ECOM-012', 'BUG-ECOM-013', 'BUG-ECOM-014', 'BUG-ECOM-015',
-          'BUG-STUD-001', 'BUG-STUD-002', 'BUG-STUD-003', 'BUG-STUD-004', 'BUG-STUD-005',
-          'BUG-STUD-006', 'BUG-STUD-007', 'BUG-STUD-008', 'BUG-STUD-009', 'BUG-STUD-010',
-          'BUG-STUD-011', 'BUG-STUD-012',
-          'BUG-BANK-001', 'BUG-BANK-002', 'BUG-BANK-003', 'BUG-BANK-004', 'BUG-BANK-005',
-          'BUG-BANK-006', 'BUG-BANK-007', 'BUG-BANK-008', 'BUG-BANK-009', 'BUG-BANK-010',
-        ]}
+        detectedBugIds={[]}
       />
     </div>
   );

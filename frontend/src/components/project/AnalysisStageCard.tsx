@@ -13,6 +13,7 @@ import {
 import { Button } from '../common/Button';
 import {
   Analysis,
+  ScanStats,
   PIPELINE_STAGES,
   getStageInfo,
   getStageStatus,
@@ -23,6 +24,7 @@ interface AnalysisStageCardProps {
   analyzing: boolean;
   functionsCount: number;
   graphNodesCount: number;
+  scanStats?: ScanStats | null;
   onTriggerAnalysis: () => void;
   onSelectFunctionsTab?: () => void;
 }
@@ -32,6 +34,7 @@ export const AnalysisStageCard: React.FC<AnalysisStageCardProps> = ({
   analyzing,
   functionsCount,
   graphNodesCount,
+  scanStats,
   onTriggerAnalysis,
   onSelectFunctionsTab,
 }) => {
@@ -240,6 +243,35 @@ export const AnalysisStageCard: React.FC<AnalysisStageCardProps> = ({
         <div className="mt-4 p-3.5 rounded-xl bg-status-failed-bg border border-status-failed/30 text-xs text-status-failed">
           <span className="font-bold block mb-1">Execution Failure:</span>
           <pre className="font-mono whitespace-pre-wrap">{analysis.error_message}</pre>
+        </div>
+      )}
+
+      {/* Scan truncation / skip warnings (ScanStats + 50-contract cap) */}
+      {(scanStats?.truncated_by_max_files ||
+        (scanStats?.skipped_size ?? 0) > 0 ||
+        (scanStats?.skipped_symlink ?? 0) > 0 ||
+        functionsCount >= 50) && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-mono relative z-10">
+          {scanStats?.truncated_by_max_files && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 font-bold">
+              Scan Truncated (Max Files Cap)
+            </span>
+          )}
+          {(scanStats?.skipped_size ?? 0) > 0 && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400">
+              {scanStats?.skipped_size} Oversize File(s) Skipped
+            </span>
+          )}
+          {(scanStats?.skipped_symlink ?? 0) > 0 && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400">
+              {scanStats?.skipped_symlink} Unsafe Symlink(s) Skipped
+            </span>
+          )}
+          {functionsCount >= 50 && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 font-bold">
+              50-Contract Synthesis Cap Active
+            </span>
+          )}
         </div>
       )}
     </div>

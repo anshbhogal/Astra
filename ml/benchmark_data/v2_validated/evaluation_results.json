@@ -1,5 +1,6 @@
 {
   "experiment_version": "v2.0-validated-audit",
+  "provenance": "SIMULATED",
   "dataset_nature": "SIMULATED_REPRESENTATIVE_BENCHMARK_HISTORY",
   "execution_times_nature": "SIMULATED_EXECUTION_LATENCIES",
   "ndcg_relevance_nature": "BINARY_FAILED_TEST_RELEVANCE",

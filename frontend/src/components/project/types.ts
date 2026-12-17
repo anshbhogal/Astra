@@ -68,6 +68,7 @@ export interface DiscoveredEndpoint {
   response_model: string | null;
   framework: string;
   confidence: number;
+  prefix_unresolved?: boolean;
   file_path: string;
   line_number: number;
 }
@@ -96,9 +97,23 @@ export interface TestRun {
   };
 }
 
+export interface ScanStats {
+  scanned?: number;
+  skipped_size?: number;
+  skipped_symlink?: number;
+  skipped_ignored_suffix?: number;
+  truncated_by_max_files?: boolean;
+}
+
 export interface KnowledgeGraph {
+  graph_schema_version?: string;
   nodes: Array<{ id: string; label: string; type: string; properties: any }>;
   edges: Array<{ source: string; target: string; type: string; properties: any }>;
+  stats?: {
+    ambiguous_calls?: number;
+    scan_stats?: ScanStats;
+    [key: string]: unknown;
+  };
 }
 
 export interface DiscoveredFunction {
@@ -131,6 +146,7 @@ export interface UnitTestRunResult {
   duration_ms: number;
   pass_rate: number;
   line_coverage_percent: number | null;
+  generation_scope?: string;
   skipped_generation_count?: number;
   skipped_generation_reasons?: Array<{ function: string; reason: string }>;
   test_outcomes: UnitTestOutcome[];

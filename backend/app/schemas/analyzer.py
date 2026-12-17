@@ -21,6 +21,7 @@ class DiscoveredEndpointResponse(BaseModel):
     response_model: Optional[str] = None
     framework: str
     confidence: float
+    prefix_unresolved: bool = False
     file_path: str
     line_number: int
     created_at: datetime

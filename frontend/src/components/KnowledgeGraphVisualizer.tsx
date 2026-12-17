@@ -912,6 +912,22 @@ export const KnowledgeGraphVisualizer: React.FC<KnowledgeGraphVisualizerProps> =
           <Stat label="API endpoints" value={totals.endpoints} tone="text-status-passed" />
           <Stat label="Functions" value={totals.functions} tone="text-brand" />
           <Stat label="Dependencies" value={totals.links} tone="text-brand" />
+          {(graph.stats?.ambiguous_calls ?? 0) > 0 && (
+            <span
+              title="Dynamic/ambiguous calls omitted from CALLS edges to prevent false dependency links"
+              className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 text-[11px] font-mono font-bold"
+            >
+              {graph.stats?.ambiguous_calls} Ambiguous Call(s) Omitted
+            </span>
+          )}
+          {graph.nodes.some((n) => /\.(js|jsx|mjs|cjs|ts|tsx)$/i.test(String(n.label || n.id || ''))) && (
+            <span
+              title="JavaScript/TypeScript files extract module, function, and route nodes; cross-function call edges require Python AST resolution"
+              className="px-2.5 py-1 rounded-lg bg-field border border-border-card text-secondary text-[11px] font-mono"
+            >
+              JS/TS Graph: No Call Edges
+            </span>
+          )}
         </div>
       )}
 

@@ -69,7 +69,7 @@ export const LLMConfigDrawer: React.FC<LLMConfigDrawerProps> = ({
                   type="button"
                   onClick={() => {
                     setProvider(p.id);
-                    setModel(p.id === 'gemini' ? 'gemini-1.5-pro' : 'llama3.1');
+                    setModel('gemini-1.5-pro');
                   }}
                   className={`p-3 rounded-lg border text-left transition-all ${
                     provider === p.id
@@ -97,7 +97,7 @@ export const LLMConfigDrawer: React.FC<LLMConfigDrawerProps> = ({
           <div>
             <div className="flex justify-between items-center mb-1">
               <label className="text-xs font-bold text-slate-400 uppercase">Temperature ({temperature})</label>
-              <span className="text-[10px] text-slate-500">Deterministic ($\approx 0.1$)</span>
+              <span className="text-[10px] text-slate-500">Deterministic (≈ 0.1)</span>
             </div>
             <input
               type="range"

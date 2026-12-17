@@ -51,7 +51,19 @@ export const DiscoveredEndpointsTable: React.FC<DiscoveredEndpointsTableProps> =
                   {ep.method}
                 </span>
               </td>
-              <td className="px-5 py-3 text-primary font-mono font-semibold">{ep.path}</td>
+              <td className="px-5 py-3 text-primary font-mono font-semibold">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span>{ep.path}</span>
+                  {(ep.prefix_unresolved || ep.confidence <= 0.65) && (
+                    <span
+                      title="Dynamic or conditional router prefix could not be statically resolved"
+                      className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-400 text-[10px] font-bold uppercase"
+                    >
+                      Unresolved Prefix
+                    </span>
+                  )}
+                </div>
+              </td>
               <td className="px-5 py-3 text-brand font-mono">{ep.function_name}()</td>
               <td className="px-5 py-3 text-muted font-mono flex items-center gap-1.5">
                 <FileCode className="w-3.5 h-3.5 text-muted" />

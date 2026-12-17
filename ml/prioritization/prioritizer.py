@@ -1,6 +1,12 @@
 """Binary Classification Test Prioritizer (XGBoost / RandomForest)."""
 
+import hashlib
+import hmac
+import logging
 import os
+import re
+import uuid
+from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
@@ -11,6 +17,10 @@ from sklearn.ensemble import RandomForestClassifier
 from ml.common.schemas import PrioritizedItem, RankingStrategy
 from ml.prioritization.baseline import HeuristicPrioritizerBaseline
 
+logger = logging.getLogger("astra.ml.prioritizer")
+
+_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
 FEATURE_COLUMNS = [
     "historical_failure_rate_prev",
     "recent_failure_rate_5runs",
@@ -18,7 +28,6 @@ FEATURE_COLUMNS = [
     "avg_latency_prev_ms",
     "latency_std_prev_ms",
     "category_severity_weight",
-    "code_churn_score",
 ]
 
 
@@ -97,27 +106,60 @@ class XGBoostTestPrioritizer:
             "feature_columns": cols,
         }
 
+    def _resolve_model_path(self, project_id: str, version: str) -> Path:
+        try:
+            canon_pid = str(uuid.UUID(str(project_id)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(f"Invalid UUID project_id for ML model path: {project_id!r}") from exc
+
+        ver_str = str(version or "")
+        if not _VERSION_RE.match(ver_str) or ".." in ver_str:
+            raise ValueError(f"Invalid model version string: {version!r}")
+
+        base_dir = Path(self.model_dir).resolve()
+        candidate = (base_dir / f"prioritizer_{canon_pid}_{ver_str}.joblib").resolve()
+        if not candidate.is_relative_to(base_dir):
+            raise ValueError("Model artifact path escapes model_dir")
+        return candidate
+
     def save_model(self, project_id: str, version: str = "v1.0") -> str:
-        """Serializes model weights to disk via joblib."""
+        """Serializes model weights to disk via joblib with a SHA-256 integrity sidecar."""
         if not self.is_trained or self.model is None:
             raise ValueError("Cannot save un-trained model.")
 
-        file_name = f"prioritizer_{project_id}_{version}.joblib"
-        file_path = os.path.join(self.model_dir, file_name)
-        joblib.dump({"model": self.model, "algorithm": self.algorithm}, file_path)
-        return file_path
+        target_path = self._resolve_model_path(project_id, version)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(
+            {
+                "model": self.model,
+                "algorithm": self.algorithm,
+                "feature_columns": list(self.active_feature_columns),
+            },
+            target_path,
+        )
+        digest = hashlib.sha256(target_path.read_bytes()).hexdigest()
+        sidecar_path = Path(f"{target_path}.sha256")
+        sidecar_path.write_text(digest, encoding="ascii")
+        return str(target_path)
 
     def load_model(self, project_id: str, version: str = "v1.0") -> bool:
-        """Loads serialized model artifact from disk."""
-        file_name = f"prioritizer_{project_id}_{version}.joblib"
-        file_path = os.path.join(self.model_dir, file_name)
-        if not os.path.exists(file_path):
+        """Verifies UUID/version path jail and SHA-256 sidecar before loading serialized model."""
+        target_path = self._resolve_model_path(project_id, version)
+        sidecar_path = Path(f"{target_path}.sha256")
+        if not target_path.is_file() or not sidecar_path.is_file():
             return False
 
         try:
-            data = joblib.load(file_path)
+            expected_digest = sidecar_path.read_text(encoding="ascii").strip().lower()
+            actual_digest = hashlib.sha256(target_path.read_bytes()).hexdigest().lower()
+            if not expected_digest or not hmac.compare_digest(actual_digest, expected_digest):
+                logger.warning("ML model integrity check failed for %s; refusing joblib.load", target_path.name)
+                return False
+            data = joblib.load(target_path)
             self.model = data["model"]
             self.algorithm = data.get("algorithm", "XGBClassifier")
+            if isinstance(data.get("feature_columns"), list) and data["feature_columns"]:
+                self.active_feature_columns = list(data["feature_columns"])
             self.is_trained = True
             return True
         except Exception:

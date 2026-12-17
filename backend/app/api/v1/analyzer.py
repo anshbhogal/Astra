@@ -63,8 +63,13 @@ async def list_discovered_endpoints(
     items, total = await analyzer_service.get_analysis_endpoints(
         db, project_id, current_user, page=page, page_size=page_size
     )
+    serialized = []
+    for ep in items:
+        model = DiscoveredEndpointResponse.model_validate(ep)
+        model.prefix_unresolved = float(model.confidence) <= 0.65
+        serialized.append(model)
     return EndpointCatalogResponse(
-        items=[DiscoveredEndpointResponse.model_validate(ep) for ep in items],
+        items=serialized,
         total=total,
         page=page,
         page_size=page_size
@@ -100,7 +105,12 @@ async def get_project_knowledge_graph(
                 confidence=float(e.get("confidence", 1.0)),
                 properties=e.get("properties") if isinstance(e.get("properties"), dict) else {}
             ))
-    return KnowledgeGraphResponse(nodes=nodes, edges=edges)
+    return KnowledgeGraphResponse(
+        graph_schema_version=str(graph_dict.get("graph_schema_version", "1.0")),
+        nodes=nodes,
+        edges=edges,
+        stats=graph_dict.get("stats") if isinstance(graph_dict.get("stats"), dict) else None,
+    )
 
 
 @router.get("/{project_id}/functions", response_model=FunctionCatalogResponse)
