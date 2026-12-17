@@ -1,0 +1,40 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app
+
+# System dependencies for PostgreSQL client, native extensions, healthchecks, and git cloning
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    git \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Global git configuration for isolated worktrees
+RUN git config --system --add safe.directory "*"
+
+# Install Python dependencies
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Create unprivileged application user
+RUN groupadd -g 1000 appuser && \
+    useradd -u 1000 -g appuser -m -d /home/appuser -s /bin/bash appuser && \
+    mkdir -p /app /app/scratch /app/ml/models /home/appuser && \
+    chown -R appuser:appuser /app /home/appuser
+
+# Copy backend, engine, ml, and benchmark_apps packages into immutable container layers (no host bind-mounts)
+COPY --chown=appuser:appuser backend/ ./
+COPY --chown=appuser:appuser engine/ ./engine/
+COPY --chown=appuser:appuser ml/ ./ml/
+COPY --chown=appuser:appuser benchmark_apps/ ./benchmark_apps/
+
+USER appuser
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "172.29.0.10"]

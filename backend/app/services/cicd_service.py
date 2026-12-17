@@ -7,9 +7,11 @@ import uuid
 import logging
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.webhook_crypto import decrypt_notification_target, encrypt_notification_target
 from app.models.domain import (
     Project, WebhookEventModel, CIPipelineRunModel, NotificationChannelModel, NotificationDeliveryModel,
     CIPipelineStatus
@@ -19,6 +21,8 @@ from engine.cicd.github_service import GitHubService
 from engine.cicd.pr_commenter import PRCommenter
 from engine.cicd.quality_gate import QualityGateEvaluator, QualityGateResult
 from engine.cicd.orchestrator import PipelineOrchestrator
+from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
+from engine.security.ssrf_protector import SSRFProtector, SSRFValidationError
 from app.services.regression_service import RegressionService
 
 logger = logging.getLogger("astra.cicd_service")
@@ -37,6 +41,10 @@ class CICDService:
 
         if not webhook_event or not webhook_event.project_id:
             return {"status": "IGNORED", "reason": "Webhook event or project mapping not found."}
+        if webhook_event.processing_status in ("COMPLETED", "FAILED", "IGNORED", "SUPERSEDED"):
+            return {"status": "SKIPPED_ALREADY_TERMINAL", "event_id": str(event_id)}
+        webhook_event.processing_status = "PROCESSING"
+        await self.db.commit()
 
         # 2. Adapt to CIPipelineEvent
         headers = {"x-github-event": webhook_event.event_type, "x-github-delivery": webhook_event.delivery_id}
@@ -158,12 +166,31 @@ class CICDService:
         target_url: str,
         events_filter: Optional[List[str]] = None,
     ) -> NotificationChannelModel:
-        """Saves encrypted notification target channel."""
-        # Simple obfuscation/encryption wrapper
-        encrypted_target = f"enc_v1:{target_url}"
+        """SSRF-validate and Fernet-encrypt notification target channel before saving."""
+        ctype = (channel_type or "").strip().upper()
+        cleaned_target = (target_url or "").strip()
+        if ctype in ("SLACK", "MS_TEAMS", "WEBHOOK"):
+            try:
+                SSRFProtector.resolve_and_validate(
+                    cleaned_target,
+                    TargetEnvironmentConfig(base_url=cleaned_target, environment_type=EnvironmentType.EXTERNAL),
+                )
+            except SSRFValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid notification target URL (blocked by SSRF protection): {exc}",
+                ) from exc
+        elif ctype == "EMAIL":
+            if "@" not in cleaned_target or any(c in cleaned_target for c in ("\r", "\n", " ")):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid email notification target.",
+                )
+
+        encrypted_target = encrypt_notification_target(cleaned_target)
         channel = NotificationChannelModel(
             project_id=project_id,
-            channel_type=channel_type.upper(),
+            channel_type=ctype,
             name=name,
             encrypted_target_url=encrypted_target,
             is_enabled=True,
@@ -173,6 +200,19 @@ class CICDService:
         await self.db.commit()
         await self.db.refresh(channel)
         return channel
+
+    async def reencrypt_notification_channel(self, channel: NotificationChannelModel) -> bool:
+        """Re-encrypt legacy enc_v1: or rotated Fernet target values using the active primary key."""
+        raw = decrypt_notification_target(channel.encrypted_target_url)
+        if not raw:
+            return False
+        new_cipher = encrypt_notification_target(raw)
+        if channel.encrypted_target_url != new_cipher:
+            channel.encrypted_target_url = new_cipher
+            await self.db.commit()
+            await self.db.refresh(channel)
+            return True
+        return False
 
     async def list_notification_channels(
         self, project_id: uuid.UUID, mask_fully: bool = True
@@ -214,7 +254,7 @@ class CICDService:
         ]
 
     def _mask_target_url(self, encrypted_target: str) -> str:
-        raw = encrypted_target.replace("enc_v1:", "")
+        raw = decrypt_notification_target(encrypted_target) or ""
         if "slack.com" in raw:
             return "https://hooks.slack.com/services/*****"
         elif "office.com" in raw or "teams" in raw:
@@ -233,12 +273,24 @@ class CICDService:
         channels = list(res.scalars().all())
 
         for ch in channels:
+            raw_target = decrypt_notification_target(ch.encrypted_target_url)
+            status_val = "SENT"
+            if ch.channel_type in ("SLACK", "MS_TEAMS", "WEBHOOK") and raw_target:
+                try:
+                    SSRFProtector.resolve_and_validate(
+                        raw_target,
+                        TargetEnvironmentConfig(base_url=raw_target, environment_type=EnvironmentType.EXTERNAL),
+                    )
+                except SSRFValidationError:
+                    status_val = "BLOCKED_SSRF"
+                if ch.encrypted_target_url and ch.encrypted_target_url.startswith("enc_v1:"):
+                    ch.encrypted_target_url = encrypt_notification_target(raw_target)
             delivery = NotificationDeliveryModel(
                 pipeline_run_id=pipeline_run_id,
                 channel_id=ch.id,
                 channel_type=ch.channel_type,
                 event_type="QUALITY_GATE_COMPLETED",
-                status="SENT",
+                status=status_val,
             )
             self.db.add(delivery)
         await self.db.commit()

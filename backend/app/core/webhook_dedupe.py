@@ -46,11 +46,13 @@ async def is_webhook_body_seen(scope: str, raw_body: bytes) -> bool:
     redis_key = f"webhook:body_sha256:{lru_key}"
 
     redis = await security_mod.get_redis_client()
-    if redis is not None:
+    if redis is not None and callable(getattr(redis, "get", None)):
         try:
             return bool(await redis.get(redis_key))
+        except (OSError, TimeoutError, security_mod.aioredis.RedisError):
+            security_mod.trip_redis_circuit()
         except Exception:
-            security_mod._redis_client = None
+            pass
 
     return _lru_is_seen(lru_key)
 
@@ -68,11 +70,13 @@ async def record_webhook_body(
     redis_key = f"webhook:body_sha256:{lru_key}"
 
     redis = await security_mod.get_redis_client()
-    if redis is not None:
+    if redis is not None and callable(getattr(redis, "set", None)):
         try:
             await redis.set(redis_key, "1", ex=ttl_seconds)
             return
+        except (OSError, TimeoutError, security_mod.aioredis.RedisError):
+            security_mod.trip_redis_circuit()
         except Exception:
-            security_mod._redis_client = None
+            pass
 
     _lru_record(lru_key, ttl_seconds)

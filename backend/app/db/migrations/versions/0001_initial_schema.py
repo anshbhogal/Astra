@@ -31,7 +31,7 @@ def upgrade() -> None:
         sa.Column('email', sa.String(255), nullable=False, unique=True),
         sa.Column('hashed_password', sa.String(255), nullable=False),
         sa.Column('full_name', sa.String(255), nullable=False),
-        sa.Column('role', sa.Enum('ADMIN', 'DEVELOPER', 'TESTER', 'VIEWER', name='userrole'), nullable=False, server_default='DEVELOPER'),
+        sa.Column('role', postgresql.ENUM('ADMIN', 'DEVELOPER', 'TESTER', 'VIEWER', name='userrole', create_type=False), nullable=False, server_default='DEVELOPER'),
         sa.Column('is_active', sa.Boolean(), nullable=False, server_default=sa.text('true')),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('CURRENT_TIMESTAMP')),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('CURRENT_TIMESTAMP'))
@@ -46,7 +46,7 @@ def upgrade() -> None:
         sa.Column('description', sa.Text(), nullable=True),
         sa.Column('repository_url', sa.String(500), nullable=False),
         sa.Column('default_branch', sa.String(100), nullable=False, server_default='main'),
-        sa.Column('language_framework', sa.Enum('PYTHON_FASTAPI', 'PYTHON_FLASK', 'NODE_EXPRESS', 'JAVA_SPRING', 'OTHER', name='languageframework'), nullable=False),
+        sa.Column('language_framework', postgresql.ENUM('PYTHON_FASTAPI', 'PYTHON_FLASK', 'NODE_EXPRESS', 'JAVA_SPRING', 'OTHER', name='languageframework', create_type=False), nullable=False),
         sa.Column('owner_id', postgresql.UUID(as_uuid=True), sa.ForeignKey('users.id', ondelete='CASCADE'), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('CURRENT_TIMESTAMP')),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('CURRENT_TIMESTAMP'))

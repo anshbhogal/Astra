@@ -6,7 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.schemas.project import (
     ProjectCreate, ProjectUpdate, ProjectResponse, ProjectCreateResponse, ProjectListResponse,
-    ProjectMemberResponse, ProjectMemberAssign, ProjectTeamBulkAssign, WebhookSecretRotateResponse
+    ProjectMemberResponse, ProjectMemberAssign, ProjectTeamBulkAssign, WebhookSecretRotateResponse,
+    ProjectRepoTokenRequest, ProjectRepoTokenStatusResponse,
 )
 from app.services import project_service
 from app.core.security import get_current_user
@@ -97,6 +98,37 @@ async def rotate_webhook_secret(
         project_id=proj.id,
         webhook_secret=new_secret,
         rotated_at=rotated_at,
+    )
+
+
+@router.put("/{project_id}/repo-token", response_model=ProjectRepoTokenStatusResponse)
+async def set_repo_access_token(
+    project_id: uuid.UUID,
+    payload: ProjectRepoTokenRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(require_owner_or_admin=True),
+):
+    """Store an encrypted private repository access token (Admin or project owner only; never returned)."""
+    proj = await project_service.set_project_repo_token(db, project, payload.token, current_user)
+    return ProjectRepoTokenStatusResponse(
+        project_id=proj.id,
+        repo_token_configured=proj.repo_token_configured,
+    )
+
+
+@router.delete("/{project_id}/repo-token", response_model=ProjectRepoTokenStatusResponse)
+async def clear_repo_access_token(
+    project_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    project: Project = require_project_access(require_owner_or_admin=True),
+):
+    """Remove stored private repository access token (Admin or project owner only)."""
+    proj = await project_service.clear_project_repo_token(db, project, current_user)
+    return ProjectRepoTokenStatusResponse(
+        project_id=proj.id,
+        repo_token_configured=proj.repo_token_configured,
     )
 
 

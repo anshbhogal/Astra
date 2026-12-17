@@ -72,6 +72,7 @@ class ProjectResponse(BaseModel):
     owner: Optional[UserResponse] = None
     members: Optional[List[ProjectMemberResponse]] = None
     webhook_secret_configured: bool = False
+    repo_token_configured: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -87,6 +88,15 @@ class WebhookSecretRotateResponse(BaseModel):
     project_id: uuid.UUID
     webhook_secret: str
     rotated_at: datetime
+
+
+class ProjectRepoTokenRequest(BaseModel):
+    token: str = Field(..., min_length=4, max_length=512)
+
+
+class ProjectRepoTokenStatusResponse(BaseModel):
+    project_id: uuid.UUID
+    repo_token_configured: bool
 
 
 class ProjectListResponse(BaseModel):

@@ -117,13 +117,14 @@ class Project(Base):
         SQLEnum(LanguageFramework), nullable=False
     )
     owner_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     workspace_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     webhook_secret_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    repo_access_token_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -150,6 +151,10 @@ class Project(Base):
     @property
     def webhook_secret_configured(self) -> bool:
         return bool(self.webhook_secret_encrypted)
+
+    @property
+    def repo_token_configured(self) -> bool:
+        return bool(self.repo_access_token_encrypted)
 
 
 class ProjectMember(Base):
@@ -204,7 +209,7 @@ class ProjectAnalysis(Base):
         UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
     status: Mapped[AnalysisStatus] = mapped_column(
-        SQLEnum(AnalysisStatus), default=AnalysisStatus.QUEUED, nullable=False
+        SQLEnum(AnalysisStatus), default=AnalysisStatus.QUEUED, nullable=False, index=True
     )
     current_stage: Mapped[AnalysisStage] = mapped_column(
         SQLEnum(AnalysisStage), default=AnalysisStage.CLONING, nullable=False
@@ -227,7 +232,7 @@ class ProjectAnalysis(Base):
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, nullable=False
+        DateTime(timezone=True), default=utc_now, nullable=False, index=True
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
@@ -276,7 +281,7 @@ class AuditLog(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     actor_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     action: Mapped[str] = mapped_column(String(100), nullable=False)
     resource_type: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -366,7 +371,7 @@ class TestCase(Base):
         UUID(as_uuid=True), ForeignKey("test_suites.id", ondelete="CASCADE"), nullable=False, index=True
     )
     endpoint_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("discovered_endpoints.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("discovered_endpoints.id", ondelete="SET NULL"), nullable=True, index=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     test_type: Mapped[TestType] = mapped_column(
@@ -396,7 +401,7 @@ class TestRun(Base):
         UUID(as_uuid=True), ForeignKey("test_suites.id", ondelete="CASCADE"), nullable=False, index=True
     )
     status: Mapped[TestRunStatus] = mapped_column(
-        SQLEnum(TestRunStatus), default=TestRunStatus.PENDING, nullable=False
+        SQLEnum(TestRunStatus), default=TestRunStatus.PENDING, nullable=False, index=True
     )
     total_tests: Mapped[int] = mapped_column(default=0, nullable=False)
     passed_tests: Mapped[int] = mapped_column(default=0, nullable=False)
@@ -405,13 +410,13 @@ class TestRun(Base):
     duration_ms: Mapped[float] = mapped_column(default=0.0, nullable=False)
     target_environment: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     triggered_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, nullable=False
+        DateTime(timezone=True), default=utc_now, nullable=False, index=True
     )
 
     project: Mapped["Project"] = relationship("Project", back_populates="test_runs")
@@ -441,7 +446,7 @@ class TestResult(Base):
         SQLEnum(TestType), default=TestType.HAPPY_PATH, nullable=False
     )
     outcome: Mapped[TestOutcome] = mapped_column(
-        SQLEnum(TestOutcome), nullable=False
+        SQLEnum(TestOutcome), nullable=False, index=True
     )
     status_code: Mapped[Optional[int]] = mapped_column(nullable=True)
     request_data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
@@ -451,7 +456,7 @@ class TestResult(Base):
     assertion_failures: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, nullable=False
+        DateTime(timezone=True), default=utc_now, nullable=False, index=True
     )
 
     test_run: Mapped["TestRun"] = relationship("TestRun", back_populates="results")
@@ -480,10 +485,10 @@ class GenerationJob(Base):
         UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
     analysis_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("project_analyses.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("project_analyses.id", ondelete="SET NULL"), nullable=True, index=True
     )
     status: Mapped[GenerationJobStatus] = mapped_column(
-        SQLEnum(GenerationJobStatus), default=GenerationJobStatus.PENDING, nullable=False
+        SQLEnum(GenerationJobStatus), default=GenerationJobStatus.PENDING, nullable=False, index=True
     )
     configuration: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     configuration_hash: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -532,7 +537,7 @@ class RequirementSpecModel(Base):
         UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
     document_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("requirement_documents.id", ondelete="CASCADE"), nullable=True
+        UUID(as_uuid=True), ForeignKey("requirement_documents.id", ondelete="CASCADE"), nullable=True, index=True
     )
     req_code: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -555,7 +560,7 @@ class LLMExecutionRecord(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     generation_job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("generation_jobs.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("generation_jobs.id", ondelete="SET NULL"), nullable=True, index=True
     )
     provider: Mapped[str] = mapped_column(String(50), nullable=False)
     model: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -605,9 +610,9 @@ class FailureAnalysisModel(Base):
     attribution_confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
     root_cause_confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
     defect_test_origin: Mapped[str] = mapped_column(String(20), default="USER", server_default="USER", nullable=False)
-    status: Mapped[str] = mapped_column(String(50), default="OPEN", nullable=False)
+    status: Mapped[str] = mapped_column(String(50), default="OPEN", nullable=False, index=True)
     assigned_to_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
@@ -786,7 +791,7 @@ class HealingCandidateModel(Base):
         UUID(as_uuid=True), ForeignKey("failure_analyses.id", ondelete="CASCADE"), nullable=False, index=True
     )
     source_run_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("test_runs.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("test_runs.id", ondelete="CASCADE"), nullable=False, index=True
     )
     original_specification: Mapped[dict] = mapped_column(JSON, nullable=False)
     proposed_specification: Mapped[dict] = mapped_column(JSON, nullable=False)
@@ -796,7 +801,7 @@ class HealingCandidateModel(Base):
         SQLEnum(HealingCandidateStatus, native_enum=False), default=HealingCandidateStatus.PENDING, nullable=False
     )
     approved_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     applied_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -818,7 +823,7 @@ class MLActionAuditLogModel(Base):
         UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
     actor_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     action_type: Mapped[str] = mapped_column(String(50), nullable=False)
     target_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
@@ -995,13 +1000,13 @@ class CIPipelineRunModel(Base):
         UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
     regression_analysis_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("regression_analyses.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("regression_analyses.id", ondelete="SET NULL"), nullable=True, index=True
     )
     test_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("test_runs.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("test_runs.id", ondelete="SET NULL"), nullable=True, index=True
     )
     webhook_event_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("webhook_events.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("webhook_events.id", ondelete="SET NULL"), nullable=True, index=True
     )
     git_provider: Mapped[str] = mapped_column(String(20), default="GITHUB", nullable=False)
     repository_full_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
@@ -1053,7 +1058,7 @@ class NotificationDeliveryModel(Base):
         UUID(as_uuid=True), ForeignKey("ci_pipeline_runs.id", ondelete="CASCADE"), nullable=False, index=True
     )
     channel_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("notification_channels.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("notification_channels.id", ondelete="CASCADE"), nullable=False, index=True
     )
     channel_type: Mapped[str] = mapped_column(String(20), nullable=False)
     event_type: Mapped[str] = mapped_column(String(50), nullable=False)

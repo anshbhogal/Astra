@@ -25,7 +25,7 @@ def generate_webhook_secret() -> str:
 
 
 def encrypt_webhook_secret(plaintext: str) -> str:
-    fernet = Fernet(settings.get_effective_webhook_encryption_key())
+    fernet = settings.get_effective_webhook_fernet()
     return fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
 
 
@@ -33,7 +33,39 @@ def decrypt_webhook_secret(ciphertext: Optional[str]) -> Optional[str]:
     if not ciphertext:
         return None
     try:
-        fernet = Fernet(settings.get_effective_webhook_encryption_key())
+        fernet = settings.get_effective_webhook_fernet()
+        return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError, Exception):
+        return None
+
+
+def encrypt_notification_target(plaintext: str) -> str:
+    fernet = settings.get_effective_notification_fernet()
+    return fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def decrypt_notification_target(ciphertext: Optional[str]) -> Optional[str]:
+    if not ciphertext:
+        return None
+    if ciphertext.startswith("enc_v1:"):
+        return ciphertext[len("enc_v1:"):]
+    try:
+        fernet = settings.get_effective_notification_fernet()
+        return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError, Exception):
+        return None
+
+
+def encrypt_repo_access_token(plaintext: str) -> str:
+    fernet = settings.get_effective_webhook_fernet()
+    return fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def decrypt_repo_access_token(ciphertext: Optional[str]) -> Optional[str]:
+    if not ciphertext:
+        return None
+    try:
+        fernet = settings.get_effective_webhook_fernet()
         return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except (InvalidToken, ValueError, Exception):
         return None
@@ -247,7 +279,7 @@ async def enforce_failed_sig_limit(
         except HTTPException:
             raise
         except Exception:
-            security_mod._redis_client = None
+            security_mod.trip_redis_circuit()
 
     _enforce_failed_sig_limit(ip_key, canon_key, increment=increment)
 

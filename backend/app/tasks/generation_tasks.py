@@ -40,6 +40,12 @@ async def execute_generation_job_pipeline(job_id_str: str) -> None:
 
             if not job:
                 return
+            if job.status in (
+                GenerationJobStatus.COMPLETED,
+                GenerationJobStatus.FAILED,
+                GenerationJobStatus.CANCELLED,
+            ):
+                return
 
             try:
                 job.status = GenerationJobStatus.RUNNING

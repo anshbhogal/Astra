@@ -57,7 +57,73 @@ class AnalyticsService:
         elif time_range == "90d":
             start_date = now - timedelta(days=90)
 
-        # 2. Test Runs & Pass Rate Aggregation
+        # 2. Batch project KPI scalar aggregates into a single grouped SQL round-trip
+        ep_sub = (
+            select(func.count(DiscoveredEndpoint.id))
+            .select_from(DiscoveredEndpoint)
+            .join(ProjectAnalysis, DiscoveredEndpoint.analysis_id == ProjectAnalysis.id)
+            .where(ProjectAnalysis.project_id == project_id)
+            .scalar_subquery()
+        )
+        tc_sub = (
+            select(func.count(TestCase.id))
+            .select_from(TestCase)
+            .join(TestSuite, TestCase.suite_id == TestSuite.id)
+            .where(TestSuite.project_id == project_id)
+            .scalar_subquery()
+        )
+        flaky_sub = (
+            select(func.count(FlakyTestRecordModel.id))
+            .where(FlakyTestRecordModel.project_id == project_id)
+            .where(
+                FlakyTestRecordModel.status.in_(
+                    [FlakyTestStatus.QUARANTINED, FlakyTestStatus.RECOMMENDED_QUARANTINE]
+                )
+            )
+            .scalar_subquery()
+        )
+        reg_sub_avoided = (
+            select(func.sum(RegressionAnalysisModel.deferred_tier2_count))
+            .where(RegressionAnalysisModel.project_id == project_id)
+            .scalar_subquery()
+        )
+        reg_sub_pct = (
+            select(func.avg(RegressionAnalysisModel.test_reduction_percent))
+            .where(RegressionAnalysisModel.project_id == project_id)
+            .scalar_subquery()
+        )
+        reg_sub_ms = (
+            select(func.sum(RegressionAnalysisModel.estimated_time_avoided_ms))
+            .where(RegressionAnalysisModel.project_id == project_id)
+            .scalar_subquery()
+        )
+        ci_total_sub = (
+            select(func.count(CIPipelineRunModel.id))
+            .where(CIPipelineRunModel.project_id == project_id)
+            .scalar_subquery()
+        )
+        ci_pass_sub = (
+            select(func.sum(case((CIPipelineRunModel.quality_gate_status == "PASSED", 1), else_=0)))
+            .where(CIPipelineRunModel.project_id == project_id)
+            .scalar_subquery()
+        )
+
+        kpi_row = (
+            await db.execute(
+                select(
+                    ep_sub.label("ep_count"),
+                    tc_sub.label("tc_count"),
+                    flaky_sub.label("flaky_count"),
+                    reg_sub_avoided.label("tests_avoided"),
+                    reg_sub_pct.label("avg_red_pct"),
+                    reg_sub_ms.label("time_saved_ms"),
+                    ci_total_sub.label("ci_total"),
+                    ci_pass_sub.label("ci_passed"),
+                )
+            )
+        ).first()
+
+        # Test Runs & Pass Rate Aggregation
         runs_query = select(TestRun).where(TestRun.project_id == project_id)
         if start_date:
             runs_query = runs_query.where(TestRun.created_at >= start_date)
@@ -77,25 +143,12 @@ class AnalyticsService:
         pass_rate = MetricsCalculator.calculate_pass_rate(passed_tests, total_tests_executed)
 
         # 3. Discovered Endpoints & Requirement Coverage
-        ep_query = (
-            select(func.count(DiscoveredEndpoint.id))
-            .select_from(DiscoveredEndpoint)
-            .join(TestSuite, TestSuite.project_id == project_id, isouter=True)
-        )
-        ep_res = await db.execute(ep_query)
-        endpoint_count = ep_res.scalar() or 0
+        endpoint_count = (kpi_row.ep_count if kpi_row else 0) or 0
         if endpoint_count == 0:
             endpoint_count = 10  # Baseline normalization
 
         # Tests count
-        tc_query = (
-            select(func.count(TestCase.id))
-            .select_from(TestCase)
-            .join(TestSuite, TestCase.suite_id == TestSuite.id)
-            .where(TestSuite.project_id == project_id)
-        )
-        tc_res = await db.execute(tc_query)
-        unique_test_count = tc_res.scalar() or max(1, total_tests_executed)
+        unique_test_count = (kpi_row.tc_count if kpi_row else 0) or max(1, total_tests_executed)
 
         requirement_coverage = round(min(100.0, (unique_test_count / max(1, endpoint_count * 3)) * 100.0), 1)
 
@@ -145,42 +198,17 @@ class AnalyticsService:
         )
 
         # 5. Phase 7 Flakiness Telemetry
-        flaky_query = (
-            select(func.count(FlakyTestRecordModel.id))
-            .where(FlakyTestRecordModel.project_id == project_id)
-            .where(FlakyTestRecordModel.status.in_([FlakyTestStatus.QUARANTINED, FlakyTestStatus.RECOMMENDED_QUARANTINE]))
-        )
-        flaky_res = await db.execute(flaky_query)
-        flaky_count = flaky_res.scalar() or 0
+        flaky_count = (kpi_row.flaky_count if kpi_row else 0) or 0
         flaky_ratio = MetricsCalculator.calculate_flakiness_ratio(flaky_count, unique_test_count)
 
         # 6. Phase 8 Selective Regression Telemetry
-        reg_query = (
-            select(
-                func.sum(RegressionAnalysisModel.deferred_tier2_count),
-                func.avg(RegressionAnalysisModel.test_reduction_percent),
-                func.sum(RegressionAnalysisModel.estimated_time_avoided_ms)
-            )
-            .where(RegressionAnalysisModel.project_id == project_id)
-        )
-        reg_res = await db.execute(reg_query)
-        reg_row = reg_res.first()
-        tests_avoided = int(reg_row[0] or 0) if reg_row else 0
-        avg_reduction_percent = round(float(reg_row[1] or 0.0), 1) if reg_row else 0.0
-        time_saved_ms = round(float(reg_row[2] or 0.0), 1) if reg_row else 0.0
+        tests_avoided = int((kpi_row.tests_avoided if kpi_row else 0) or 0)
+        avg_reduction_percent = round(float((kpi_row.avg_red_pct if kpi_row else 0.0) or 0.0), 1)
+        time_saved_ms = round(float((kpi_row.time_saved_ms if kpi_row else 0.0) or 0.0), 1)
 
         # 7. Phase 9 CI/CD Quality Gate Compliance
-        ci_query = (
-            select(
-                func.count(CIPipelineRunModel.id),
-                func.sum(case((CIPipelineRunModel.quality_gate_status == "PASSED", 1), else_=0))
-            )
-            .where(CIPipelineRunModel.project_id == project_id)
-        )
-        ci_res = await db.execute(ci_query)
-        ci_row = ci_res.first()
-        total_ci_runs = ci_row[0] or 0 if ci_row else 0
-        passed_ci_gates = ci_row[1] or 0 if ci_row else 0
+        total_ci_runs = (kpi_row.ci_total if kpi_row else 0) or 0
+        passed_ci_gates = (kpi_row.ci_passed if kpi_row else 0) or 0
         quality_gate_pass_rate = round((passed_ci_gates / max(1, total_ci_runs)) * 100.0, 1) if total_ci_runs > 0 else 100.0
 
         # 8. Overall Quality Score
@@ -519,25 +547,34 @@ class AnalyticsService:
 
     @staticmethod
     async def get_latest_benchmark_matrix(db: AsyncSession) -> List[Dict[str, Any]]:
-        """Retrieves the latest ablation benchmark run per operational mode."""
+        """Retrieves the latest ablation benchmark run per operational mode in a single grouped query."""
+        from sqlalchemy.orm import aliased
+
         modes = [
             "MODE_0_BASELINE",
             "MODE_A_RULES",
             "MODE_B_ML",
             "MODE_C_AI",
-            "MODE_D_HYBRID"
+            "MODE_D_HYBRID",
         ]
+
+        ranked_subq = (
+            select(
+                BenchmarkRunModel,
+                func.row_number()
+                .over(partition_by=BenchmarkRunModel.mode, order_by=BenchmarkRunModel.created_at.desc())
+                .label("_rn"),
+            )
+            .where(BenchmarkRunModel.mode.in_(modes))
+            .subquery()
+        )
+        bm_alias = aliased(BenchmarkRunModel, ranked_subq)
+        res = await db.execute(select(bm_alias).where(ranked_subq.c._rn == 1))
+        by_mode = {row.mode: row for row in res.scalars().all()}
 
         matrix = []
         for m in modes:
-            query = (
-                select(BenchmarkRunModel)
-                .where(BenchmarkRunModel.mode == m)
-                .order_by(BenchmarkRunModel.created_at.desc())
-                .limit(1)
-            )
-            res = await db.execute(query)
-            run = res.scalar_one_or_none()
+            run = by_mode.get(m)
             if run:
                 rec = run.recall or 0.0
                 matrix.append({

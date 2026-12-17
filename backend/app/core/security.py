@@ -25,6 +25,18 @@ password_hash_context = PasswordHash((Argon2Hasher(),))
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
 
 _redis_client: Optional[aioredis.Redis] = None
+_redis_client_loop_id: Optional[int] = None
+_redis_circuit_open_until: float = 0.0
+_REDIS_CIRCUIT_COOLDOWN_SECONDS: float = 8.0
+
+
+def trip_redis_circuit(cooldown_seconds: Optional[float] = None) -> None:
+    """Open the Redis circuit breaker so callers fast-fail without blocking on reconnects."""
+    global _redis_client, _redis_client_loop_id, _redis_circuit_open_until
+    _redis_client = None
+    _redis_client_loop_id = None
+    ttl = _REDIS_CIRCUIT_COOLDOWN_SECONDS if cooldown_seconds is None else float(cooldown_seconds)
+    _redis_circuit_open_until = time.monotonic() + max(1.0, ttl)
 
 # In-memory fallback JTI denylist (jti -> expiration unix timestamp).
 #
@@ -66,7 +78,17 @@ def _is_locally_revoked(jti: str) -> bool:
 
 
 async def get_redis_client() -> Optional[aioredis.Redis]:
-    global _redis_client
+    import asyncio
+    global _redis_client, _redis_client_loop_id, _redis_circuit_open_until
+    if time.monotonic() < _redis_circuit_open_until:
+        return None
+    try:
+        current_loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        current_loop_id = None
+    if _redis_client is not None and current_loop_id is not None and _redis_client_loop_id != current_loop_id:
+        _redis_client = None
+        _redis_client_loop_id = None
     if _redis_client is None:
         try:
             client = aioredis.from_url(
@@ -77,14 +99,18 @@ async def get_redis_client() -> Optional[aioredis.Redis]:
             )
             await client.ping()
             _redis_client = client
+            _redis_client_loop_id = current_loop_id
+            _redis_circuit_open_until = 0.0
         except Exception:
+            trip_redis_circuit()
             return None
     return _redis_client
 
 
 async def is_redis_available() -> bool:
     """Verify whether the Redis session/revocation store is currently reachable."""
-    global _redis_client
+    if time.monotonic() < _redis_circuit_open_until:
+        return False
     redis = await get_redis_client()
     if not redis:
         return False
@@ -92,17 +118,8 @@ async def is_redis_available() -> bool:
         await redis.ping()
         return True
     except Exception:
-        # Stale connection pool (e.g. from a closed test event loop): reconnect once before failing closed.
-        _redis_client = None
-        redis = await get_redis_client()
-        if not redis:
-            return False
-        try:
-            await redis.ping()
-            return True
-        except Exception:
-            _redis_client = None
-            return False
+        trip_redis_circuit()
+        return False
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -177,7 +194,7 @@ async def verify_and_rotate_refresh_token(
     try:
         raw = await redis.get(key)
     except Exception:
-        _redis_client = None
+        trip_redis_circuit()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Failed to query session revocation cache"
@@ -298,8 +315,7 @@ async def get_current_user(
             except HTTPException:
                 raise
             except Exception:
-                global _redis_client
-                _redis_client = None
+                trip_redis_circuit()
 
     user_id_str: str = payload.get("sub")
     if user_id_str is None:

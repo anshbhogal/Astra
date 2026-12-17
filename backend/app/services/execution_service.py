@@ -193,14 +193,18 @@ async def trigger_test_run(
     await db.commit()
     await db.refresh(test_run)
 
-    # Dispatch Celery background task
-    try:
-        from app.tasks.execution_tasks import run_test_suite_execution_task
-        from app.core.permissions import record_task_owner
-        task = run_test_suite_execution_task.delay(str(test_run.id))
-        await record_task_owner(task.id, owner_id=current_user.id, project_id=project.id)
-    except Exception:
-        pass
+    # Dispatch Celery background task via shared dispatch_task()
+    from app.tasks.execution_tasks import run_test_suite_execution_task
+    from app.core.celery_dispatch import dispatch_task
+    await dispatch_task(
+        run_test_suite_execution_task,
+        str(test_run.id),
+        db=db,
+        record=test_run,
+        failed_status=TestRunStatus.FAILED,
+        owner_id=current_user.id,
+        project_id=project.id,
+    )
 
     return test_run
 

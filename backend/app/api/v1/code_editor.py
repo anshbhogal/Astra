@@ -332,8 +332,17 @@ def ensure_workspace(project: Project) -> Path:
     scratch_dir.mkdir(parents=True, exist_ok=True)
     try:
         from engine.analyzer.repo_cloner import GitRepoCloner
+        from app.core.webhook_crypto import decrypt_repo_access_token
         cloner = GitRepoCloner()
-        cloner.clone(project.repository_url, scratch_dir, branch=project.default_branch)
+        repo_token = decrypt_repo_access_token(project.repo_access_token_encrypted)
+        clone_kwargs: Dict[str, Any] = {"branch": project.default_branch}
+        if repo_token:
+            clone_kwargs["access_token"] = repo_token
+        cloner.clone(
+            project.repository_url,
+            scratch_dir,
+            **clone_kwargs,
+        )
         _ensure_git_repo(scratch_dir, project.default_branch)
         return scratch_dir
     except Exception:

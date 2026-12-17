@@ -41,7 +41,7 @@ class Workspace(Base):
         JsonType, default=dict, nullable=False
     )
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(
         String(20), default="USER", nullable=False
@@ -67,12 +67,12 @@ class G2Requirement(Base):
     priority: Mapped[str] = mapped_column(String(20), default="MEDIUM", nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="DRAFT", nullable=False)
     current_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_requirement_versions.id", ondelete="SET NULL", use_alter=True), nullable=True
+        UUID(as_uuid=True), ForeignKey("g2_requirement_versions.id", ondelete="SET NULL", use_alter=True), nullable=True, index=True
     )
     source_type: Mapped[str] = mapped_column(String(30), default="MANUAL", nullable=False)
     source_reference: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -103,7 +103,7 @@ class G2RequirementVersion(Base):
     change_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_approved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     changed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
@@ -131,7 +131,7 @@ class G2Build(Base):
     status: Mapped[str] = mapped_column(String(30), default="REGISTERED", nullable=False)
     build_metadata: Mapped[Dict[str, Any]] = mapped_column(JsonType, default=dict, nullable=False)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -156,7 +156,7 @@ class G2Environment(Base):
     health_check_endpoint: Mapped[Optional[str]] = mapped_column(String(255), default="/health", nullable=True)
     configuration: Mapped[Dict[str, Any]] = mapped_column(JsonType, default=dict, nullable=False)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -185,7 +185,7 @@ class G2TestSuite(Base):
     suite_type: Mapped[str] = mapped_column(String(30), default="STANDARD", nullable=False)
     order_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -211,7 +211,7 @@ class G2TestDefinition(Base):
     priority: Mapped[str] = mapped_column(String(20), default="MEDIUM", nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="DRAFT", nullable=False)
     current_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="SET NULL", use_alter=True), nullable=True
+        UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="SET NULL", use_alter=True), nullable=True, index=True
     )
     source_type: Mapped[str] = mapped_column(String(30), default="MANUAL", nullable=False)
     source_reference: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -221,7 +221,7 @@ class G2TestDefinition(Base):
         UUID(as_uuid=True), nullable=True, index=True
     )
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -257,7 +257,7 @@ class G2TestDefinitionVersion(Base):
     change_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_approved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     approved_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
@@ -303,16 +303,16 @@ class G2RequirementLink(Base):
         UUID(as_uuid=True), ForeignKey("g2_test_definitions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     requirement_version_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_requirement_versions.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_requirement_versions.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     definition_version_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     coverage_type: Mapped[str] = mapped_column(
         String(30), default="DIRECT_VERIFICATION", nullable=False
     )
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
@@ -339,7 +339,7 @@ class G2TestPlan(Base):
     status: Mapped[str] = mapped_column(String(30), default="ACTIVE", nullable=False)
     target_release: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -381,16 +381,16 @@ class G2TestCycle(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     environment_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_environments.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_environments.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     build_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     start_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     end_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="PLANNED", nullable=False)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -408,13 +408,13 @@ class G2TestCycleDefinition(Base):
         UUID(as_uuid=True), ForeignKey("g2_test_cycles.id", ondelete="CASCADE"), nullable=False, index=True
     )
     test_definition_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_test_definitions.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_test_definitions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     definition_version_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     assigned_to: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     selection_source: Mapped[str] = mapped_column(String(30), default="MANUAL", nullable=False)
     order_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -457,7 +457,7 @@ class G2ExecutionJob(Base):
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -485,14 +485,14 @@ class G2ExecutionAttempt(Base):
         UUID(as_uuid=True), ForeignKey("g2_test_definition_versions.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     environment_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_environments.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_environments.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     build_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     attempt_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     assigned_to: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     status: Mapped[str] = mapped_column(String(30), default="RUNNING", nullable=False)
     engine_version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
@@ -516,7 +516,7 @@ class G2TestResult(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     attempt_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_execution_attempts.id", ondelete="CASCADE"), unique=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("g2_execution_attempts.id", ondelete="CASCADE"), unique=True, nullable=False, index=True
     )
     outcome: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
     step_results: Mapped[List[Any]] = mapped_column(JsonType, default=list, nullable=False)
@@ -577,7 +577,7 @@ class G2Defect(Base):
     status: Mapped[str] = mapped_column(String(30), default="NEW", nullable=False)
     fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     assigned_to: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     source: Mapped[str] = mapped_column(String(30), default="MANUAL", nullable=False)
     defect_test_origin: Mapped[str] = mapped_column(String(20), default="USER", server_default="USER", nullable=False)
@@ -585,7 +585,7 @@ class G2Defect(Base):
     external_issue_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     external_issue_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -633,7 +633,7 @@ class G2DefectHistory(Base):
     from_status: Mapped[str] = mapped_column(String(30), nullable=False)
     to_status: Mapped[str] = mapped_column(String(30), nullable=False)
     changed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     actor_type: Mapped[str] = mapped_column(String(20), default="USER", nullable=False)
     comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -692,7 +692,7 @@ class G2RepairJob(Base):
     )
     workspace_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
     source_build_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="SET NULL"), nullable=True, index=True
     )
     source_commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     base_branch: Mapped[str] = mapped_column(String(100), default="main", nullable=False)
@@ -780,10 +780,10 @@ class G2RepairVerification(Base):
     )
     verification_type: Mapped[str] = mapped_column(String(30), nullable=False)
     execution_attempt_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_execution_attempts.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("g2_execution_attempts.id", ondelete="SET NULL"), nullable=True, index=True
     )
     build_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True), ForeignKey("g2_builds.id", ondelete="SET NULL"), nullable=True, index=True
     )
     status: Mapped[str] = mapped_column(String(30), default="RUNNING", nullable=False, index=True)
     started_at: Mapped[datetime] = mapped_column(

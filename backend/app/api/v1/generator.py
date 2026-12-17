@@ -87,13 +87,17 @@ async def dispatch_advanced_suite_generation(
     await db.commit()
     await db.refresh(job)
 
-    # Enqueue Celery Task
-    try:
-        task = run_advanced_suite_generation_task.delay(str(job.id))
-        await record_task_owner(task.id, owner_id=current_user.id, project_id=project.id)
-    except Exception:
-        # Fallback to local async execution if Celery broker unavailable in dev mode
-        pass
+    # Enqueue Celery Task via shared dispatch_task()
+    from app.core.celery_dispatch import dispatch_task
+    await dispatch_task(
+        run_advanced_suite_generation_task,
+        str(job.id),
+        db=db,
+        record=job,
+        failed_status=GenerationJobStatus.FAILED,
+        owner_id=current_user.id,
+        project_id=project.id,
+    )
 
     return GenerationJobResponse(
         id=str(job.id),

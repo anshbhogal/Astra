@@ -26,6 +26,13 @@ async def lifespan(app: FastAPI):
     logger.info(f"Starting {settings.PROJECT_NAME} v{settings.VERSION} [{settings.ENVIRONMENT}]")
     for warning_msg in settings.get_startup_security_warnings():
         logger.warning(warning_msg)
+    try:
+        from app.tasks.reaper import reap_stuck_jobs_async
+        reaped = await reap_stuck_jobs_async()
+        if reaped:
+            logger.warning("Startup stuck-job reaper marked %d stale job(s) FAILED.", reaped)
+    except Exception as exc:
+        logger.debug("Startup stuck-job reaper skipped: %s", exc)
     yield
     logger.info(f"Shutting down {settings.PROJECT_NAME}")
 

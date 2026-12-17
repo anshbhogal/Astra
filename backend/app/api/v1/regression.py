@@ -41,14 +41,17 @@ async def analyze_regression_impact(
 ):
     """Triggers AST impact analysis and selective regression partitioning for a commit comparison."""
     if request.async_mode:
-        task = analyze_regression_impact_task.delay(
+        from app.core.celery_dispatch import dispatch_task
+        task = await dispatch_task(
+            analyze_regression_impact_task,
             project_id_str=str(project_id),
             base_commit=request.base_commit,
             target_commit=request.target_commit,
             target_branch=request.target_branch or "main",
             diff_text=request.diff_text,
+            owner_id=current_user.id,
+            project_id=project_id,
         )
-        await record_task_owner(task.id, owner_id=current_user.id, project_id=project_id)
         return {
             "status": "ACCEPTED",
             "message": "Regression analysis task dispatched to Celery background queue.",

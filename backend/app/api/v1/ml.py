@@ -38,8 +38,13 @@ async def trigger_ml_training(
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     if async_mode:
-        task = train_prioritization_model_task.delay(str(project_id))
-        await record_task_owner(task.id, owner_id=current_user.id, project_id=project_id)
+        from app.core.celery_dispatch import dispatch_task
+        task = await dispatch_task(
+            train_prioritization_model_task,
+            str(project_id),
+            owner_id=current_user.id,
+            project_id=project_id,
+        )
         return {
             "status": "ACCEPTED",
             "message": "ML model training task dispatched to Celery background queue.",

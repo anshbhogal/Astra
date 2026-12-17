@@ -100,8 +100,15 @@ async def analyze_run_failures(
     If async_mode=True, dispatches background Celery task and returns 202 Accepted.
     """
     if async_mode:
-        task = analyze_test_run_failures_task.delay(str(project_id), str(run_id), commit_sha)
-        await record_task_owner(task.id, owner_id=current_user.id, project_id=project_id)
+        from app.core.celery_dispatch import dispatch_task
+        task = await dispatch_task(
+            analyze_test_run_failures_task,
+            str(project_id),
+            str(run_id),
+            commit_sha,
+            owner_id=current_user.id,
+            project_id=project_id,
+        )
         if response:
             response.status_code = status.HTTP_202_ACCEPTED
         return {

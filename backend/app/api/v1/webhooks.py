@@ -169,15 +169,19 @@ async def _process_github_webhook_payload(
             "delivery_id": delivery_id,
         }
 
-    try:
-        from app.tasks.cicd_tasks import process_github_webhook_task
-        from app.core.permissions import record_task_owner
+    from app.tasks.cicd_tasks import process_github_webhook_task
+    from app.core.celery_dispatch import dispatch_task
 
-        task = process_github_webhook_task.delay(str(event_record.id))
-        await record_task_owner(task.id, project_id=project.id)
-        task_id = task.id
-    except Exception:
-        task_id = None
+    task = await dispatch_task(
+        process_github_webhook_task,
+        str(event_record.id),
+        db=db,
+        record=event_record,
+        status_field="processing_status",
+        failed_status="FAILED",
+        project_id=project.id,
+    )
+    task_id = task.id
 
     return {
         "status": "ACCEPTED",

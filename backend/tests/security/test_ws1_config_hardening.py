@@ -49,7 +49,9 @@ def test_production_rejects_dev_default_secrets():
         GITHUB_WEBHOOK_SECRET="prod_webhook_secret_with_high_entropy_xyz987",
         SANDBOX_SERVICE_TOKEN="prod_sandbox_token_with_high_entropy_xyz987",
         WEBHOOK_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
+        NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         MODEL_SIGNING_KEY="prod_model_signing_key_with_high_entropy_xyz987",
+        REDIS_URL="redis://:prod_strong_redis_pass_987@redis:6379/0",
         DATABASE_URL="postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db",
     )
     assert prod.ENVIRONMENT == "production"
@@ -194,7 +196,9 @@ async def test_startup_logs_loud_warnings_when_env_unset_or_defaults_used(monkey
         GITHUB_WEBHOOK_SECRET="prod_webhook_secret_with_high_entropy_xyz987",
         SANDBOX_SERVICE_TOKEN="prod_sandbox_token_with_high_entropy_xyz987",
         WEBHOOK_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
+        NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         MODEL_SIGNING_KEY="prod_model_signing_key_with_high_entropy_xyz987",
+        REDIS_URL="redis://:prod_strong_redis_pass_987@redis:6379/0",
         DATABASE_URL="postgresql+asyncpg://astra_user:StrongProdPass99@postgres:5432/astra_db",
     )
     assert clean_prod.get_startup_security_warnings() == []

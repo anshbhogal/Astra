@@ -20,15 +20,15 @@ class SlackNotificationDispatcher(BaseNotificationDispatcher):
         payload: Dict[str, Any],
         config: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        # 1. SSRF Validation
+        # 1. SSRF Validation + DNS Pinning
         env_config = TargetEnvironmentConfig(
             base_url=target_url,
             environment_type=EnvironmentType.EXTERNAL,
         )
         try:
-            SSRFProtector.validate_url(target_url, env_config)
+            orig_host, resolved_ips = SSRFProtector.resolve_and_validate(target_url, env_config)
         except SSRFValidationError as exc:
-            logger.error(f"SSRF validation blocked Slack webhook target '{target_url}': {exc}")
+            logger.error("SSRF validation blocked Slack webhook target '%s': %s", target_url, exc)
             return False
 
         # 2. Build Slack Block Kit Payload
@@ -72,11 +72,23 @@ class SlackNotificationDispatcher(BaseNotificationDispatcher):
             ]
         }
 
-        # 3. Post to Slack Webhook
+        # 3. Post to Slack Webhook using validated pinned IP + Host + SNI
+        candidates = [SSRFProtector.pin_url_to_ip(target_url, ip_addr) for ip_addr in resolved_ips]
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(target_url, json=slack_body)
-                return resp.status_code in [200, 201, 204]
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                for pinned_url, host_header in candidates:
+                    extensions = {"sni_hostname": orig_host} if pinned_url.lower().startswith("https://") else None
+                    try:
+                        resp = await client.post(
+                            pinned_url,
+                            json=slack_body,
+                            headers={"Host": host_header},
+                            extensions=extensions,
+                        )
+                        return resp.status_code in [200, 201, 204]
+                    except httpx.ConnectError:
+                        continue
+                return False
         except Exception as exc:
-            logger.error(f"Failed to dispatch Slack notification: {exc}")
+            logger.error("Failed to dispatch Slack notification: %s", exc)
             return False

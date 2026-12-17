@@ -56,7 +56,10 @@ scratch/*
 # Container Mountpoint Overlays in backend
 backend/benchmark_apps/
 backend/docker-compose.yml
+backend/docker-compose.prod.yml
 backend/engine/
 backend/ml/
 backend/scratch/
 backend/workspaces/
+ml/models/*.joblib
+ml/models/*.hmac

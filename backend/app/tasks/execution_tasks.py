@@ -47,6 +47,14 @@ async def execute_test_run_pipeline(
 
             if not run:
                 return
+            if run.status in (
+                TestRunStatus.COMPLETED,
+                TestRunStatus.FAILED,
+                TestRunStatus.TIMED_OUT,
+                TestRunStatus.CANCELLED,
+                TestRunStatus.ENVIRONMENT_ERROR,
+            ):
+                return
 
             try:
                 # Stage 1: STARTING

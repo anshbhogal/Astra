@@ -18,8 +18,12 @@ async def dispatch_sample_task(
     current_user: User = require_roles([UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER])
 ):
     """Dispatch a sample background task to Celery."""
-    task = health_check_task.delay(payload or {"triggered_by": current_user.email})
-    await record_task_owner(task.id, owner_id=current_user.id)
+    from app.core.celery_dispatch import dispatch_task
+    task = await dispatch_task(
+        health_check_task,
+        payload or {"triggered_by": current_user.email},
+        owner_id=current_user.id,
+    )
     return {
         "task_id": task.id,
         "status": "QUEUED",

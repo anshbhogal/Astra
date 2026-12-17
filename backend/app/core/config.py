@@ -3,7 +3,7 @@ import hashlib
 import json
 from typing import List, Optional, Union
 from urllib.parse import urlparse
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -31,17 +31,31 @@ _DEV_DEFAULT_SECRETS = {
 _DEV_FALLBACK_FERNET_KEY = base64.urlsafe_b64encode(
     hashlib.sha256(b"astra-dev-webhook-fernet-key-2026").digest()
 ).decode("ascii")
+_DEV_FALLBACK_NOTIFICATION_FERNET_KEY = base64.urlsafe_b64encode(
+    hashlib.sha256(b"astra-dev-notification-fernet-key-2026").digest()
+).decode("ascii")
 _DEV_FALLBACK_MODEL_SIGNING_KEY = "astra-dev-model-signing-key-not-for-production-2026"
+_DEV_DEFAULT_REDIS_PASSWORDS = {"astra_dev_redis_password"}
+
+
+def _parse_fernet_keys(val: Optional[str]) -> List[bytes]:
+    if not val or not val.strip():
+        return []
+    keys: List[bytes] = []
+    for raw in val.split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        try:
+            Fernet(part.encode("ascii"))
+            keys.append(part.encode("ascii"))
+        except Exception:
+            return []
+    return keys
 
 
 def _is_valid_fernet_key(val: Optional[str]) -> bool:
-    if not val or not val.strip():
-        return False
-    try:
-        Fernet(val.strip().encode("ascii"))
-        return True
-    except Exception:
-        return False
+    return bool(_parse_fernet_keys(val))
 
 
 def _is_unsafe_secret(val: Optional[str], defaults: set[str]) -> bool:
@@ -108,7 +122,11 @@ class Settings(BaseSettings):
 
     WEBHOOK_ENCRYPTION_KEY: Optional[str] = Field(
         default=None,
-        description="Fernet key used to encrypt per-project webhook secrets (required outside dev/test).",
+        description="Comma-separated Fernet keys (MultiFernet) for per-project webhook secrets (required outside dev/test).",
+    )
+    NOTIFICATION_ENCRYPTION_KEY: Optional[str] = Field(
+        default=None,
+        description="Comma-separated Fernet keys (MultiFernet) for notification channel targets (required outside dev/test).",
     )
     MODEL_SIGNING_KEY: Optional[str] = Field(
         default=None,
@@ -131,15 +149,38 @@ class Settings(BaseSettings):
             return bool(self.ALLOW_GLOBAL_WEBHOOK_SECRET)
         return (self.ENVIRONMENT or "development").strip().lower() in {"development", "dev", "test", "local"}
 
-    def get_effective_webhook_encryption_key(self) -> bytes:
-        if _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY) and self.WEBHOOK_ENCRYPTION_KEY != _DEV_FALLBACK_FERNET_KEY:
-            return self.WEBHOOK_ENCRYPTION_KEY.strip().encode("ascii")
+    def get_effective_webhook_fernet(self) -> MultiFernet:
+        keys = _parse_fernet_keys(self.WEBHOOK_ENCRYPTION_KEY)
+        if keys and keys[0].decode("ascii") != _DEV_FALLBACK_FERNET_KEY:
+            return MultiFernet([Fernet(k) for k in keys])
         env = (self.ENVIRONMENT or "development").strip().lower()
         if env in {"development", "dev", "test", "local"}:
-            if _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY):
-                return self.WEBHOOK_ENCRYPTION_KEY.strip().encode("ascii")
+            if keys:
+                return MultiFernet([Fernet(k) for k in keys])
+            return MultiFernet([Fernet(_DEV_FALLBACK_FERNET_KEY.encode("ascii"))])
+        raise ValueError("WEBHOOK_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
+
+    def get_effective_webhook_encryption_key(self) -> bytes:
+        keys = _parse_fernet_keys(self.WEBHOOK_ENCRYPTION_KEY)
+        if keys and keys[0].decode("ascii") != _DEV_FALLBACK_FERNET_KEY:
+            return keys[0]
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            if keys:
+                return keys[0]
             return _DEV_FALLBACK_FERNET_KEY.encode("ascii")
         raise ValueError("WEBHOOK_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
+
+    def get_effective_notification_fernet(self) -> MultiFernet:
+        keys = _parse_fernet_keys(self.NOTIFICATION_ENCRYPTION_KEY)
+        if keys and keys[0].decode("ascii") != _DEV_FALLBACK_NOTIFICATION_FERNET_KEY:
+            return MultiFernet([Fernet(k) for k in keys])
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            if keys:
+                return MultiFernet([Fernet(k) for k in keys])
+            return MultiFernet([Fernet(_DEV_FALLBACK_NOTIFICATION_FERNET_KEY.encode("ascii"))])
+        raise ValueError("NOTIFICATION_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
 
     def get_effective_model_signing_key(self) -> bytes:
         if self.MODEL_SIGNING_KEY and not _is_unsafe_secret(
@@ -161,16 +202,21 @@ class Settings(BaseSettings):
             flagged.append("GITHUB_WEBHOOK_SECRET")
         if _is_unsafe_secret(self.SANDBOX_SERVICE_TOKEN, _DEV_DEFAULT_SECRETS["SANDBOX_SERVICE_TOKEN"]):
             flagged.append("SANDBOX_SERVICE_TOKEN")
-        if (
-            not self.WEBHOOK_ENCRYPTION_KEY
-            or self.WEBHOOK_ENCRYPTION_KEY.strip() == _DEV_FALLBACK_FERNET_KEY
-            or not _is_valid_fernet_key(self.WEBHOOK_ENCRYPTION_KEY)
-        ):
+        wh_keys = _parse_fernet_keys(self.WEBHOOK_ENCRYPTION_KEY)
+        if not wh_keys or wh_keys[0].decode("ascii") == _DEV_FALLBACK_FERNET_KEY:
             flagged.append("WEBHOOK_ENCRYPTION_KEY")
         if not self.MODEL_SIGNING_KEY or _is_unsafe_secret(
             self.MODEL_SIGNING_KEY, _DEV_DEFAULT_SECRETS["MODEL_SIGNING_KEY"]
         ):
             flagged.append("MODEL_SIGNING_KEY")
+        notif_keys = _parse_fernet_keys(self.NOTIFICATION_ENCRYPTION_KEY)
+        if not notif_keys or notif_keys[0].decode("ascii") == _DEV_FALLBACK_NOTIFICATION_FERNET_KEY:
+            flagged.append("NOTIFICATION_ENCRYPTION_KEY")
+        parsed_redis = urlparse(self.REDIS_URL or "")
+        if not parsed_redis.password or _is_unsafe_secret(
+            parsed_redis.password, _DEV_DEFAULT_REDIS_PASSWORDS
+        ):
+            flagged.append("REDIS_URL password")
         parsed_db = urlparse(self.DATABASE_URL or "")
         if parsed_db.password is not None and _is_unsafe_secret(
             parsed_db.password, _DEV_DEFAULT_SECRETS["DATABASE_URL_PASSWORD"]

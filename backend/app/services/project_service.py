@@ -8,7 +8,11 @@ from sqlalchemy.orm import selectinload
 
 from app.models.domain import Project, User, UserRole, AuditLog, ProjectMember
 from app.models.canonical import Workspace
-from app.core.webhook_crypto import encrypt_webhook_secret, generate_webhook_secret
+from app.core.webhook_crypto import (
+    encrypt_repo_access_token,
+    encrypt_webhook_secret,
+    generate_webhook_secret,
+)
 from app.schemas.project import ProjectCreate, ProjectUpdate
 from sqlalchemy import delete
 
@@ -83,6 +87,57 @@ async def rotate_project_webhook_secret(
     await db.commit()
     await db.refresh(project)
     return project, new_secret, rotated_at
+
+
+async def set_project_repo_token(
+    db: AsyncSession, project: Project, raw_token: str, current_user: User
+) -> Project:
+    """Encrypt and store a project's private repository access token (Admin or owner only)."""
+    if current_user.role != UserRole.ADMIN and project.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the project owner or an administrator can configure repository credentials.",
+        )
+    cleaned = (raw_token or "").strip()
+    if not cleaned or any(c in cleaned for c in ("\r", "\n", "\x00")):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid repository token format.")
+    project.repo_access_token_encrypted = encrypt_repo_access_token(cleaned)
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            action="PROJECT_REPO_TOKEN_UPDATED",
+            resource_type="PROJECT",
+            resource_id=str(project.id),
+            details={"repo_token_configured": True},
+        )
+    )
+    await db.commit()
+    await db.refresh(project)
+    return project
+
+
+async def clear_project_repo_token(
+    db: AsyncSession, project: Project, current_user: User
+) -> Project:
+    """Clear a project's stored private repository access token (Admin or owner only)."""
+    if current_user.role != UserRole.ADMIN and project.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the project owner or an administrator can remove repository credentials.",
+        )
+    project.repo_access_token_encrypted = None
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            action="PROJECT_REPO_TOKEN_CLEARED",
+            resource_type="PROJECT",
+            resource_id=str(project.id),
+            details={"repo_token_configured": False},
+        )
+    )
+    await db.commit()
+    await db.refresh(project)
+    return project
 
 
 async def get_accessible_projects(

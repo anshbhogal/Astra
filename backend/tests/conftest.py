@@ -72,11 +72,18 @@ def reset_rate_limiter():
     try:
         from app.core.rate_limit import limiter
         from app.core.webhook_crypto import _FAILED_SIG_BUCKETS
+        import app.core.security as _security_mod
         limiter.reset()
         _FAILED_SIG_BUCKETS.clear()
+        _security_mod._redis_client = None
+        _security_mod._redis_client_loop_id = None
+        _security_mod._redis_circuit_open_until = 0.0
         yield
         limiter.reset()
         _FAILED_SIG_BUCKETS.clear()
+        _security_mod._redis_client = None
+        _security_mod._redis_client_loop_id = None
+        _security_mod._redis_circuit_open_until = 0.0
     except Exception:
         yield
 

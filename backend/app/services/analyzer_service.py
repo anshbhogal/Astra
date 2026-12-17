@@ -59,19 +59,18 @@ async def trigger_project_analysis(
     await db.commit()
     await db.refresh(analysis)
 
-    # Dispatch Celery background task with asyncio fallback
-    try:
-        from app.tasks.analyzer_tasks import run_project_analysis_task
-        from app.core.permissions import record_task_owner
-        task = run_project_analysis_task.delay(str(analysis.id))
-        await record_task_owner(task.id, owner_id=current_user.id, project_id=project.id)
-    except Exception as e:
-        import asyncio
-        import logging
-        logger = logging.getLogger("astra")
-        logger.warning(f"Celery dispatch failed ({e}), executing via direct background task.")
-        from app.tasks.analyzer_tasks import execute_analysis_pipeline
-        asyncio.create_task(execute_analysis_pipeline(str(analysis.id)))
+    # Dispatch Celery background task via shared dispatch_task() (503 on broker failure)
+    from app.tasks.analyzer_tasks import run_project_analysis_task
+    from app.core.celery_dispatch import dispatch_task
+    await dispatch_task(
+        run_project_analysis_task,
+        str(analysis.id),
+        db=db,
+        record=analysis,
+        failed_status=AnalysisStatus.FAILED,
+        owner_id=current_user.id,
+        project_id=project.id,
+    )
 
     return analysis
 
@@ -183,9 +182,18 @@ async def get_analysis_functions(
         # Clone repo to scratch if needed
         scratch_dir = f"/app/scratch/{project.id}"
         from engine.analyzer.repo_cloner import GitRepoCloner
+        from app.core.webhook_crypto import decrypt_repo_access_token
         cloner = GitRepoCloner()
         try:
-            cloner.clone(project.repository_url, scratch_dir, branch=project.default_branch)
+            repo_token = decrypt_repo_access_token(project.repo_access_token_encrypted)
+            clone_kwargs: Dict[str, Any] = {"branch": project.default_branch}
+            if repo_token:
+                clone_kwargs["access_token"] = repo_token
+            cloner.clone(
+                project.repository_url,
+                scratch_dir,
+                **clone_kwargs,
+            )
             repo_dir = scratch_dir
         except Exception:
             return []
@@ -263,8 +271,17 @@ async def run_project_unit_tests(
     if not repo_dir:
         scratch_dir = str(SCRATCH_BASE_DIR / str(project.id))
         from engine.analyzer.repo_cloner import GitRepoCloner
+        from app.core.webhook_crypto import decrypt_repo_access_token
         cloner = GitRepoCloner()
-        cloner.clone(project.repository_url, scratch_dir, branch=project.default_branch)
+        repo_token = decrypt_repo_access_token(project.repo_access_token_encrypted)
+        clone_kwargs: Dict[str, Any] = {"branch": project.default_branch}
+        if repo_token:
+            clone_kwargs["access_token"] = repo_token
+        cloner.clone(
+            project.repository_url,
+            scratch_dir,
+            **clone_kwargs,
+        )
         repo_dir = scratch_dir
 
     from engine.analyzer.function_extractor import FunctionExtractor

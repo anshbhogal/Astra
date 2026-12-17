@@ -29,8 +29,8 @@ _SENSITIVE_QUERY_KEYS = frozenset({
 })
 
 
-def redact_url(text: str) -> str:
-    """Redact credentials (userinfo and secret query parameters) from URLs embedded in strings."""
+def redact_url(text: str, extra_secrets: Optional[list[str]] = None) -> str:
+    """Redact credentials (userinfo, secret query parameters, and explicit secrets) from strings."""
     if not text:
         return text
 
@@ -63,6 +63,10 @@ def redact_url(text: str) -> str:
     cleaned = re.sub(r"https?://[^\s'\"<>]+|ssh://[^\s'\"<>]+|git://[^\s'\"<>]+", _clean_url_match, str(text))
     # Fallback userinfo scrub in case URL parser saw malformed input
     cleaned = re.sub(r"(?i)([a-z][a-z0-9+\-.]*://)[^\s/@'\"<>]+:[^\s/@'\"<>]+@", r"\1[REDACTED]@", cleaned)
+    if extra_secrets:
+        for sec in extra_secrets:
+            if sec:
+                cleaned = cleaned.replace(sec, "[REDACTED]")
     return cleaned
 
 
@@ -238,14 +242,16 @@ class GitRepoCloner:
         repository_url: str,
         destination_dir: Path,
         branch: Optional[str] = None,
+        access_token: Optional[str] = None,
     ) -> CloneResult:
         """Clone validated Git repository into isolated destination sandbox with timeout and size watchdog."""
+        secret_list = [access_token] if access_token else None
         try:
             validated_url = validate_repository_url(
                 repository_url, allow_local_test_repo=self.allow_local_test_repo
             )
         except ValueError as exc:
-            raise RuntimeError(redact_url(str(exc))) from exc
+            raise RuntimeError(redact_url(str(exc), secret_list)) from exc
 
         if validated_url.lower().startswith("https://"):
             validated_url = normalize_clone_url(validated_url)
@@ -259,7 +265,7 @@ class GitRepoCloner:
                     TargetEnvironmentConfig(base_url=validated_url, environment_type=EnvironmentType.EXTERNAL),
                 )
             except SSRFValidationError as exc:
-                raise RuntimeError(f"Repository URL blocked by SSRF policy: {redact_url(str(exc))}") from exc
+                raise RuntimeError(f"Repository URL blocked by SSRF policy: {redact_url(str(exc), secret_list)}") from exc
 
         destination_path = Path(destination_dir).resolve()
         if destination_path.exists():
@@ -273,6 +279,14 @@ class GitRepoCloner:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
         }
+        if access_token:
+            parsed_url = urlparse(validated_url)
+            host_lower = (parsed_url.hostname or "").lower().rstrip(".")
+            if parsed_url.scheme.lower() != "https" or host_lower not in _get_allowed_repo_hosts():
+                raise RuntimeError("Repository access token is only permitted for HTTPS allowlisted hosts.")
+            clone_env["GIT_CONFIG_COUNT"] = "1"
+            clone_env["GIT_CONFIG_KEY_0"] = f"http.https://{host_lower}/.extraheader"
+            clone_env["GIT_CONFIG_VALUE_0"] = f"Authorization: Bearer {access_token}"
         if not self.allow_local_test_repo:
             clone_env["GIT_ALLOW_PROTOCOL"] = "https"
         if "GIT_SSL_CAINFO" in os.environ:
@@ -319,7 +333,7 @@ class GitRepoCloner:
                         proc.wait(timeout=5)
                         shutil.rmtree(destination_path, ignore_errors=True)
                         raise RuntimeError(
-                            f"Git clone timed out after {self.timeout_seconds}s for '{redact_url(validated_url)}'."
+                            f"Git clone timed out after {self.timeout_seconds}s for '{redact_url(validated_url, secret_list)}'."
                         )
                     if (now - last_size_check) >= 1.0:
                         last_size_check = now
@@ -345,9 +359,9 @@ class GitRepoCloner:
 
         if proc.returncode != 0:
             shutil.rmtree(destination_path, ignore_errors=True)
-            err_clean = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
+            err_clean = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip(), secret_list)
             raise RuntimeError(
-                f"Git clone failed for '{redact_url(validated_url)}': {err_clean}"
+                f"Git clone failed for '{redact_url(validated_url, secret_list)}': {err_clean}"
             )
 
         total_size_bytes = self._dir_size_bytes(destination_path)

@@ -41,6 +41,13 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
 
             if not analysis:
                 return
+            if analysis.status in (
+                AnalysisStatus.COMPLETED,
+                AnalysisStatus.COMPLETED_WITH_WARNINGS,
+                AnalysisStatus.FAILED,
+                AnalysisStatus.CANCELLED,
+            ):
+                return
 
             try:
                 # Stage 1: CLONING
@@ -50,8 +57,24 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
                 analysis.started_at = utc_now()
                 await db.commit()
 
+                from app.core.webhook_crypto import decrypt_repo_access_token
+                from app.models.domain import Project
+
+                proj_row = (
+                    await db.execute(select(Project).where(Project.id == analysis.project_id))
+                ).scalar_one_or_none()
+                repo_token = decrypt_repo_access_token(
+                    proj_row.repo_access_token_encrypted if proj_row else None
+                )
                 cloner = GitRepoCloner()
-                clone_res = cloner.clone(repository_url=analysis.repository_url, destination_dir=repo_dir, branch=analysis.branch)
+                clone_kwargs: Dict[str, Any] = {
+                    "repository_url": analysis.repository_url,
+                    "destination_dir": repo_dir,
+                    "branch": analysis.branch,
+                }
+                if repo_token:
+                    clone_kwargs["access_token"] = repo_token
+                clone_res = cloner.clone(**clone_kwargs)
                 analysis.commit_sha = clone_res.commit_sha
                 analysis.branch = clone_res.branch
 
