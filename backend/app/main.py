@@ -10,7 +10,7 @@ from sqlalchemy import text
 import redis.asyncio as aioredis
 
 from app.core.config import settings
-from app.db.session import engine
+import app.db.session as _db_session
 from app.api.v1 import auth, admin, projects, tasks, analyzer, execution, generator, intelligence, failure_analysis, ml, regression, webhooks, cicd, analytics, benchmarks, repair, code_editor
 
 # Configure logging
@@ -104,14 +104,14 @@ def create_app(environment: Optional[str] = None) -> FastAPI:
         redis_status = False
 
         try:
-            async with engine.connect() as conn:
+            async with _db_session.engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
                 db_status = True
         except Exception as exc:
             logger.error(f"Readiness check failed for PostgreSQL: {exc}")
 
         try:
-            r = aioredis.from_url(settings.REDIS_URL)
+            r = aioredis.from_url(settings.REDIS_URL, socket_timeout=1.0, socket_connect_timeout=1.0)
             await r.ping()
             await r.aclose()
             redis_status = True
@@ -119,14 +119,17 @@ def create_app(environment: Optional[str] = None) -> FastAPI:
             logger.error(f"Readiness check failed for Redis: {exc}")
 
         is_ready = db_status and redis_status
-        return {
-            "status": "ready" if is_ready else "not_ready",
-            "dependencies": {
-                "database": "online" if db_status else "offline",
-                "redis": "online" if redis_status else "offline",
+        return JSONResponse(
+            status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "ready" if is_ready else "not_ready",
+                "dependencies": {
+                    "database": "online" if db_status else "offline",
+                    "redis": "online" if redis_status else "offline",
+                },
+                "timestamp": datetime.now(timezone.utc).isoformat(),
             },
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
+        )
 
     # Register V1 API Routers
     application.include_router(auth.router, prefix=settings.API_V1_STR)
