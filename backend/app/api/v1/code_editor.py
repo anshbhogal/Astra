@@ -547,15 +547,36 @@ async def run_developer_tests(
     from engine.analyzer.function_extractor import FunctionExtractor
     from engine.execution.unit_test_executor import UnitTestExecutor
     from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+    from app.models.domain import TestSuite
+    import hashlib
     import time
 
     start_time = time.time()
+    existing_suite = (
+        await db.execute(
+            select(TestSuite).where(
+                TestSuite.project_id == project.id,
+                TestSuite.name == "Multi-Layer Unit Test Suite",
+            )
+        )
+    ).scalar_one_or_none()
+    gen_path = ws_dir / "tests" / "generated" / "astra" / "test_unit_astra.py"
+    reuse_existing = False
+    if gen_path.is_file():
+        stored_sha = existing_suite.generated_test_sha256 if existing_suite else None
+        actual_sha = hashlib.sha256(gen_path.read_bytes()).hexdigest()
+        if not stored_sha or actual_sha != stored_sha:
+            reuse_existing = True
 
     def _sync_extract_and_execute():
         extracted = FunctionExtractor.extract_from_directory(str(ws_dir))
         if not extracted:
             return None, []
-        res = UnitTestExecutor.execute_for_repo(str(ws_dir), extracted)
+        res = UnitTestExecutor.execute_for_repo(
+            str(ws_dir),
+            extracted,
+            reuse_existing_test_file=reuse_existing,
+        )
         return res, extracted
 
     try:

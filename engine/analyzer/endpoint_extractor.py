@@ -61,9 +61,9 @@ class EndpointExtractor:
     @staticmethod
     def _build_router_resolution(
         source_files: Optional[List[Any]],
-    ) -> Tuple[Dict[str, Set[str]], Dict[Tuple[str, str], Tuple[str, bool]]]:
+    ) -> Tuple[Dict[str, Set[str]], Dict[Tuple[str, str], List[Tuple[str, bool]]]]:
         trusted_map: Dict[str, Set[str]] = {}
-        prefix_map: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+        prefix_map: Dict[Tuple[str, str], List[Tuple[str, bool]]] = {}
         if not source_files:
             return trusted_map, prefix_map
 
@@ -287,42 +287,48 @@ class EndpointExtractor:
                         ((rel_norm, parent_var), "", True)
                     )
 
-        resolved_cache: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+        resolved_cache: Dict[Tuple[str, str], List[Tuple[str, bool]]] = {}
 
-        def _resolve_node(node: Tuple[str, str], visiting: Optional[Set[Tuple[str, str]]] = None) -> Tuple[str, bool]:
+        def _resolve_node(
+            node: Tuple[str, str],
+            visiting: Optional[Set[Tuple[str, str]]] = None,
+        ) -> List[Tuple[str, bool]]:
             if node in resolved_cache:
                 return resolved_cache[node]
             seen = set(visiting or ())
             if node in seen:
-                return "", True
+                return [("", True)]
             seen.add(node)
 
             own = own_prefix.get(node, "")
             is_unres = node in unresolved_nodes
             parents = mount_parents.get(node)
+            results: List[Tuple[str, bool]] = []
             if parents:
-                parent_node, m_prefix, m_unres = parents[0]
-                p_prefix, p_unres = _resolve_node(parent_node, seen)
-                composed = EndpointExtractor._join_route_paths(
-                    EndpointExtractor._join_route_paths(p_prefix, m_prefix), own
-                )
-                if composed == "/" and not (p_prefix or m_prefix or own):
-                    composed = ""
-                res = (composed, is_unres or m_unres or p_unres)
+                for parent_node, m_prefix, m_unres in parents:
+                    for p_prefix, p_unres in _resolve_node(parent_node, seen):
+                        composed = EndpointExtractor._join_route_paths(
+                            EndpointExtractor._join_route_paths(p_prefix, m_prefix), own
+                        )
+                        if composed == "/" and not (p_prefix or m_prefix or own):
+                            composed = ""
+                        pair = (composed, is_unres or m_unres or p_unres)
+                        if pair not in results:
+                            results.append(pair)
             else:
-                res = (own, is_unres)
+                results.append((own, is_unres))
 
-            resolved_cache[node] = res
-            return res
+            resolved_cache[node] = results
+            return results
 
         all_nodes: Set[Tuple[str, str]] = (
             set(own_prefix.keys()) | set(mount_parents.keys()) | set(unresolved_nodes)
         )
         for node in all_nodes:
             canon_file, var_name = node
-            composed_prefix, is_unres = _resolve_node(node)
+            composed_list = _resolve_node(node)
             for alias_key in canon_aliases.get(canon_file, []):
-                prefix_map[(alias_key, var_name)] = (composed_prefix, is_unres)
+                prefix_map[(alias_key, var_name)] = list(composed_list)
 
         return trusted_map, prefix_map
 
@@ -336,7 +342,7 @@ class EndpointExtractor:
         functions: List[FunctionInfo],
         framework: str = "PYTHON_FASTAPI",
         trusted_routers_by_file: Optional[Dict[str, Set[str]]] = None,
-        router_prefix_map: Optional[Dict[Tuple[str, str], Tuple[str, bool]]] = None,
+        router_prefix_map: Optional[Dict[Tuple[str, str], List[Tuple[str, bool]]]] = None,
     ) -> List[APIEndpoint]:
         discovered_endpoints: List[APIEndpoint] = []
 
@@ -463,7 +469,7 @@ class EndpointExtractor:
         trusted_routers: Optional[Set[str]] = None,
         controller_prefix: Optional[str] = None,
         file_key: str = "",
-        router_prefix_map: Optional[Dict[Tuple[str, str], Tuple[str, bool]]] = None,
+        router_prefix_map: Optional[Dict[Tuple[str, str], List[Tuple[str, bool]]]] = None,
     ) -> List[APIEndpoint]:
         endpoints: List[APIEndpoint] = []
         allowed_routers = trusted_routers if trusted_routers is not None else set(DEFAULT_TRUSTED_ROUTERS)
@@ -500,10 +506,11 @@ class EndpointExtractor:
 
             http_method = verb_match.group(2).upper()
             raw_route_path = verb_match.group(3) or "/"
-            mount_prefix, prefix_unresolved = ("", False)
+            mount_entries: List[Tuple[str, bool]] = [("", False)]
             if router_prefix_map and file_key:
-                mount_prefix, prefix_unresolved = router_prefix_map.get((file_key, router_var), ("", False))
-            route_path = self._join_route_paths(mount_prefix, raw_route_path)
+                raw_map_val = router_prefix_map.get((file_key, router_var))
+                if raw_map_val:
+                    mount_entries = raw_map_val if isinstance(raw_map_val, list) else [raw_map_val]
 
             is_node_file = func.file_path.lower().endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"))
             if framework.startswith("NODE_") or is_node_file:
@@ -513,24 +520,26 @@ class EndpointExtractor:
             else:
                 target_fw = "PYTHON_FASTAPI"
 
-            params = self._normalize_parameters(func.parameters, route_path, target_framework=target_fw)
-            conf = 0.6 if prefix_unresolved else (0.98 if target_fw == "PYTHON_FASTAPI" else 0.95)
-            meta = {"prefix_unresolved": True} if prefix_unresolved else {}
-            endpoints.append(
-                APIEndpoint(
-                    method=http_method,
-                    path=route_path,
-                    function_name=func.name,
-                    qualified_function_name=func.qualified_name,
-                    parameters=params,
-                    response_model=func.return_type,
-                    file_path=func.file_path,
-                    line_number=func.line_number,
-                    framework=target_fw,
-                    confidence=conf,
-                    metadata=meta,
+            for mount_prefix, prefix_unresolved in mount_entries:
+                route_path = self._join_route_paths(mount_prefix, raw_route_path)
+                params = self._normalize_parameters(func.parameters, route_path, target_framework=target_fw)
+                conf = 0.6 if prefix_unresolved else (0.98 if target_fw == "PYTHON_FASTAPI" else 0.95)
+                meta = {"prefix_unresolved": True} if prefix_unresolved else {}
+                endpoints.append(
+                    APIEndpoint(
+                        method=http_method,
+                        path=route_path,
+                        function_name=func.name,
+                        qualified_function_name=func.qualified_name,
+                        parameters=params,
+                        response_model=func.return_type,
+                        file_path=func.file_path,
+                        line_number=func.line_number,
+                        framework=target_fw,
+                        confidence=conf,
+                        metadata=meta,
+                    )
                 )
-            )
             return endpoints
 
         # 3. Flask .route("/path", methods=["GET", "POST"])
@@ -541,28 +550,31 @@ class EndpointExtractor:
                 return endpoints
 
             raw_route_path = flask_match.group(2) or "/"
-            mount_prefix, prefix_unresolved = ("", False)
+            mount_entries = [("", False)]
             if router_prefix_map and file_key:
-                mount_prefix, prefix_unresolved = router_prefix_map.get((file_key, router_var), ("", False))
-            route_path = self._join_route_paths(mount_prefix, raw_route_path)
+                raw_map_val = router_prefix_map.get((file_key, router_var))
+                if raw_map_val:
+                    mount_entries = raw_map_val if isinstance(raw_map_val, list) else [raw_map_val]
 
             methods_raw = flask_match.group(3)
             methods = ["GET"]
             if methods_raw:
                 methods = [m.strip(" \"'") for m in methods_raw.split(",") if m.strip(" \"'")]
 
-            params = self._normalize_parameters(func.parameters, route_path, target_framework="PYTHON_FLASK")
-            conf = 0.6 if prefix_unresolved else 0.95
-            meta = {"prefix_unresolved": True} if prefix_unresolved else {}
-            for method in methods:
-                endpoints.append(
-                    APIEndpoint(
-                        method=method.upper(),
-                        path=route_path,
-                        function_name=func.name,
-                        qualified_function_name=func.qualified_name,
-                        parameters=params,
-                        response_model=func.return_type,
+            for mount_prefix, prefix_unresolved in mount_entries:
+                route_path = self._join_route_paths(mount_prefix, raw_route_path)
+                params = self._normalize_parameters(func.parameters, route_path, target_framework="PYTHON_FLASK")
+                conf = 0.6 if prefix_unresolved else 0.95
+                meta = {"prefix_unresolved": True} if prefix_unresolved else {}
+                for method in methods:
+                    endpoints.append(
+                        APIEndpoint(
+                            method=method.upper(),
+                            path=route_path,
+                            function_name=func.name,
+                            qualified_function_name=func.qualified_name,
+                            parameters=params,
+                            response_model=func.return_type,
                         file_path=func.file_path,
                         line_number=func.line_number,
                         framework="PYTHON_FLASK",

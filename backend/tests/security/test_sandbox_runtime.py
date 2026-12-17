@@ -249,7 +249,7 @@ def test_runtime_mock_container_port_bind_and_network():
     """WS3b Decision (c): Mock server starts on SANDBOX_MOCK_NETWORK, bound to 127.0.0.1 and reachable via host.docker.internal."""
     _require_live_runner()
     proj_id = f"rt_mock_{uuid.uuid4().hex[:8]}"
-    port = 9000 + (uuid.uuid4().int % 800)
+    port = 20000 + (uuid.uuid4().int % 9000)
     r = httpx.post(
         f"{RUNNER_URL}/server/start",
         json={

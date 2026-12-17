@@ -119,6 +119,7 @@ class UnitTestRunResponse(BaseModel):
     duration_ms: float
     pass_rate: float = 0.0
     line_coverage_percent: Optional[float] = None
+    generation_scope: str = "contract_smoke"
     skipped_generation_count: int = 0
     skipped_generation_reasons: List[Dict[str, str]] = Field(default_factory=list)
     test_outcomes: List[Dict[str, Any]] = Field(default_factory=list)

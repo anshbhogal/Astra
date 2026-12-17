@@ -46,6 +46,7 @@ class UnitTestExecutionResult:
     exit_code: int
     skipped_generation_count: int = 0
     skipped_generation_reasons: List[Dict[str, str]] = field(default_factory=list)
+    generation_scope: str = "contract_smoke"
 
     @property
     def test_results(self) -> List[TestCaseResult]:
@@ -70,7 +71,8 @@ class UnitTestExecutor:
         cls,
         repo_root: str,
         contracts: List[FunctionContract],
-        output_dir: Optional[str] = None
+        output_dir: Optional[str] = None,
+        reuse_existing_test_file: bool = False,
     ) -> UnitTestExecutionResult:
         root_path = Path(repo_root).resolve()
         tests_dir = Path(output_dir or (root_path / "tests" / "generated" / "astra")).resolve()
@@ -80,15 +82,21 @@ class UnitTestExecutor:
         conftest_path = tests_dir / "conftest.py"
         conftest_path.write_text(MockSynthesizer.generate_conftest_content(), encoding="utf-8")
 
-        # 2. Write synthesized unit tests (using /workspace inside sandbox container)
-        synth_report = UnitTestSynthesizer.synthesize_suite_with_report(
-            contracts=contracts,
-            module_name=root_path.name,
-            repo_root="/workspace" if (Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).is_dir() and root_path.is_relative_to(Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).resolve())) else str(root_path),
-        )
-        suite_code = synth_report.code
+        # 2. Write synthesized unit tests unless caller preserved an edited test file
         test_file = tests_dir / "test_unit_astra.py"
-        test_file.write_text(suite_code, encoding="utf-8")
+        if reuse_existing_test_file and test_file.is_file():
+            synth_skipped_count = 0
+            synth_skipped_reasons: List[Dict[str, str]] = []
+        else:
+            synth_report = UnitTestSynthesizer.synthesize_suite_with_report(
+                contracts=contracts,
+                module_name=root_path.name,
+                repo_root="/workspace" if (Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).is_dir() and root_path.is_relative_to(Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch")).resolve())) else str(root_path),
+            )
+            suite_code = synth_report.code
+            test_file.write_text(suite_code, encoding="utf-8")
+            synth_skipped_count = synth_report.skipped_count
+            synth_skipped_reasons = synth_report.skipped_reasons
 
         report_json_path = tests_dir / ".report.json"
         if report_json_path.exists():
@@ -282,6 +290,7 @@ class UnitTestExecutor:
             test_outcomes=outcomes,
             raw_stdout=raw_stdout,
             exit_code=exit_code,
-            skipped_generation_count=synth_report.skipped_count,
-            skipped_generation_reasons=synth_report.skipped_reasons,
+            skipped_generation_count=synth_skipped_count,
+            skipped_generation_reasons=synth_skipped_reasons,
+            generation_scope="contract_smoke",
         )

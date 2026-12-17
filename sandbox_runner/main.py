@@ -284,6 +284,11 @@ class MockEndpointSpec(BaseModel):
         return value
 
 
+_MOCK_PORT_MIN = int(os.environ.get("SANDBOX_MOCK_PORT_MIN", "20000"))
+_MOCK_PORT_MAX = int(os.environ.get("SANDBOX_MOCK_PORT_MAX", "29999"))
+_COMPOSE_PUBLISHED_PORTS = frozenset({5432, 5433, 6379, 8000, 8001, 3000, 2375})
+
+
 # Mock Server Lifecycle Models
 class MockServerStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -297,6 +302,15 @@ class MockServerStartRequest(BaseModel):
     memory_limit_mb: int = Field(512, ge=64, le=1024)
     pids_limit: int = Field(64, ge=16, le=128)
     cpu_quota: float = Field(1.0, ge=0.1, le=2.0)
+
+    @field_validator("port")
+    @classmethod
+    def _validate_port_range(cls, value: int) -> int:
+        if value in _COMPOSE_PUBLISHED_PORTS:
+            raise ValueError(f"Port {value} is reserved for docker-compose services")
+        if value < _MOCK_PORT_MIN or value > _MOCK_PORT_MAX:
+            raise ValueError(f"Mock-server port {value} must be within {_MOCK_PORT_MIN}-{_MOCK_PORT_MAX}")
+        return value
 
     @field_validator("project_id")
     @classmethod

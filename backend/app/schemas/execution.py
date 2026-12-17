@@ -1,3 +1,4 @@
+import os
 import uuid
 from datetime import datetime
 from enum import Enum
@@ -133,9 +134,26 @@ class SandboxServerMode(str, Enum):
     ENDPOINT_SANDBOX = "ENDPOINT_SANDBOX"
 
 
+_MOCK_PORT_MIN = int(os.environ.get("SANDBOX_MOCK_PORT_MIN", "20000"))
+_MOCK_PORT_MAX = int(os.environ.get("SANDBOX_MOCK_PORT_MAX", "29999"))
+_COMPOSE_PUBLISHED_PORTS = frozenset({5432, 5433, 6379, 8000, 8001, 3000, 2375})
+
+
 class SandboxStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    port: Optional[int] = Field(None, ge=1024, le=65535, description="Port between 1024 and 65535, defaults to auto-detected free port")
+    port: Optional[int] = Field(
+        None,
+        ge=_MOCK_PORT_MIN,
+        le=_MOCK_PORT_MAX,
+        description=f"Port between {_MOCK_PORT_MIN} and {_MOCK_PORT_MAX} (excluding compose service ports); defaults to auto-allocated free port",
+    )
     mode: SandboxServerMode = Field(default=SandboxServerMode.HYBRID, description="Fixed sandbox execution mode: HYBRID or ENDPOINT_SANDBOX")
+
+    @field_validator("port")
+    @classmethod
+    def _reject_compose_ports(cls, value: Optional[int]) -> Optional[int]:
+        if value is not None and value in _COMPOSE_PUBLISHED_PORTS:
+            raise ValueError(f"Port {value} is reserved for docker-compose services")
+        return value
 

@@ -342,6 +342,7 @@ class TestSuite(Base):
     total_cases: Mapped[int] = mapped_column(default=0, nullable=False)
     version: Mapped[str] = mapped_column(String(50), default="1.0.0", nullable=False)
     is_immutable: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    generated_test_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )

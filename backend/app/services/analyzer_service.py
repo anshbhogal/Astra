@@ -12,6 +12,9 @@ from app.services.project_service import get_project_by_id
 from engine.analyzer.repo_cloner import redact_url, validate_repository_url
 
 
+SCRATCH_BASE_DIR = Path(os.environ.get("ASTRA_SCRATCH_DIR", "/app/scratch"))
+
+
 async def trigger_project_analysis(
     db: AsyncSession, project_id: uuid.UUID, branch_override: Optional[str], current_user: User
 ) -> ProjectAnalysis:
@@ -215,10 +218,10 @@ def detect_unit_test_origin(
     preexisting_user_paths: Optional[set] = None,
 ) -> str:
     """
-    Classify a unit test failure as GENERATED or USER with git provenance checks so a
-    user-committed file under tests/generated/ cannot spoof GENERATED origin.
+    Classify a unit test failure as GENERATED only when its current SHA-256 matches the
+    DB-recorded hash written when ASTRA synthesized it; otherwise classify as USER.
     """
-    import os as _os
+    import hashlib as _hl
     from pathlib import Path as _Path
 
     rel_file = (nodeid or "").split("::", 1)[0].replace("\\", "/").lstrip("./")
@@ -226,56 +229,31 @@ def detect_unit_test_origin(
         return "USER"
     if preexisting_user_paths and rel_file in preexisting_user_paths:
         return "USER"
+    if not generated_sha256:
+        return "USER"
 
-    repo_p = _Path(repo_dir)
-    target_p = repo_p / rel_file
-    if generated_sha256 and target_p.is_file():
-        import hashlib as _hl
-        actual_sha = _hl.sha256(target_p.read_bytes()).hexdigest()
-        if actual_sha != generated_sha256:
-            return "USER"
-
-    dot_git = repo_p / ".git"
-    if dot_git.is_dir():
-        import subprocess as _sub
-        clean_env = {
-            "PATH": _os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "LANG": _os.environ.get("LANG", "C.UTF-8"),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": _os.devnull,
-            "GIT_TERMINAL_PROMPT": "0",
-        }
-        res = _sub.run(
-            [
-                "git",
-                "-c", "core.fsmonitor=false",
-                "-c", "core.hooksPath=/dev/null",
-                "-c", "protocol.ext.allow=never",
-                f"--git-dir={dot_git}",
-                f"--work-tree={repo_p}",
-                "log", "-n", "1", "--format=%ae", "--", rel_file,
-            ],
-            capture_output=True,
-            text=True,
-            env=clean_env,
-        )
-        author_email = (res.stdout or "").strip().lower() if res.returncode == 0 else ""
-        if author_email and author_email != "astra@local":
-            return "USER"
-    return "GENERATED"
+    target_p = _Path(repo_dir) / rel_file
+    if not target_p.is_file():
+        return "USER"
+    actual_sha = _hl.sha256(target_p.read_bytes()).hexdigest()
+    return "GENERATED" if actual_sha == generated_sha256 else "USER"
 
 
 async def run_project_unit_tests(
     db: AsyncSession, project_id: uuid.UUID, current_user: User
 ) -> dict:
+    import hashlib as _hl
+    from app.models.domain import (
+        TestSuite, TestCase, TestRun, TestResult, TestRunStatus, TestOutcome, TestType, utc_now
+    )
+
     project = await get_project_by_id(db, project_id, current_user)
-    
-    import os
+
     repo_dir = None
     candidates = [
-        f"/app/scratch/{project.id}",
+        str(SCRATCH_BASE_DIR / str(project.id)),
         f"/app/workspaces/{project.id}/repository",
-        "/app/scratch/lecturerag" if "lecturerag" in project.repository_url.lower() else None
+        str(SCRATCH_BASE_DIR / "lecturerag") if "lecturerag" in project.repository_url.lower() else None,
     ]
     for c in candidates:
         if c and os.path.exists(c):
@@ -283,7 +261,7 @@ async def run_project_unit_tests(
             break
 
     if not repo_dir:
-        scratch_dir = f"/app/scratch/{project.id}"
+        scratch_dir = str(SCRATCH_BASE_DIR / str(project.id))
         from engine.analyzer.repo_cloner import GitRepoCloner
         cloner = GitRepoCloner()
         cloner.clone(project.repository_url, scratch_dir, branch=project.default_branch)
@@ -301,22 +279,46 @@ async def run_project_unit_tests(
         )
 
     analysis = await get_latest_project_analysis(db, project_id, current_user)
-    generated_file_sha: Optional[str] = None
+    existing_suite = (
+        await db.execute(
+            select(TestSuite).where(
+                TestSuite.project_id == project.id,
+                TestSuite.name == "Multi-Layer Unit Test Suite",
+            )
+        )
+    ).scalar_one_or_none()
+
+    gen_rel = "tests/generated/astra/test_unit_astra.py"
+    gen_path = Path(repo_dir) / gen_rel
+    stored_sha = existing_suite.generated_test_sha256 if existing_suite else None
     preexisting_user_paths: set = set()
+    reuse_existing = False
+    generated_file_sha: Optional[str] = stored_sha
+
+    if gen_path.is_file():
+        actual_sha = _hl.sha256(gen_path.read_bytes()).hexdigest()
+        if stored_sha:
+            if actual_sha != stored_sha:
+                # Developer modified the generated test file (e.g. via Code Studio); preserve & mark USER
+                reuse_existing = True
+        else:
+            # File existed before ASTRA stored a generated hash
+            preexisting_user_paths.add(gen_rel)
+            reuse_existing = True
+            generated_file_sha = None
+
     try:
-        import hashlib as _hl
-        gen_rel = "tests/generated/astra/test_unit_astra.py"
-        if detect_unit_test_origin(str(repo_dir), f"{gen_rel}::check") == "USER":
-            if (Path(repo_dir) / gen_rel).exists():
-                preexisting_user_paths.add(gen_rel)
-        exec_result = UnitTestExecutor.execute_for_repo(repo_dir, contracts)
-        gen_path = Path(repo_dir) / gen_rel
-        if gen_path.is_file():
+        exec_result = UnitTestExecutor.execute_for_repo(
+            repo_dir,
+            contracts,
+            reuse_existing_test_file=reuse_existing,
+        )
+        if not reuse_existing and gen_path.is_file():
             generated_file_sha = _hl.sha256(gen_path.read_bytes()).hexdigest()
-        # Commit generated unit tests inside scratch git repo so APR worktrees include the failing test nodeid
+        # Commit generated unit tests inside scratch git repo when freshly synthesized
         repo_path_obj = Path(repo_dir)
         dot_git_dir = repo_path_obj / ".git"
-        if dot_git_dir.is_dir():
+        if not reuse_existing and dot_git_dir.is_dir():
             import subprocess as _sub
             clean_git_env = {
                 "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -411,15 +413,18 @@ async def run_project_unit_tests(
                 project_id=project.id,
                 analysis_id=analysis.id if analysis else None,
                 name="Multi-Layer Unit Test Suite",
-                description="Autonomous spec-grounded invariant and boundary unit test suite.",
+                description="Contract and smoke invariant checks synthesized from AST signatures and annotations.",
                 total_cases=exec_result.total_tests,
                 version="1.0.0",
-                is_immutable=True
+                is_immutable=True,
+                generated_test_sha256=generated_file_sha if not reuse_existing else None,
             )
             db.add(suite)
             await db.flush()
         else:
             suite.total_cases = exec_result.total_tests
+            if not reuse_existing and generated_file_sha:
+                suite.generated_test_sha256 = generated_file_sha
 
         run_status = TestRunStatus.COMPLETED if exec_result.exit_code == 0 else TestRunStatus.FAILED
         test_run = TestRun(
@@ -494,6 +499,7 @@ async def run_project_unit_tests(
         "duration_ms": exec_result.duration_ms,
         "pass_rate": exec_result.pass_rate,
         "line_coverage_percent": exec_result.line_coverage_percent,
+        "generation_scope": getattr(exec_result, "generation_scope", "contract_smoke"),
         "skipped_generation_count": exec_result.skipped_generation_count,
         "skipped_generation_reasons": exec_result.skipped_generation_reasons,
         "test_outcomes": exec_result.test_outcomes,

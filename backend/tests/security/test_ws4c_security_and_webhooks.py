@@ -187,16 +187,17 @@ async def test_webhook_project_scoped_dedupe_fallback_hmac_and_rate_limits(
         assert r_null.status_code == 401
         assert mock_hmac.call_count == 1, "Fallback HMAC check must run even when secret is NULL"
 
-    # 3. Strict per-IP failed-signature rate limit triggers 429 well before 600/min valid limit
-    from app.core.webhook_crypto import _FAILED_SIG_BUCKETS
+    # 3. Strict per-(IP, project_id) (20/min) & per-IP (200/min) failed-signature rate limit triggers 429 well before 600/min valid limit
+    from app.core.webhook_crypto import _FAILED_SIG_BUCKETS, _FAILED_SIG_IP_BUCKETS
 
     _FAILED_SIG_BUCKETS.clear()
+    _FAILED_SIG_IP_BUCKETS.clear()
     prev_enabled = limiter.enabled
     limiter.enabled = True
     try:
         limiter._storage.reset()
         bad_statuses = []
-        for idx in range(20):
+        for idx in range(25):
             resp = await client.post(
                 f"/api/v1/webhooks/github/{pid_b}",
                 content=identical_body,
@@ -205,9 +206,10 @@ async def test_webhook_project_scoped_dedupe_fallback_hmac_and_rate_limits(
             bad_statuses.append(resp.status_code)
             if resp.status_code == 429:
                 break
-        assert 429 in bad_statuses, f"Expected strict per-IP 429 on repeated failed webhook signatures, got {bad_statuses}"
+        assert 429 in bad_statuses, f"Expected strict per-IP failed-signature 429, got {bad_statuses}"
     finally:
         _FAILED_SIG_BUCKETS.clear()
+        _FAILED_SIG_IP_BUCKETS.clear()
         limiter._storage.reset()
         limiter.enabled = prev_enabled
 

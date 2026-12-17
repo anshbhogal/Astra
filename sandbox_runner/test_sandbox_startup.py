@@ -98,7 +98,7 @@ def test_containers_create_kwargs_never_allow_privileged_cap_add_or_host_network
     runner_main.start_mock_server(
         runner_main.MockServerStartRequest(
             project_id="proj_safe_1",
-            port=8123,
+            port=21234,
             endpoints=[runner_main.MockEndpointSpec(path="/ping", method="GET")],
         )
     )
@@ -260,4 +260,24 @@ def test_rmtree_force_owned_does_not_follow_chmod_or_delete_symlink_target_dir(t
     finally:
         os.chmod(other_proj, 0o755)
         os.chmod(secret_file, 0o644)
+
+
+def test_mock_server_rejects_compose_and_out_of_range_ports():
+    """WS5b (3): MockServerStartRequest must enforce 20000-29999 and reject compose service ports."""
+    from pydantic import ValidationError
+    try:
+        from sandbox_runner import main as runner_main
+    except ImportError:
+        import main as runner_main
+
+    for bad_port in (5432, 5433, 6379, 8000, 8001, 3000, 2375, 8123, 19999, 30000):
+        with pytest.raises((ValidationError, ValueError)):
+            runner_main.MockServerStartRequest(
+                project_id="proj_port_test",
+                port=bad_port,
+                endpoints=[],
+            )
+    ok = runner_main.MockServerStartRequest(project_id="proj_port_test", port=20500, endpoints=[])
+    assert ok.port == 20500
+
 

@@ -15,14 +15,20 @@ from typing import Dict, List, Optional, Set, Tuple
 from engine.analyzer.function_extractor import FunctionContract, ParameterSchema
 
 
+MAX_ANNOTATION_CHARS = 2048
+MAX_AST_DEPTH = 32
+MAX_LITERAL_CHOICES = 64
+
+
 @dataclass
 class SynthesizeResult:
-    """Result of unit test synthesis including skip telemetry."""
+    """Result of contract/smoke unit test synthesis including skip telemetry."""
 
     code: str
     generated_count: int = 0
     skipped_count: int = 0
     skipped_reasons: List[Dict[str, str]] = field(default_factory=list)
+    generation_scope: str = "contract_smoke"
 
 
 class _UnsynthesizableTypeError(Exception):
@@ -115,18 +121,35 @@ def _safe_identifier(raw: str, prefix: str = "fn") -> str:
     return cleaned
 
 
+def _render_safe_literal(expr: ast.AST) -> str:
+    """Render only constant scalar Literal choices safely via repr(), rejecting expressions/calls."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes, bool, int, float, type(None))):
+        return repr(expr.value)
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.USub)
+        and isinstance(expr.operand, ast.Constant)
+        and isinstance(expr.operand.value, (int, float))
+        and not isinstance(expr.operand.value, bool)
+    ):
+        return repr(-expr.operand.value)
+    raise _UnsynthesizableTypeError("Literal contains non-constant or unsafe expression")
+
+
 def _parse_annotation_ast(annotation: Optional[str]) -> Optional[ast.AST]:
-    """Parse a type annotation string (including quoted forward refs) via ast.parse(mode='eval')."""
+    """Parse a type annotation string (including quoted forward refs) via ast.parse(mode='eval') with depth/size caps."""
     if annotation is None:
         return None
     text = annotation.strip()
-    if not text:
+    if not text or len(text) > MAX_ANNOTATION_CHARS:
         return None
     # Unwrap outer string literals produced by quoted forward references like "'list[int]'"
     for _ in range(3):
+        if len(text) > MAX_ANNOTATION_CHARS:
+            return None
         try:
             expr = ast.parse(text, mode="eval").body
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             text = expr.value.strip()
@@ -151,19 +174,21 @@ def _is_none_node(node: ast.AST) -> bool:
     return _expr_name(node) in ("None", "NoneType")
 
 
-def _extract_union_members(node: ast.AST) -> Optional[List[ast.AST]]:
+def _extract_union_members(node: ast.AST, _depth: int = 0) -> Optional[List[ast.AST]]:
     """Return flattened Union/Optional/X|Y members if node is a union annotation."""
+    if _depth > MAX_AST_DEPTH:
+        return None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left = _extract_union_members(node.left) or [node.left]
-        right = _extract_union_members(node.right) or [node.right]
-        return left + right
+        left = _extract_union_members(node.left, _depth + 1) or [node.left]
+        right = _extract_union_members(node.right, _depth + 1) or [node.right]
+        return (left + right)[:MAX_LITERAL_CHOICES]
     if isinstance(node, ast.Subscript):
         base = _expr_name(node.value)
         if base == "Optional":
             return [node.slice, ast.Constant(value=None)]
         if base == "Union":
             if isinstance(node.slice, ast.Tuple):
-                return list(node.slice.elts)
+                return list(node.slice.elts)[:MAX_LITERAL_CHOICES]
             return [node.slice]
     return None
 
@@ -523,7 +548,10 @@ class UnitTestSynthesizer:
         return cls._synthesize_from_ast(node, boundary=boundary)
 
     @classmethod
-    def _synthesize_from_ast(cls, node: ast.AST, boundary: bool = False) -> Tuple[str, Set[str]]:
+    def _synthesize_from_ast(cls, node: ast.AST, boundary: bool = False, _depth: int = 0) -> Tuple[str, Set[str]]:
+        if _depth > MAX_AST_DEPTH:
+            raise _UnsynthesizableTypeError(f"annotation nesting exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})")
+
         imports: Set[str] = set()
 
         if _is_none_node(node):
@@ -536,14 +564,14 @@ class UnitTestSynthesizer:
             has_none = len(non_none) < len(union_members)
             if boundary and has_none:
                 return "None", imports
-            for member in non_none:
+            for member in non_none[:MAX_LITERAL_CHOICES]:
                 try:
-                    return cls._synthesize_from_ast(member, boundary=boundary)
+                    return cls._synthesize_from_ast(member, boundary=boundary, _depth=_depth + 1)
                 except _UnsynthesizableTypeError:
                     continue
             if has_none:
                 return "None", imports
-            raise _UnsynthesizableTypeError(f"unsynthesizable union '{ast.unparse(node)}'")
+            raise _UnsynthesizableTypeError("unsynthesizable union annotation")
 
         # 2. Parameterized generic subscripts (outer container matched first!)
         if isinstance(node, ast.Subscript):
@@ -554,27 +582,30 @@ class UnitTestSynthesizer:
                 elts = list(sl.elts) if isinstance(sl, ast.Tuple) else [sl]
                 if not elts:
                     raise _UnsynthesizableTypeError("empty Literal annotation")
-                chosen = elts[-1] if (boundary and len(elts) > 1) else elts[0]
-                return ast.unparse(chosen), imports
+                capped = elts[:MAX_LITERAL_CHOICES]
+                chosen = capped[-1] if (boundary and len(capped) > 1) else capped[0]
+                return _render_safe_literal(chosen), imports
 
             if outer in ("list", "List", "Sequence", "Iterable", "Collection"):
                 if boundary:
                     return "[]", imports
-                inner_expr, inner_imp = cls._synthesize_from_ast(sl, boundary=False)
+                inner_expr, inner_imp = cls._synthesize_from_ast(sl, boundary=False, _depth=_depth + 1)
                 return f"[{inner_expr}]", inner_imp
 
             if outer in ("set", "Set", "frozenset", "FrozenSet"):
-                inner_expr, inner_imp = cls._synthesize_from_ast(sl, boundary=False)
+                if boundary:
+                    return ("frozenset()" if outer in ("frozenset", "FrozenSet") else "set()"), imports
+                inner_expr, inner_imp = cls._synthesize_from_ast(sl, boundary=False, _depth=_depth + 1)
                 if outer in ("frozenset", "FrozenSet"):
-                    return ("frozenset()" if boundary else f"frozenset({{{inner_expr}}})"), (set() if boundary else inner_imp)
-                return ("set()" if boundary else f"{{{inner_expr}}}"), (set() if boundary else inner_imp)
+                    return f"frozenset({{{inner_expr}}})", inner_imp
+                return f"{{{inner_expr}}}", inner_imp
 
             if outer in ("dict", "Dict", "Mapping", "MutableMapping"):
                 if isinstance(sl, ast.Tuple) and len(sl.elts) == 2:
                     if boundary:
                         return "{}", imports
-                    k_expr, k_imp = cls._synthesize_from_ast(sl.elts[0], boundary=False)
-                    v_expr, v_imp = cls._synthesize_from_ast(sl.elts[1], boundary=False)
+                    k_expr, k_imp = cls._synthesize_from_ast(sl.elts[0], boundary=False, _depth=_depth + 1)
+                    v_expr, v_imp = cls._synthesize_from_ast(sl.elts[1], boundary=False, _depth=_depth + 1)
                     return f"{{{k_expr}: {v_expr}}}", (k_imp | v_imp)
                 return ("{}" if boundary else "{'key': 'value'}"), imports
 
@@ -584,21 +615,21 @@ class UnitTestSynthesizer:
                     if len(elts) == 2 and isinstance(elts[1], ast.Constant) and elts[1].value is Ellipsis:
                         if boundary:
                             return "()", imports
-                        elem_expr, elem_imp = cls._synthesize_from_ast(elts[0], boundary=False)
+                        elem_expr, elem_imp = cls._synthesize_from_ast(elts[0], boundary=False, _depth=_depth + 1)
                         return f"({elem_expr},)", elem_imp
                     rendered: List[str] = []
-                    for elt in elts:
-                        e_expr, e_imp = cls._synthesize_from_ast(elt, boundary=boundary)
+                    for elt in elts[:MAX_LITERAL_CHOICES]:
+                        e_expr, e_imp = cls._synthesize_from_ast(elt, boundary=boundary, _depth=_depth + 1)
                         rendered.append(e_expr)
                         imports.update(e_imp)
                     suffix = "," if len(rendered) == 1 else ""
                     return f"({', '.join(rendered)}{suffix})", imports
-                elem_expr, elem_imp = cls._synthesize_from_ast(sl, boundary=boundary)
+                elem_expr, elem_imp = cls._synthesize_from_ast(sl, boundary=boundary, _depth=_depth + 1)
                 return f"({elem_expr},)", elem_imp
 
             if outer in ("Annotated",):
                 if isinstance(sl, ast.Tuple) and sl.elts:
-                    return cls._synthesize_from_ast(sl.elts[0], boundary=boundary)
+                    return cls._synthesize_from_ast(sl.elts[0], boundary=boundary, _depth=_depth + 1)
 
             raise _UnsynthesizableTypeError(f"unsupported generic container '{outer}'")
 
@@ -656,7 +687,7 @@ class UnitTestSynthesizer:
             elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
             if not elts:
                 raise _UnsynthesizableTypeError("empty Literal return annotation")
-            vals = ", ".join(ast.unparse(e) for e in elts)
+            vals = ", ".join(_render_safe_literal(e) for e in elts[:MAX_LITERAL_CHOICES])
             return [f"assert res in ({vals},)"], imports
 
         target_cls, t_imports = cls._resolve_isinstance_target(node)

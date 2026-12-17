@@ -22,6 +22,11 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+SANDBOX_MOCK_PORT_MIN = int(os.environ.get("SANDBOX_MOCK_PORT_MIN", "20000"))
+SANDBOX_MOCK_PORT_MAX = int(os.environ.get("SANDBOX_MOCK_PORT_MAX", "29999"))
+COMPOSE_PUBLISHED_PORTS = frozenset({5432, 5433, 6379, 8000, 8001, 3000, 2375})
+
+
 def is_port_in_use(port: int) -> bool:
     """Check whether a port is currently listening or bound."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -33,20 +38,22 @@ def is_port_in_use(port: int) -> bool:
             return True
 
 
-def find_available_port(start_port: int = 5000, end_port: int = 9000, excluded_ports: Optional[set] = None) -> int:
-    """Dynamically scan sockets to find the lowest available free port, avoiding excluded ports."""
-    excluded = set(excluded_ports or [])
-    for port in range(start_port, end_port):
-        # Skip standard infrastructure ports and currently allocated ports
-        if port in [5432, 5433, 6379, 8000, 8001, 3000] or port in excluded:
+def find_available_port(
+    start_port: int = SANDBOX_MOCK_PORT_MIN,
+    end_port: int = SANDBOX_MOCK_PORT_MAX + 1,
+    excluded_ports: Optional[set] = None,
+) -> int:
+    """Dynamically scan sockets inside SANDBOX_MOCK_PORT_MIN..SANDBOX_MOCK_PORT_MAX, avoiding compose ports."""
+    excluded = set(excluded_ports or []) | COMPOSE_PUBLISHED_PORTS
+    low = max(SANDBOX_MOCK_PORT_MIN, start_port)
+    high = min(SANDBOX_MOCK_PORT_MAX + 1, end_port)
+    for port in range(low, high):
+        if port in excluded:
             continue
         if not is_port_in_use(port):
             return port
 
-    # Fallback to OS ephemeral allocation
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
+    raise RuntimeError(f"No available mock-server port found in range {low}-{high - 1}")
 
 
 class SandboxServerService:
@@ -57,6 +64,16 @@ class SandboxServerService:
     """
 
     _client: Optional[SandboxClient] = None
+
+    @classmethod
+    def _validate_port(cls, port: int) -> int:
+        if port in COMPOSE_PUBLISHED_PORTS:
+            raise ValueError(f"Port {port} is reserved for docker-compose services")
+        if port < SANDBOX_MOCK_PORT_MIN or port > SANDBOX_MOCK_PORT_MAX:
+            raise ValueError(
+                f"Mock-server port {port} is outside allowed range {SANDBOX_MOCK_PORT_MIN}-{SANDBOX_MOCK_PORT_MAX}"
+            )
+        return port
 
     @classmethod
     def _get_client(cls) -> SandboxClient:
@@ -70,7 +87,7 @@ class SandboxServerService:
 
     @classmethod
     def get_suggested_port(cls) -> int:
-        """Finds an available free port after triggering cleanup of expired containers and avoiding active ports."""
+        """Finds an available free port in 20000-29999 after triggering cleanup of expired containers."""
         try:
             cls._get_client().cleanup_expired_servers()
         except Exception:
@@ -80,7 +97,7 @@ class SandboxServerService:
             excluded = set(cls._get_client().get_allocated_ports())
         except Exception:
             pass
-        return find_available_port(5000, 9000, excluded_ports=excluded)
+        return find_available_port(SANDBOX_MOCK_PORT_MIN, SANDBOX_MOCK_PORT_MAX + 1, excluded_ports=excluded)
 
     @classmethod
     def get_server_status(cls, project_id: str) -> Dict[str, Any]:
@@ -109,8 +126,8 @@ class SandboxServerService:
         # 1. Terminate existing container if any
         await cls.stop_server(pid_str)
 
-        # 2. Allocate free port
-        target_port = port if port else find_available_port(5000, 9000)
+        # 2. Validate explicit port or allocate free port in allowed range
+        target_port = cls._validate_port(port) if port is not None else cls.get_suggested_port()
 
         # 3. Retrieve project and discovered endpoints
         stmt_proj = select(Project).where(Project.id == project_id)

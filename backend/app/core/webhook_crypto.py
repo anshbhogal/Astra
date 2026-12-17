@@ -4,8 +4,8 @@ import hmac
 import hashlib
 import secrets
 import time
-from collections import defaultdict
-from typing import Any, Dict, List, Optional
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -88,8 +88,11 @@ def repository_matches_project(payload: Dict[str, Any], project: Project) -> boo
 
 WEBHOOK_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB hard cap prior to HMAC verification
 _FAILED_SIG_WINDOW_SECONDS = 60.0
-_FAILED_SIG_MAX_PER_IP = 10
-_FAILED_SIG_BUCKETS: Dict[str, List[float]] = defaultdict(list)
+_FAILED_SIG_MAX_PER_KEY = 20
+_FAILED_SIG_MAX_PER_IP = 200
+_FAILED_SIG_BUCKET_MAX_ENTRIES = 10_000
+_FAILED_SIG_BUCKETS: "OrderedDict[Tuple[str, str], List[float]]" = OrderedDict()
+_FAILED_SIG_IP_BUCKETS: "OrderedDict[str, List[float]]" = OrderedDict()
 
 
 def webhook_ip_project_rate_key(request: Request) -> str:
@@ -99,23 +102,86 @@ def webhook_ip_project_rate_key(request: Request) -> str:
     return f"{client_ip}:{pid}"
 
 
-def _enforce_failed_sig_limit(client_ip: str, *, increment: bool = False) -> None:
+def _update_lru_bucket(
+    buckets: "OrderedDict[Any, List[float]]",
+    key: Any,
+    now: float,
+    cutoff: float,
+    max_attempts: int,
+    *,
+    increment: bool,
+) -> bool:
+    recent = [ts for ts in buckets.get(key, []) if ts > cutoff]
+    if len(recent) >= max_attempts:
+        buckets[key] = recent
+        buckets.move_to_end(key)
+        return False
+    if increment:
+        recent.append(now)
+    if recent:
+        buckets[key] = recent
+        buckets.move_to_end(key)
+        while len(buckets) > _FAILED_SIG_BUCKET_MAX_ENTRIES:
+            buckets.popitem(last=False)
+    elif key in buckets:
+        del buckets[key]
+    return True
+
+
+def _enforce_failed_sig_limit(
+    client_ip: str,
+    project_key: str = "unknown",
+    *,
+    increment: bool = False,
+) -> None:
     from app.core.rate_limit import limiter
 
     if not getattr(limiter, "enabled", True):
         return
     now = time.monotonic()
     cutoff = now - _FAILED_SIG_WINDOW_SECONDS
-    recent = [ts for ts in _FAILED_SIG_BUCKETS.get(client_ip, []) if ts > cutoff]
-    if len(recent) >= _FAILED_SIG_MAX_PER_IP:
-        _FAILED_SIG_BUCKETS[client_ip] = recent
+    ip_key = client_ip or "127.0.0.1"
+    pair_key = (ip_key, str(project_key or "unknown"))
+
+    pair_ok = _update_lru_bucket(
+        _FAILED_SIG_BUCKETS,
+        pair_key,
+        now,
+        cutoff,
+        _FAILED_SIG_MAX_PER_KEY,
+        increment=False,
+    )
+    ip_ok = _update_lru_bucket(
+        _FAILED_SIG_IP_BUCKETS,
+        ip_key,
+        now,
+        cutoff,
+        _FAILED_SIG_MAX_PER_IP,
+        increment=False,
+    )
+    if not pair_ok or not ip_ok:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many failed webhook signature attempts.",
         )
+
     if increment:
-        recent.append(now)
-    _FAILED_SIG_BUCKETS[client_ip] = recent
+        _update_lru_bucket(
+            _FAILED_SIG_BUCKETS,
+            pair_key,
+            now,
+            cutoff,
+            _FAILED_SIG_MAX_PER_KEY,
+            increment=True,
+        )
+        _update_lru_bucket(
+            _FAILED_SIG_IP_BUCKETS,
+            ip_key,
+            now,
+            cutoff,
+            _FAILED_SIG_MAX_PER_IP,
+            increment=True,
+        )
 
 
 async def read_bounded_webhook_body(
@@ -162,7 +228,8 @@ async def verify_project_webhook_request(
     """
     import uuid as _uuid
 
-    _enforce_failed_sig_limit(client_ip, increment=False)
+    project_key = str(project_id_str_or_uuid or "unknown").strip()
+    _enforce_failed_sig_limit(client_ip, project_key, increment=False)
 
     auth_err = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -196,7 +263,7 @@ async def verify_project_webhook_request(
         secret if secret else "unused_dummy_key",
     )
     if proj is None or not secret or not sig_ok:
-        _enforce_failed_sig_limit(client_ip, increment=True)
+        _enforce_failed_sig_limit(client_ip, project_key, increment=True)
         raise auth_err
 
     return proj
