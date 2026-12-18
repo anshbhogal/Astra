@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import Project, DiscoveredEndpoint, ProjectAnalysis
-from engine.execution.sandbox_client import SandboxClient
+from engine.execution.sandbox_client import SandboxClient, SandboxUnavailableError
 
 
 def utc_now() -> datetime:
@@ -89,11 +89,15 @@ class SandboxServerService:
         """Finds an available free port in 20000-29999 after triggering cleanup of expired containers."""
         try:
             cls._get_client().cleanup_expired_servers()
+        except SandboxUnavailableError:
+            raise
         except Exception:
             pass
         excluded = set()
         try:
             excluded = set(cls._get_client().get_allocated_ports())
+        except SandboxUnavailableError:
+            raise
         except Exception:
             pass
         return find_available_port(SANDBOX_MOCK_PORT_MIN, SANDBOX_MOCK_PORT_MAX + 1, excluded_ports=excluded)

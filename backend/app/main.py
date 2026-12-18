@@ -7,6 +7,7 @@ from fastapi import FastAPI, status, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 import redis.asyncio as aioredis
 
 from app.core.config import settings
@@ -37,12 +38,7 @@ async def lifespan(app: FastAPI):
     logger.info(f"Shutting down {settings.PROJECT_NAME}")
 
 
-async def unhandled_exception_handler(request: Request, exc: Exception):
-    request_id = str(uuid.uuid4())
-    logger.error(
-        f"Unhandled server error [{request_id}] on {request.method} {request.url.path}: {exc}",
-        exc_info=True,
-    )
+def _build_error_response(request: Request, status_code: int, detail: str, request_id: str) -> JSONResponse:
     origin = request.headers.get("origin")
     headers = {}
     if origin and origin in settings.CORS_ORIGINS:
@@ -50,9 +46,37 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
         headers["Access-Control-Allow-Credentials"] = "true"
         headers["Vary"] = "Origin"
     return JSONResponse(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"detail": "An internal server error occurred.", "request_id": request_id},
+        status_code=status_code,
+        content={"detail": detail, "request_id": request_id},
         headers=headers,
+    )
+
+
+async def database_unavailable_exception_handler(request: Request, exc: OperationalError):
+    request_id = str(uuid.uuid4())
+    logger.error(
+        f"Database unavailable [{request_id}] on {request.method} {request.url.path}: {type(exc).__name__}",
+        exc_info=True,
+    )
+    return _build_error_response(
+        request,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "Database service temporarily unavailable.",
+        request_id,
+    )
+
+
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    request_id = str(uuid.uuid4())
+    logger.error(
+        f"Unhandled server error [{request_id}] on {request.method} {request.url.path}: {exc}",
+        exc_info=True,
+    )
+    return _build_error_response(
+        request,
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        "An internal server error occurred.",
+        request_id,
     )
 
 
@@ -83,6 +107,7 @@ def create_app(environment: Optional[str] = None) -> FastAPI:
     from app.core.rate_limit import limiter, RateLimitExceeded, _rate_limit_exceeded_handler
     application.state.limiter = limiter
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    application.add_exception_handler(OperationalError, database_unavailable_exception_handler)
     application.add_exception_handler(Exception, unhandled_exception_handler)
 
     @application.get("/health", status_code=status.HTTP_200_OK, tags=["Health"])

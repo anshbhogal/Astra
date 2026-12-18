@@ -172,8 +172,15 @@ async def get_sandbox_available_port(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+
     proj = await get_project_or_403(project_id=project_id, current_user=current_user, db=db)
-    port = SandboxServerService.get_suggested_port()
+    try:
+        port = SandboxServerService.get_suggested_port()
+    except SandboxRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except SandboxUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     return {
         "project_id": project_id,
         "suggested_port": port,
@@ -219,8 +226,15 @@ async def get_sandbox_server_status(
     current_user: User = Depends(get_current_user)
 ):
     """Check the real-time operational status of the project's sandbox server."""
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+
     await get_project_or_403(project_id=project_id, current_user=current_user, db=db)
-    return SandboxServerService.get_server_status(str(project_id))
+    try:
+        return SandboxServerService.get_server_status(str(project_id))
+    except SandboxRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except SandboxUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @router.post("/projects/{project_id}/sandbox/stop")
@@ -231,5 +245,12 @@ async def stop_sandbox_server(
     _proj: Project = require_project_access(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER, UserRole.TESTER]),
 ):
     """Terminate and turn off the active sandbox server."""
-    return await SandboxServerService.stop_server(str(project_id))
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+
+    try:
+        return await SandboxServerService.stop_server(str(project_id))
+    except SandboxRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except SandboxUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 

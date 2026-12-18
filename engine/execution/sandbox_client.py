@@ -34,13 +34,60 @@ class SandboxResult(BaseModel):
 class SandboxClient:
     """Client for dispatching execution jobs to the internal sandbox_runner service."""
 
+    DEFAULT_CONNECT_TIMEOUT_SECONDS = 3.0
+
     def __init__(
         self,
         runner_url: Optional[str] = None,
-        service_token: Optional[str] = None
+        service_token: Optional[str] = None,
+        connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
     ):
         self.runner_url = runner_url or os.environ.get("SANDBOX_RUNNER_URL", "http://sandbox_runner:8001")
         self.service_token = service_token or os.environ.get("SANDBOX_SERVICE_TOKEN", "astra_sandbox_runner_internal_token_2026")
+        self.connect_timeout_seconds = connect_timeout_seconds
+
+    def _client_timeout(self, total_seconds: float) -> httpx.Timeout:
+        """Build an httpx.Timeout enforcing a bounded connect timeout on all runner calls."""
+        return httpx.Timeout(total_seconds, connect=self.connect_timeout_seconds)
+
+    def _request_runner(
+        self,
+        method: str,
+        path: str,
+        *,
+        total_timeout: float,
+        operation: str,
+        json_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        headers = {"X-Sandbox-Token": self.service_token}
+        if json_payload is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            with httpx.Client(timeout=self._client_timeout(total_timeout)) as client:
+                if method == "GET":
+                    resp = client.get(f"{self.runner_url}{path}", headers=headers)
+                else:
+                    resp = client.post(f"{self.runner_url}{path}", json=json_payload, headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+                error_detail = resp.text[:200]
+                try:
+                    error_detail = resp.json().get("detail", error_detail)
+                except Exception:
+                    pass
+                if 400 <= resp.status_code < 500:
+                    raise SandboxRequestError(
+                        f"Sandbox runner rejected {operation} request (HTTP {resp.status_code}): {error_detail}"
+                    )
+                raise SandboxUnavailableError(
+                    f"Sandbox runner failed during {operation} (HTTP {resp.status_code}): {error_detail}"
+                )
+        except (SandboxRequestError, SandboxUnavailableError):
+            raise
+        except Exception as exc:
+            raise SandboxUnavailableError(
+                f"Sandbox runner unreachable during {operation} ({type(exc).__name__}): {exc}"
+            ) from exc
 
     def execute(
         self,
@@ -82,7 +129,7 @@ class SandboxClient:
             payload["output_path"] = output_path
 
         try:
-            with httpx.Client(timeout=timeout_seconds + 10) as client:
+            with httpx.Client(timeout=self._client_timeout(float(timeout_seconds + 10))) as client:
                 resp = client.post(f"{self.runner_url}/execute", json=payload, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -204,93 +251,56 @@ class SandboxClient:
             "pids_limit": pids_limit,
             "cpu_quota": cpu_quota
         }
-        try:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.post(f"{self.runner_url}/server/start", json=payload, headers=headers)
-                if resp.status_code == 200:
-                    return resp.json()
-                error_detail = resp.text
-                try:
-                    error_detail = resp.json().get("detail", error_detail)
-                except Exception:
-                    pass
-                if 400 <= resp.status_code < 500:
-                    raise SandboxRequestError(f"Sandbox runner rejected mock server request (HTTP {resp.status_code}): {error_detail}")
-                raise SandboxUnavailableError(f"Sandbox runner failed to start mock server (HTTP {resp.status_code}): {error_detail}")
-        except (SandboxRequestError, SandboxUnavailableError):
-            raise
-        except Exception as exc:
-            raise SandboxUnavailableError(f"Sandbox runner unreachable starting mock server: {exc}") from exc
+        return self._request_runner(
+            "POST",
+            "/server/start",
+            total_timeout=15.0,
+            operation="mock server startup",
+            json_payload=payload,
+        )
 
     def get_mock_server_status(self, project_id: str) -> Dict[str, Any]:
         """Queries the sandbox runner for the live status of a project's mock server container."""
-        headers = {
-            "X-Sandbox-Token": self.service_token,
-        }
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.get(f"{self.runner_url}/server/{project_id}/status", headers=headers)
-                if resp.status_code == 200:
-                    return resp.json()
-        except Exception:
-            pass
-        return {
-            "project_id": str(project_id),
-            "status": "STOPPED",
-            "port": None,
-            "base_url": None,
-            "mode": None,
-            "uptime_seconds": 0
-        }
+        return self._request_runner(
+            "GET",
+            f"/server/{project_id}/status",
+            total_timeout=5.0,
+            operation="mock server status check",
+        )
 
     def stop_mock_server(self, project_id: str) -> Dict[str, Any]:
         """Instructs the sandbox runner to terminate and destroy a project's mock server container."""
-        headers = {
-            "X-Sandbox-Token": self.service_token,
-        }
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.post(f"{self.runner_url}/server/{project_id}/stop", headers=headers)
-                if resp.status_code == 200:
-                    return resp.json()
-        except Exception:
-            pass
-        return {"status": "STOPPED", "message": "Sandbox server shut down."}
+        return self._request_runner(
+            "POST",
+            f"/server/{project_id}/stop",
+            total_timeout=5.0,
+            operation="mock server stop",
+        )
 
     def cleanup_expired_servers(self) -> Dict[str, Any]:
         """Instructs the sandbox runner to purge any orphaned or expired mock server containers."""
-        headers = {
-            "X-Sandbox-Token": self.service_token,
-        }
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.post(f"{self.runner_url}/server/cleanup", headers=headers)
-                if resp.status_code == 200:
-                    return resp.json()
-        except Exception:
-            pass
-        return {"status": "ok", "cleaned_containers": 0}
+        return self._request_runner(
+            "POST",
+            "/server/cleanup",
+            total_timeout=5.0,
+            operation="mock server cleanup",
+        )
 
     def get_allocated_ports(self) -> List[int]:
         """Queries the sandbox runner for ports currently allocated to active mock servers."""
-        headers = {
-            "X-Sandbox-Token": self.service_token,
-        }
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.get(f"{self.runner_url}/server/allocated-ports", headers=headers)
-                if resp.status_code == 200:
-                    return resp.json().get("allocated_ports", [])
-        except Exception:
-            pass
-        return []
+        data = self._request_runner(
+            "GET",
+            "/server/allocated-ports",
+            total_timeout=5.0,
+            operation="allocated ports lookup",
+        )
+        return data.get("allocated_ports", [])
 
     def cleanup_apr_scratch(self, job_id: str) -> None:
         """Ask the root-owned sandbox_runner to remove uid-10001 APR scratch files cleanly."""
-        headers = {"X-Sandbox-Token": self.service_token}
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(f"{self.runner_url}/execute/scratch/{job_id}/cleanup", headers=headers)
-            if resp.status_code >= 400:
-                raise SandboxUnavailableError(
-                    f"Sandbox scratch cleanup failed (HTTP {resp.status_code}): {resp.text[:200]}"
-                )
+        self._request_runner(
+            "POST",
+            f"/execute/scratch/{job_id}/cleanup",
+            total_timeout=10.0,
+            operation="APR scratch cleanup",
+        )
