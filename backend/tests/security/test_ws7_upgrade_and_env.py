@@ -347,3 +347,40 @@ async def test_ws7_get_analysis_functions_and_sandbox_start_errors_no_nameerror(
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 503
+
+
+def test_ws7_kill_surviving_mutants_path_conftest_ssrf():
+    """Tests added in WS7 mutation pass to kill path_utils#3, patch_val#1, and ssrf#3."""
+    from engine.analyzer.path_utils import normalize_path_key
+    from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
+    from engine.repair.ast_pinpointer import ASTTargetContext
+    from engine.repair.patch_validator import PatchValidator
+    from engine.security.ssrf_protector import SSRFProtector, SSRFValidationError
+
+    # Kills path_utils#3 (Windows backslash normalization even on POSIX)
+    assert normalize_path_key("\\app\\pkg\\mod.py") == "app/pkg/mod.py"
+
+    # Kills patch_val#1 (benign diff touching non-test app/conftest.py blocked by ANTI_TAMPERING_BASENAMES)
+    ctx = ASTTargetContext(
+        file_path="app/conftest.py",
+        target_node_type="Assign",
+        start_line=1,
+        end_line=1,
+        statement_snippet="x = 1",
+        enclosing_function_name="module",
+        enclosing_function_snippet="x = 1\n",
+        allowed_start_line=1,
+        allowed_end_line=1,
+        local_variable_names=["x"],
+        imported_symbols=[],
+        source_ast_hash="0" * 64,
+    )
+    diff = "--- a/app/conftest.py\n+++ b/app/conftest.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    res = PatchValidator.validate(diff, "x = 1\n", ctx, "deadbeef")
+    assert res.is_valid is False
+
+    # Kills ssrf#3 (non-global TEST-NET-1 / doc IPv6 blocked by ip.is_global in EXTERNAL mode)
+    cfg = TargetEnvironmentConfig(base_url="http://example.com", environment_type=EnvironmentType.EXTERNAL)
+    for url in ("http://192.0.2.1/", "http://[2001:db8::1]/"):
+        with pytest.raises(SSRFValidationError):
+            SSRFProtector.validate_url(url, cfg)

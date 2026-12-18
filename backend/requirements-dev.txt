@@ -1,0 +1,9 @@
+# ASTRA Development, Coverage, and Static Audit Dependencies (not installed in production images)
+pytest-cov>=5.0.0,<8.0.0
+pytest-random-order>=1.1.0,<2.0.0
+bandit>=1.8.0,<2.0.0
+pip-audit>=2.7.0,<3.0.0
+vulture>=2.14,<3.0.0
+radon>=6.0.0,<7.0.0
+mypy>=1.14.0,<2.0.0
+ruff>=0.8.0,<1.0.0

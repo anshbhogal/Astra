@@ -24,10 +24,11 @@ jobs:
       - name: Run database migrations cleanly
         run: docker compose exec -T backend alembic upgrade head
 
-      - name: Run full ASTRA Docker test suite
+      - name: Install dev coverage dependencies and run full ASTRA Docker test suite
         run: >
+          docker compose exec -T backend pip install --quiet -r /app/requirements-dev.txt &&
           docker compose exec -T -e PYTHONPATH=/app backend
-          python -m pytest tests/ engine/tests/ -q --tb=short
+          python -m pytest tests/ engine/tests/ --cov=app --cov=engine --cov-branch --cov-fail-under=70 -q --tb=short
 
       - name: Run sandbox_runner startup & socket-proxy tests
         run: docker compose exec -T sandbox_runner pytest /app/test_sandbox_startup.py -v
