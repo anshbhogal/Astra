@@ -4,9 +4,24 @@ import asyncio
 import uuid
 from typing import Dict, Any
 
+from contextlib import asynccontextmanager
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
 from app.core.celery_app import celery_app
-from app.db.session import async_session_factory
+from app.core.config import settings
 from app.services.ml_service import MLService
+
+
+@asynccontextmanager
+async def _task_session():
+    task_engine = create_async_engine(settings.DATABASE_URL, echo=False, poolclass=NullPool)
+    TaskSession = async_sessionmaker(bind=task_engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with TaskSession() as db:
+            yield db
+    finally:
+        await task_engine.dispose()
 
 
 def _run_async(coro):
@@ -25,7 +40,7 @@ def train_prioritization_model_task(project_id_str: str, version: str = "v1.0") 
     project_id = uuid.UUID(project_id_str)
 
     async def _impl():
-        async with async_session_factory() as db:
+        async with _task_session() as db:
             service = MLService(db)
             return await service.train_project_prioritization_model(project_id, version=version)
 
@@ -38,7 +53,7 @@ def evaluate_flakiness_task(project_id_str: str) -> Dict[str, Any]:
     project_id = uuid.UUID(project_id_str)
 
     async def _impl():
-        async with async_session_factory() as db:
+        async with _task_session() as db:
             service = MLService(db)
             records = await service.evaluate_project_flakiness(project_id)
             return {"status": "COMPLETED", "flaky_count": len(records), "records": records}
@@ -53,7 +68,7 @@ def cluster_semantic_defects_task(project_id_str: str, run_id_str: str) -> Dict[
     run_id = uuid.UUID(run_id_str)
 
     async def _impl():
-        async with async_session_factory() as db:
+        async with _task_session() as db:
             service = MLService(db)
             clusters = await service.cluster_run_failures_semantic(project_id, run_id)
             return {"status": "COMPLETED", "cluster_count": len(clusters), "clusters": clusters}
@@ -68,7 +83,7 @@ def generate_healing_candidates_task(project_id_str: str, run_id_str: str) -> Di
     run_id = uuid.UUID(run_id_str)
 
     async def _impl():
-        async with async_session_factory() as db:
+        async with _task_session() as db:
             service = MLService(db)
             candidates = await service.generate_healing_candidates(project_id, run_id)
             return {"status": "COMPLETED", "candidate_count": len(candidates), "candidates": candidates}

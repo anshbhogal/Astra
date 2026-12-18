@@ -6,11 +6,14 @@ import uuid
 import asyncio
 from datetime import datetime, timezone
 
+import logging
 from app.core.celery_app import celery_app
 from app.models.domain import (
     GenerationJob, GenerationJobStatus, ProjectAnalysis, DiscoveredEndpoint, TestSuite
 )
-from sqlalchemy import select
+from sqlalchemy import select, update
+
+logger = logging.getLogger("astra.generation_tasks")
 
 from engine.generator.strategy import TestGenerationStrategy
 from engine.generator.advanced_suite_generator import AdvancedTestSuiteGenerator
@@ -32,22 +35,45 @@ async def execute_generation_job_pipeline(job_id_str: str) -> None:
 
     try:
         async with TaskSessionLocal() as db:
-            stmt = select(GenerationJob).where(GenerationJob.id == job_id)
-            result = await db.execute(stmt)
-            job = result.scalar_one_or_none()
-
-            if not job:
+            claim_stmt = (
+                update(GenerationJob)
+                .where(GenerationJob.id == job_id, GenerationJob.status == GenerationJobStatus.PENDING)
+                .values(status=GenerationJobStatus.RUNNING)
+            )
+            claim_res = await db.execute(claim_stmt)
+            if (claim_res.rowcount or 0) == 0:
+                existing = (
+                    await db.execute(select(GenerationJob).where(GenerationJob.id == job_id))
+                ).scalar_one_or_none()
+                if existing and existing.status == GenerationJobStatus.RUNNING:
+                    lost_res = await db.execute(
+                        update(GenerationJob)
+                        .where(GenerationJob.id == job_id, GenerationJob.status == GenerationJobStatus.RUNNING)
+                        .values(
+                            status=GenerationJobStatus.FAILED,
+                            error_message="worker lost: redelivered task aborted while generation job was already RUNNING",
+                            completed_at=utc_now(),
+                        )
+                    )
+                    if (lost_res.rowcount or 0) > 0:
+                        await db.commit()
+                    logger.warning("GenerationJob %s marked FAILED (worker lost) on redelivery.", job_id)
+                else:
+                    status_val = getattr(getattr(existing, "status", None), "value", "NOT_FOUND")
+                    await db.rollback()
+                    logger.info(
+                        "Skipping GenerationJob %s (status=%s; claim rowcount=0).",
+                        job_id,
+                        status_val,
+                    )
                 return
-            if job.status in (
-                GenerationJobStatus.COMPLETED,
-                GenerationJobStatus.FAILED,
-                GenerationJobStatus.CANCELLED,
-            ):
+
+            await db.commit()
+            job = (await db.execute(select(GenerationJob).where(GenerationJob.id == job_id))).scalar_one_or_none()
+            if not job:
                 return
 
             try:
-                job.status = GenerationJobStatus.RUNNING
-                await db.commit()
 
                 # 1. Fetch analysis & endpoints
                 stmt_analysis = (

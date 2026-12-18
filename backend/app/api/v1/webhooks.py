@@ -140,7 +140,7 @@ async def _process_github_webhook_payload(
         signature_verified=True,
         sender=sender,
         payload_redacted=redacted_payload,
-        processing_status="PROCESSED" if project else "IGNORED_UNMAPPED_REPO",
+        processing_status="QUEUED" if project else "IGNORED_UNMAPPED_REPO",
     )
     db.add(event_record)
     try:

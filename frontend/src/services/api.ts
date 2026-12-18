@@ -1,7 +1,12 @@
 import axios, { InternalAxiosRequestConfig } from 'axios';
 import { refreshSessionSingleFlight, useAuthStore } from '../store/authStore';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL !== undefined
+    ? import.meta.env.VITE_API_BASE_URL
+    : typeof window !== 'undefined' && window.location.protocol === 'https:'
+      ? ''
+      : 'http://localhost:8000';
 
 export const api = axios.create({
   baseURL: `${API_BASE_URL}/api/v1`,

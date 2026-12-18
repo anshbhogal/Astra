@@ -306,8 +306,10 @@ async def record_task_owner(
     if redis is not None:
         try:
             await redis.set(f"task_owner:{task_id}", json.dumps(payload), ex=_OWNER_TTL_SECONDS)
-        except Exception:
+        except security_mod._TRANSIENT_REDIS_ERRORS:
             security_mod.trip_redis_circuit()
+        except Exception:
+            pass
 
 
 async def verify_task_access(
@@ -328,8 +330,10 @@ async def verify_task_access(
             raw = await redis.get(f"task_owner:{task_id}")
             if raw:
                 meta = json.loads(raw)
-        except Exception:
+        except security_mod._TRANSIENT_REDIS_ERRORS:
             security_mod.trip_redis_circuit()
+        except Exception:
+            pass
 
     if meta is None:
         meta = _TASK_OWNERS_FALLBACK.get(str(task_id))

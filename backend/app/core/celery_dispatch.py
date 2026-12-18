@@ -8,6 +8,8 @@ import time
 import uuid
 from typing import Any, Optional
 
+import kombu.exceptions
+import redis.exceptions
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +17,15 @@ import app.core.security as _security_mod
 from app.core.permissions import record_task_owner
 
 logger = logging.getLogger("astra.celery_dispatch")
+
+TRANSIENT_QUEUE_ERRORS = (
+    kombu.exceptions.OperationalError,
+    redis.exceptions.ConnectionError,
+    redis.exceptions.TimeoutError,
+    asyncio.TimeoutError,
+    ConnectionError,
+    TimeoutError,
+)
 
 
 async def dispatch_task(
@@ -29,14 +40,15 @@ async def dispatch_task(
     project_id: Optional[uuid.UUID] = None,
     **kwargs: Any,
 ) -> Any:
-    """Enqueue a Celery task cleanly, failing fast with HTTP 503 if broker is down.
+    """Enqueue a Celery task cleanly, failing fast with HTTP 503 only on transient broker/timeout errors.
 
-    On broker unavailability, marks the associated DB record FAILED with ``queue unavailable``
-    so callers never silently leave jobs orphaned in QUEUED/PENDING state.
+    On transient broker unavailability/timeouts, trips the Redis circuit breaker and marks the
+    associated DB record FAILED with ``queue unavailable``. Non-connection errors are re-raised so
+    FastAPI returns HTTP 500 with a request_id.
     """
     try:
         if time.monotonic() < _security_mod._redis_circuit_open_until:
-            raise ConnectionError("Redis circuit breaker is open")
+            raise redis.exceptions.ConnectionError("Redis circuit breaker is open")
         delay_fn = getattr(celery_task, "delay", None)
         if callable(delay_fn):
             task = await asyncio.wait_for(
@@ -48,7 +60,7 @@ async def dispatch_task(
                 asyncio.to_thread(celery_task.apply_async, args=args, kwargs=kwargs, retry=False),
                 timeout=4.0,
             )
-    except Exception as exc:
+    except TRANSIENT_QUEUE_ERRORS as exc:
         _security_mod.trip_redis_circuit()
         logger.error("Celery broker unavailable while dispatching %s: %s", getattr(celery_task, "name", celery_task), exc)
         if db is not None and record is not None:

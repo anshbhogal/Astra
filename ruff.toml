@@ -1,0 +1,20 @@
+# ASTRA Ruff Configuration
+# Selects baseline hygiene (F401, F841, E712) and security/bugbear rules (S, B).
+# E712 is ignored ONLY for SQLAlchemy model/query/service/migration modules where `== False`/`== True`
+# builds SQL expressions (rewriting `col == False` to `not col` breaks SQLAlchemy BinaryExpression).
+
+line-length = 120
+target-version = "py311"
+
+[lint]
+select = ["F401", "F841", "E712", "S", "B"]
+
+[lint.per-file-ignores]
+"backend/app/models/**/*.py" = ["E712"]
+"backend/app/api/**/*.py" = ["E712"]
+"backend/app/services/**/*.py" = ["E712"]
+"backend/app/core/permissions.py" = ["E712"]
+"backend/app/tasks/**/*.py" = ["E712"]
+"backend/app/db/**/*.py" = ["E712"]
+"backend/tests/**/*.py" = ["S101", "S105", "S106", "S108", "B017"]
+"engine/tests/**/*.py" = ["S101", "S105", "S106", "S108", "B017"]

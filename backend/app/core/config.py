@@ -34,6 +34,9 @@ _DEV_FALLBACK_FERNET_KEY = base64.urlsafe_b64encode(
 _DEV_FALLBACK_NOTIFICATION_FERNET_KEY = base64.urlsafe_b64encode(
     hashlib.sha256(b"astra-dev-notification-fernet-key-2026").digest()
 ).decode("ascii")
+_DEV_FALLBACK_REPO_TOKEN_FERNET_KEY = base64.urlsafe_b64encode(
+    hashlib.sha256(b"astra-dev-repo-token-fernet-key-2026").digest()
+).decode("ascii")
 _DEV_FALLBACK_MODEL_SIGNING_KEY = "astra-dev-model-signing-key-not-for-production-2026"
 _DEV_DEFAULT_REDIS_PASSWORDS = {"astra_dev_redis_password"}
 
@@ -128,6 +131,10 @@ class Settings(BaseSettings):
         default=None,
         description="Comma-separated Fernet keys (MultiFernet) for notification channel targets (required outside dev/test).",
     )
+    REPO_TOKEN_ENCRYPTION_KEY: Optional[str] = Field(
+        default=None,
+        description="Comma-separated Fernet keys (MultiFernet) for stored repository access tokens (required outside dev/test).",
+    )
     MODEL_SIGNING_KEY: Optional[str] = Field(
         default=None,
         description="HMAC-SHA256 signing key for ML model sidecars (required outside dev/test).",
@@ -182,6 +189,17 @@ class Settings(BaseSettings):
             return MultiFernet([Fernet(_DEV_FALLBACK_NOTIFICATION_FERNET_KEY.encode("ascii"))])
         raise ValueError("NOTIFICATION_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
 
+    def get_effective_repo_token_fernet(self) -> MultiFernet:
+        keys = _parse_fernet_keys(self.REPO_TOKEN_ENCRYPTION_KEY)
+        if keys and keys[0].decode("ascii") != _DEV_FALLBACK_REPO_TOKEN_FERNET_KEY:
+            return MultiFernet([Fernet(k) for k in keys])
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env in {"development", "dev", "test", "local"}:
+            if keys:
+                return MultiFernet([Fernet(k) for k in keys])
+            return MultiFernet([Fernet(_DEV_FALLBACK_REPO_TOKEN_FERNET_KEY.encode("ascii"))])
+        raise ValueError("REPO_TOKEN_ENCRYPTION_KEY must be a valid non-default Fernet key outside development.")
+
     def get_effective_model_signing_key(self) -> bytes:
         if self.MODEL_SIGNING_KEY and not _is_unsafe_secret(
             self.MODEL_SIGNING_KEY, _DEV_DEFAULT_SECRETS["MODEL_SIGNING_KEY"]
@@ -212,6 +230,9 @@ class Settings(BaseSettings):
         notif_keys = _parse_fernet_keys(self.NOTIFICATION_ENCRYPTION_KEY)
         if not notif_keys or notif_keys[0].decode("ascii") == _DEV_FALLBACK_NOTIFICATION_FERNET_KEY:
             flagged.append("NOTIFICATION_ENCRYPTION_KEY")
+        repo_keys = _parse_fernet_keys(self.REPO_TOKEN_ENCRYPTION_KEY)
+        if not repo_keys or repo_keys[0].decode("ascii") == _DEV_FALLBACK_REPO_TOKEN_FERNET_KEY:
+            flagged.append("REPO_TOKEN_ENCRYPTION_KEY")
         parsed_redis = urlparse(self.REDIS_URL or "")
         if not parsed_redis.password or _is_unsafe_secret(
             parsed_redis.password, _DEV_DEFAULT_REDIS_PASSWORDS
@@ -252,6 +273,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"{flagged[0]} must be overridden with a non-default secret in non-development environments."
             )
+        for origin in self.CORS_ORIGINS or []:
+            parsed_origin = urlparse(str(origin).strip())
+            orig_host = (parsed_origin.hostname or "").lower().rstrip(".")
+            if orig_host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+                raise ValueError(
+                    f"CORS_ORIGINS cannot contain localhost/loopback origin '{origin}' in non-development environments."
+                )
         return self
 
     @field_validator("GITHUB_WEBHOOK_SECRET")

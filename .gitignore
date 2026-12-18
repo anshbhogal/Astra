@@ -53,7 +53,9 @@ celerybeat.pid
 scratch/*
 !scratch/.gitkeep
 
-# Container Mountpoint Overlays in backend
+# Host bind-mountpoint stubs created automatically by Docker Engine over ./backend:/app
+backend/benchmark_apps/
+backend/docker-compose.yml
 backend/docker-compose.prod.yml
 backend/engine/
 backend/ml/

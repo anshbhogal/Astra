@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import shutil
@@ -112,6 +113,8 @@ def validate_repository_url(url: str, *, allow_local_test_repo: bool = False) ->
 
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
+    if allow_local_test_repo and scheme == "http" and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost"}:
+        return cleaned
     if scheme != "https":
         raise ValueError(
             "Only https:// repository URLs are permitted (file://, ssh://, git://, git@, and local paths are rejected)."
@@ -183,6 +186,20 @@ class CloneResult:
     remote_url: str
 
 
+def build_git_basic_auth_header(host: str, access_token: str) -> str:
+    """Build per-provider HTTP Basic Authorization header for Git HTTPS clones."""
+    host_l = (host or "").strip().lower().rstrip(".")
+    if host_l == "bitbucket.org" or "bitbucket" in host_l:
+        username = "x-token-auth"
+    elif host_l == "gitlab.com" or "gitlab" in host_l:
+        username = "oauth2"
+    else:
+        # github.com and default generic provider Basic auth username
+        username = "x-access-token"
+    encoded = base64.b64encode(f"{username}:{access_token}".encode("utf-8")).decode("ascii")
+    return f"Authorization: Basic {encoded}"
+
+
 class GitRepoCloner:
     """Secure Git repository synchronization and workspace isolation engine."""
 
@@ -245,7 +262,14 @@ class GitRepoCloner:
         access_token: Optional[str] = None,
     ) -> CloneResult:
         """Clone validated Git repository into isolated destination sandbox with timeout and size watchdog."""
-        secret_list = [access_token] if access_token else None
+        secret_list = None
+        if access_token:
+            secret_list = [access_token]
+            parsed_sec = urlparse(repository_url or "")
+            hdr_val = build_git_basic_auth_header(parsed_sec.hostname or "", access_token)
+            b64_part = hdr_val.split("Basic ", 1)[-1]
+            if b64_part:
+                secret_list.append(b64_part)
         try:
             validated_url = validate_repository_url(
                 repository_url, allow_local_test_repo=self.allow_local_test_repo
@@ -282,13 +306,18 @@ class GitRepoCloner:
         if access_token:
             parsed_url = urlparse(validated_url)
             host_lower = (parsed_url.hostname or "").lower().rstrip(".")
-            if parsed_url.scheme.lower() != "https" or host_lower not in _get_allowed_repo_hosts():
+            scheme_lower = parsed_url.scheme.lower()
+            is_local_http = self.allow_local_test_repo and scheme_lower == "http" and host_lower in {"127.0.0.1", "localhost"}
+            if not is_local_http and (scheme_lower != "https" or host_lower not in _get_allowed_repo_hosts()):
                 raise RuntimeError("Repository access token is only permitted for HTTPS allowlisted hosts.")
+            netloc_lower = (parsed_url.netloc or host_lower).lower()
             clone_env["GIT_CONFIG_COUNT"] = "1"
-            clone_env["GIT_CONFIG_KEY_0"] = f"http.https://{host_lower}/.extraheader"
-            clone_env["GIT_CONFIG_VALUE_0"] = f"Authorization: Bearer {access_token}"
+            clone_env["GIT_CONFIG_KEY_0"] = f"http.{scheme_lower}://{netloc_lower}/.extraheader"
+            clone_env["GIT_CONFIG_VALUE_0"] = build_git_basic_auth_header(host_lower, access_token)
         if not self.allow_local_test_repo:
             clone_env["GIT_ALLOW_PROTOCOL"] = "https"
+        else:
+            clone_env["GIT_ALLOW_PROTOCOL"] = "http:https:file"
         if "GIT_SSL_CAINFO" in os.environ:
             clone_env["GIT_SSL_CAINFO"] = os.environ["GIT_SSL_CAINFO"]
 

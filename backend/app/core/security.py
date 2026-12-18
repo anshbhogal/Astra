@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import time
@@ -7,6 +8,7 @@ from typing import Optional, Any, Dict, Tuple
 
 import jwt
 import redis.asyncio as aioredis
+import redis.exceptions as redis_exc
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 from fastapi import Depends, HTTPException, status
@@ -28,6 +30,16 @@ _redis_client: Optional[aioredis.Redis] = None
 _redis_client_loop_id: Optional[int] = None
 _redis_circuit_open_until: float = 0.0
 _REDIS_CIRCUIT_COOLDOWN_SECONDS: float = 8.0
+
+
+_TRANSIENT_REDIS_ERRORS = (
+    redis_exc.ConnectionError,
+    redis_exc.TimeoutError,
+    asyncio.TimeoutError,
+    ConnectionError,
+    TimeoutError,
+    OSError,
+)
 
 
 def trip_redis_circuit(cooldown_seconds: Optional[float] = None) -> None:
@@ -101,8 +113,12 @@ async def get_redis_client() -> Optional[aioredis.Redis]:
             _redis_client = client
             _redis_client_loop_id = current_loop_id
             _redis_circuit_open_until = 0.0
-        except Exception:
+        except _TRANSIENT_REDIS_ERRORS:
             trip_redis_circuit()
+            return None
+        except Exception:
+            _redis_client = None
+            _redis_client_loop_id = None
             return None
     return _redis_client
 
@@ -117,8 +133,10 @@ async def is_redis_available() -> bool:
     try:
         await redis.ping()
         return True
-    except Exception:
+    except _TRANSIENT_REDIS_ERRORS:
         trip_redis_circuit()
+        return False
+    except Exception:
         return False
 
 
@@ -193,8 +211,13 @@ async def verify_and_rotate_refresh_token(
     raw = None
     try:
         raw = await redis.get(key)
-    except Exception:
+    except _TRANSIENT_REDIS_ERRORS:
         trip_redis_circuit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to query session revocation cache"
+        )
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Failed to query session revocation cache"
@@ -314,8 +337,10 @@ async def get_current_user(
                     )
             except HTTPException:
                 raise
-            except Exception:
+            except _TRANSIENT_REDIS_ERRORS:
                 trip_redis_circuit()
+            except Exception:
+                pass
 
     user_id_str: str = payload.get("sub")
     if user_id_str is None:

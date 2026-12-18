@@ -504,10 +504,13 @@ async def test_ws6b_private_repo_token_rbac_env_only_and_redaction(
                     access_token=secret_pat,
                 )
 
+    from engine.analyzer.repo_cloner import build_git_basic_auth_header
+    expected_basic = build_git_basic_auth_header("github.com", secret_pat)
     assert all(secret_pat not in arg for arg in seen_cmd), f"Token leaked into git argv: {seen_cmd}"
     assert seen_env.get("GIT_CONFIG_COUNT") == "1"
     assert seen_env.get("GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
-    assert secret_pat in seen_env.get("GIT_CONFIG_VALUE_0", "")
+    assert seen_env.get("GIT_CONFIG_VALUE_0") == expected_basic
+    assert secret_pat not in seen_env.get("GIT_CONFIG_VALUE_0", ""), "Plaintext token must be base64 Basic encoded"
     assert secret_pat not in str(clone_err.value), "Token leaked in clone exception message!"
     assert secret_pat not in caplog.text, "Token leaked into application logs!"
 
@@ -556,6 +559,7 @@ def test_ws6b_redis_auth_validation_and_prod_artifacts():
             SANDBOX_SERVICE_TOKEN="prod_sandbox_token_override_1234567890_abcdef",
             WEBHOOK_ENCRYPTION_KEY=fernet_w,
             NOTIFICATION_ENCRYPTION_KEY=fernet_n,
+            REPO_TOKEN_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
             MODEL_SIGNING_KEY="prod_model_signing_key_with_high_entropy_xyz987",
             REDIS_URL="redis://redis:6379/0",
             DATABASE_URL="postgresql+asyncpg://astra_user:strong_prod_pw_999@postgres:5432/astra_db",

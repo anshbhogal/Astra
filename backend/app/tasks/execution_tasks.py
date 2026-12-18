@@ -1,6 +1,7 @@
 import time
 import uuid
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
@@ -8,7 +9,9 @@ from app.core.celery_app import celery_app
 from app.models.domain import (
     TestRun, TestCase, TestResult, TestRunStatus, TestOutcome, TestType
 )
-from sqlalchemy import select
+from sqlalchemy import select, update
+
+logger = logging.getLogger("astra.execution_tasks")
 
 from engine.models.test_spec import TestSpecification
 from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
@@ -39,27 +42,49 @@ async def execute_test_run_pipeline(
 
     try:
         async with TaskSessionLocal() as db:
-            stmt = select(TestRun).where(TestRun.id == test_run_id)
-            result = await db.execute(stmt)
-            run = result.scalar_one_or_none()
-
-            if not run:
+            claim_stmt = (
+                update(TestRun)
+                .where(TestRun.id == test_run_id, TestRun.status == TestRunStatus.PENDING)
+                .values(status=TestRunStatus.RUNNING, started_at=utc_now())
+            )
+            claim_res = await db.execute(claim_stmt)
+            if (claim_res.rowcount or 0) == 0:
+                existing = (
+                    await db.execute(select(TestRun).where(TestRun.id == test_run_id))
+                ).scalar_one_or_none()
+                if existing and existing.status in (TestRunStatus.STARTING, TestRunStatus.RUNNING):
+                    lost_res = await db.execute(
+                        update(TestRun)
+                        .where(
+                            TestRun.id == test_run_id,
+                            TestRun.status.in_([TestRunStatus.STARTING, TestRunStatus.RUNNING]),
+                        )
+                        .values(
+                            status=TestRunStatus.FAILED,
+                            error_message="worker lost: redelivered task aborted while test run was already RUNNING",
+                            completed_at=utc_now(),
+                        )
+                    )
+                    if (lost_res.rowcount or 0) > 0:
+                        await db.commit()
+                    logger.warning("TestRun %s marked FAILED (worker lost) on redelivery.", test_run_id)
+                else:
+                    status_val = getattr(getattr(existing, "status", None), "value", "NOT_FOUND")
+                    await db.rollback()
+                    logger.info(
+                        "Skipping TestRun %s (status=%s; claim rowcount=0).",
+                        test_run_id,
+                        status_val,
+                    )
                 return
-            if run.status in (
-                TestRunStatus.COMPLETED,
-                TestRunStatus.FAILED,
-                TestRunStatus.TIMED_OUT,
-                TestRunStatus.CANCELLED,
-                TestRunStatus.ENVIRONMENT_ERROR,
-            ):
+
+            await db.commit()
+            run = (await db.execute(select(TestRun).where(TestRun.id == test_run_id))).scalar_one_or_none()
+            if not run:
                 return
 
             try:
-                # Stage 1: STARTING
-                run.status = TestRunStatus.STARTING
-                run.started_at = utc_now()
-                await db.commit()
-
+                # Stage 1: EXECUTION
                 env_config = TargetEnvironmentConfig.from_dict(run.target_environment or {})
                 import os
                 import socket

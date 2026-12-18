@@ -8,7 +8,7 @@ import logging
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.webhook_crypto import decrypt_notification_target, encrypt_notification_target
@@ -34,23 +34,55 @@ class CICDService:
 
     async def process_webhook_event(self, event_id: uuid.UUID) -> Dict[str, Any]:
         """Orchestrates end-to-end CI pipeline execution for a verified webhook event."""
-        # 1. Fetch WebhookEventModel
-        stmt = select(WebhookEventModel).where(WebhookEventModel.id == event_id)
-        res = await self.db.execute(stmt)
-        webhook_event = res.scalar_one_or_none()
+        # 1. Atomically claim QUEUED webhook event
+        claim_res = await self.db.execute(
+            update(WebhookEventModel)
+            .where(
+                WebhookEventModel.id == event_id,
+                WebhookEventModel.processing_status.in_(["QUEUED", "PENDING"]),
+            )
+            .values(processing_status="PROCESSING")
+        )
+        if (claim_res.rowcount or 0) == 0:
+            existing = (
+                await self.db.execute(select(WebhookEventModel).where(WebhookEventModel.id == event_id))
+            ).scalar_one_or_none()
+            if existing and existing.processing_status in ("PROCESSING", "RUNNING"):
+                await self.db.execute(
+                    update(WebhookEventModel)
+                    .where(
+                        WebhookEventModel.id == event_id,
+                        WebhookEventModel.processing_status.in_(["PROCESSING", "RUNNING"]),
+                    )
+                    .values(processing_status="FAILED")
+                )
+                await self.db.commit()
+                logger.warning("WebhookEvent %s marked FAILED (worker lost) on redelivery.", event_id)
+                return {"status": "FAILED", "reason": "worker lost: webhook task redelivered while already PROCESSING"}
+            proc_status = getattr(existing, "processing_status", "NOT_FOUND")
+            await self.db.rollback()
+            logger.info(
+                "Skipping WebhookEvent %s (processing_status=%s; claim rowcount=0).",
+                event_id,
+                proc_status,
+            )
+            return {"status": "SKIPPED_ALREADY_TERMINAL", "event_id": str(event_id)}
+
+        await self.db.commit()
+        webhook_event = (
+            await self.db.execute(select(WebhookEventModel).where(WebhookEventModel.id == event_id))
+        ).scalar_one_or_none()
 
         if not webhook_event or not webhook_event.project_id:
             return {"status": "IGNORED", "reason": "Webhook event or project mapping not found."}
-        if webhook_event.processing_status in ("COMPLETED", "FAILED", "IGNORED", "SUPERSEDED"):
-            return {"status": "SKIPPED_ALREADY_TERMINAL", "event_id": str(event_id)}
-        webhook_event.processing_status = "PROCESSING"
-        await self.db.commit()
 
         # 2. Adapt to CIPipelineEvent
         headers = {"x-github-event": webhook_event.event_type, "x-github-delivery": webhook_event.delivery_id}
         pipeline_event = GitHubEventAdapter.adapt(webhook_event.payload_redacted, headers)
 
         if not pipeline_event:
+            webhook_event.processing_status = "IGNORED"
+            await self.db.commit()
             return {"status": "IGNORED", "reason": f"Event type '{webhook_event.event_type}' not configured for execution."}
 
         # 3. Pipeline Orchestrator State Machine & Concurrency Check
@@ -146,6 +178,7 @@ class CICDService:
                 comment_markdown=comment_md,
             )
 
+        webhook_event.processing_status = "PROCESSED"
         await orchestrator.transition_state(pipeline_run.id, CIPipelineStatus.COMPLETED)
 
         # 9. Trigger Isolated Celery Notification Tasks

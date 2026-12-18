@@ -7,10 +7,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import func, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.core.celery_app import celery_app
-from app.db.session import async_session_factory
+from app.core.config import settings
 from app.models.domain import (
     AnalysisStatus,
     CIPipelineRunModel,
@@ -24,22 +25,36 @@ from app.models.domain import (
     TestRunStatus,
 )
 
-DEFAULT_STUCK_JOB_AGE_SECONDS = 900
+TASK_TIME_LIMIT_SECONDS = 900
+STUCK_JOB_GRACE_SECONDS = 60
+DEFAULT_STUCK_JOB_AGE_SECONDS = TASK_TIME_LIMIT_SECONDS + STUCK_JOB_GRACE_SECONDS
 
 
 async def reap_stuck_jobs_async(
     db: Optional[AsyncSession] = None,
     max_age_seconds: int = DEFAULT_STUCK_JOB_AGE_SECONDS,
 ) -> int:
-    """Mark stale QUEUED/RUNNING background job rows older than max_age_seconds as FAILED."""
+    """Mark stale QUEUED/RUNNING background job rows older than max_age_seconds as FAILED.
+
+    Uses ``started_at`` (falling back to ``created_at`` when NULL or absent) plus 60s grace
+    beyond ``task_time_limit`` (900s + 60s = 960s default).
+    """
     owns_session = db is None
     if db is None:
-        async with async_session_factory() as session:
-            return await reap_stuck_jobs_async(db=session, max_age_seconds=max_age_seconds)
+        task_engine = create_async_engine(settings.DATABASE_URL, echo=False, poolclass=NullPool)
+        TaskSessionLocal = async_sessionmaker(bind=task_engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with TaskSessionLocal() as session:
+                return await reap_stuck_jobs_async(db=session, max_age_seconds=max_age_seconds)
+        finally:
+            await task_engine.dispose()
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=max_age_seconds)
-    msg = f"Marked FAILED by stuck-job reaper (exceeded task_time_limit={max_age_seconds}s)."
+    msg = (
+        f"Marked FAILED by stuck-job reaper "
+        f"(exceeded task_time_limit={TASK_TIME_LIMIT_SECONDS}s + {STUCK_JOB_GRACE_SECONDS}s grace)."
+    )
     reaped = 0
 
     specs = [

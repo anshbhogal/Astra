@@ -55,7 +55,7 @@ def decrypt_notification_target(ciphertext: Optional[str]) -> Optional[str]:
 
 
 def encrypt_repo_access_token(plaintext: str) -> str:
-    fernet = settings.get_effective_webhook_fernet()
+    fernet = settings.get_effective_repo_token_fernet()
     return fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
 
 
@@ -63,7 +63,7 @@ def decrypt_repo_access_token(ciphertext: Optional[str]) -> Optional[str]:
     if not ciphertext:
         return None
     try:
-        fernet = settings.get_effective_webhook_fernet()
+        fernet = settings.get_effective_repo_token_fernet()
         return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except (InvalidToken, ValueError, Exception):
         return None
@@ -276,8 +276,10 @@ async def enforce_failed_sig_limit(
             return
         except HTTPException:
             raise
-        except Exception:
+        except security_mod._TRANSIENT_REDIS_ERRORS:
             security_mod.trip_redis_circuit()
+        except Exception:
+            pass
 
     _enforce_failed_sig_limit(ip_key, canon_key, increment=increment)
 

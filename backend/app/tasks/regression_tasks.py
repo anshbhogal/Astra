@@ -4,8 +4,11 @@ import asyncio
 import uuid
 from typing import Dict, Any, Optional
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
 from app.core.celery_app import celery_app
-from app.db.session import async_session_factory
+from app.core.config import settings
 from app.services.regression_service import RegressionService
 
 
@@ -31,14 +34,19 @@ def analyze_regression_impact_task(
     project_id = uuid.UUID(project_id_str)
 
     async def _impl():
-        async with async_session_factory() as db:
-            service = RegressionService(db)
-            return await service.analyze_regression_impact(
-                project_id=project_id,
-                base_commit=base_commit,
-                target_commit=target_commit,
-                target_branch=target_branch,
-                diff_text=diff_text,
-            )
+        task_engine = create_async_engine(settings.DATABASE_URL, echo=False, poolclass=NullPool)
+        TaskSession = async_sessionmaker(bind=task_engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with TaskSession() as db:
+                service = RegressionService(db)
+                return await service.analyze_regression_impact(
+                    project_id=project_id,
+                    base_commit=base_commit,
+                    target_commit=target_commit,
+                    target_branch=target_branch,
+                    diff_text=diff_text,
+                )
+        finally:
+            await task_engine.dispose()
 
     return _run_async(_impl())

@@ -5,11 +5,14 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Dict, Any
 
+import logging
 from app.core.celery_app import celery_app
 from app.core.config import settings
 from app.models.domain import ProjectAnalysis, DiscoveredEndpoint, AnalysisStatus, AnalysisStage
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+
+logger = logging.getLogger("astra.analyzer_tasks")
 
 from engine.analyzer.repo_cloner import GitRepoCloner
 from engine.analyzer.file_scanner import FileScanner
@@ -34,27 +37,52 @@ async def execute_analysis_pipeline(analysis_id_str: str) -> None:
 
     try:
         async with TaskSessionLocal() as db:
-            stmt = select(ProjectAnalysis).where(ProjectAnalysis.id == analysis_id)
-            result = await db.execute(stmt)
-            analysis = result.scalar_one_or_none()
-
-            if not analysis:
+            claim_stmt = (
+                update(ProjectAnalysis)
+                .where(ProjectAnalysis.id == analysis_id, ProjectAnalysis.status == AnalysisStatus.QUEUED)
+                .values(
+                    status=AnalysisStatus.RUNNING,
+                    current_stage=AnalysisStage.CLONING,
+                    progress_percent=10,
+                    started_at=utc_now(),
+                )
+            )
+            claim_res = await db.execute(claim_stmt)
+            if (claim_res.rowcount or 0) == 0:
+                existing = (
+                    await db.execute(select(ProjectAnalysis).where(ProjectAnalysis.id == analysis_id))
+                ).scalar_one_or_none()
+                if existing and existing.status == AnalysisStatus.RUNNING:
+                    lost_res = await db.execute(
+                        update(ProjectAnalysis)
+                        .where(ProjectAnalysis.id == analysis_id, ProjectAnalysis.status == AnalysisStatus.RUNNING)
+                        .values(
+                            status=AnalysisStatus.FAILED,
+                            error_message="worker lost: redelivered task aborted while job was already RUNNING",
+                            completed_at=utc_now(),
+                        )
+                    )
+                    if (lost_res.rowcount or 0) > 0:
+                        await db.commit()
+                    logger.warning("ProjectAnalysis %s marked FAILED (worker lost) on redelivery.", analysis_id)
+                else:
+                    status_val = getattr(getattr(existing, "status", None), "value", "NOT_FOUND")
+                    await db.rollback()
+                    logger.info(
+                        "Skipping ProjectAnalysis %s (status=%s; claim rowcount=0).",
+                        analysis_id,
+                        status_val,
+                    )
                 return
-            if analysis.status in (
-                AnalysisStatus.COMPLETED,
-                AnalysisStatus.COMPLETED_WITH_WARNINGS,
-                AnalysisStatus.FAILED,
-                AnalysisStatus.CANCELLED,
-            ):
+
+            await db.commit()
+            analysis = (
+                await db.execute(select(ProjectAnalysis).where(ProjectAnalysis.id == analysis_id))
+            ).scalar_one_or_none()
+            if not analysis:
                 return
 
             try:
-                # Stage 1: CLONING
-                analysis.status = AnalysisStatus.RUNNING
-                analysis.current_stage = AnalysisStage.CLONING
-                analysis.progress_percent = 10
-                analysis.started_at = utc_now()
-                await db.commit()
 
                 from app.core.webhook_crypto import decrypt_repo_access_token
                 from app.models.domain import Project
