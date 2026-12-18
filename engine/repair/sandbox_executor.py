@@ -195,11 +195,6 @@ class SandboxExecutor:
             self.base_tests_dir = str(apr_root / "base_tests")
             self.junit_out_dir = str(apr_root / "junit_out")
             os.makedirs(self.base_tests_dir, exist_ok=True)
-            os.makedirs(self.junit_out_dir, exist_ok=True)
-            try:
-                os.chmod(self.junit_out_dir, 0o777)
-            except OSError:
-                pass
             self.uses_runner = True
         else:
             self.job_root_dir = tempfile.mkdtemp(prefix="astra_apr_")

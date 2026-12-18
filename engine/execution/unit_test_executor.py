@@ -12,7 +12,7 @@ import shutil
 import tempfile
 import time
 import uuid
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -151,12 +151,9 @@ class UnitTestExecutor:
         unit_job_id = f"unit_{uuid.uuid4().hex[:10]}"
         temp_fallback_dir: Optional[str] = None
         if scratch_base.is_dir():
-            junit_out_dir = scratch_base / "apr" / unit_job_id
-            junit_out_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(junit_out_dir, 0o777)
-            except OSError:
-                pass
+            apr_parent = scratch_base / "apr"
+            apr_parent.mkdir(parents=True, exist_ok=True)
+            junit_out_dir = apr_parent / unit_job_id
         else:
             temp_fallback_dir = tempfile.mkdtemp(prefix="astra_unit_junit_")
             junit_out_dir = Path(temp_fallback_dir)

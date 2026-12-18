@@ -374,7 +374,12 @@ def _get_host_scratch_root(client: docker.DockerClient) -> str:
     return SANDBOX_SCRATCH_ROOT
 
 
-def _resolve_scratch_subpath(raw_path: str, client: docker.DockerClient) -> Tuple[Path, str]:
+def _resolve_scratch_subpath(
+    raw_path: str,
+    client: docker.DockerClient,
+    *,
+    create_if_missing: bool = False,
+) -> Tuple[Path, str]:
     """
     Strictly jail a path under SANDBOX_SCRATCH_ROOT, rejecting '..', symlinks, and root itself.
     Returns (container_path, host_bind_source_path).
@@ -405,6 +410,9 @@ def _resolve_scratch_subpath(raw_path: str, client: docker.DockerClient) -> Tupl
         cur = cur / part
         if cur.is_symlink():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Symlinks are forbidden in sandbox workspace_path.")
+
+    if create_if_missing and not candidate_p.exists():
+        candidate_p.mkdir(parents=True, exist_ok=True)
 
     real_target = Path(os.path.realpath(str(candidate_p)))
     try:
@@ -536,7 +544,17 @@ def execute_sandbox(payload: SandboxExecutionRequest):
             volumes[host_overlay] = {"bind": f"/workspace/{rel_norm}", "mode": "ro"}
 
     if payload.output_path is not None:
-        _, host_out = _resolve_scratch_subpath(payload.output_path, client)
+        runner_out_dir, host_out = _resolve_scratch_subpath(
+            payload.output_path, client, create_if_missing=True
+        )
+        try:
+            os.chown(runner_out_dir, 10001, 1000)
+            os.chmod(runner_out_dir, 0o2770)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to configure sandbox output directory permissions: {exc}",
+            ) from exc
         volumes[host_out] = {"bind": "/junit_out", "mode": "rw"}
 
     container_env = payload.environment.copy() if payload.environment else {}

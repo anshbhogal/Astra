@@ -12,7 +12,7 @@ from pathlib import Path
 import shlex
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
 
 from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
 from engine.repair.patch_validator import PatchSanityResult, PatchValidator
