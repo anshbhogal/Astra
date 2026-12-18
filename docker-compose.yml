@@ -77,6 +77,7 @@ services:
       - ./frontend/nginx.prod.conf:/etc/astra/nginx.prod.conf:ro
       - ./ruff.toml:/etc/astra/ruff.toml:ro
       - ./.gitignore:/etc/astra/.gitignore:ro
+      - ./.env.example:/etc/astra/.env.example:ro
     networks:
       - astra_net
     depends_on:

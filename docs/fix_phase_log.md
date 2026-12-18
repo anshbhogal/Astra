@@ -474,3 +474,25 @@
 - Full Docker suite BEFORE `WS6b` commit (`efc0b68`): `625 passed, 4 xfailed, 48 warnings in 447.40s (0:07:27)`.
 - `tests/test_health.py`: `3 passed in 1.01s` (after failing-first `1 failed: assert 200 == 503`).
 - Full Docker suite AFTER J4 (`4f01b0e`): `626 passed, 4 xfailed, 43 warnings in 352.05s (0:05:52)` (**0 failed**).
+
+
+---
+
+## WS6c — Celery Role Split, Single Beat Scheduler, Atomic Task Idempotency, Narrow Circuit Breaker, Per-Host Git Basic Auth & Self-Hosted Prod CSP
+
+**Date:** 2026-12-18  
+**Commit:** `57cf11a` (`WS6c: Celery role split, single celery_beat, atomic claim & worker-lost, narrow circuit breaker, Git Basic auth & prod CSP`)
+
+**Implemented Items:**
+1. **Role-Split Celery Config:** `detect_celery_process_role()` & `configure_celery_for_role()` in `backend/app/core/celery_app.py` (`client` fast-fail publishing vs `worker`/`beat` `broker_connection_retry=True` unlimited retries). Verified live via `docker stop astra_redis` / `docker start astra_redis` without worker restart (`WORKER_STARTED_BEFORE == WORKER_STARTED_AFTER = 2026-12-18T01:49:32.560222158Z`).
+2. **Dedicated Single `celery_beat` & Grace-Period Reaper:** Added `celery_beat` service in `docker-compose.yml` & `docker-compose.prod.yml`; `reaper.py` uses `NullPool` per-call async engine (`TASK_TIME_LIMIT_SECONDS = 900`, `STUCK_JOB_GRACE_SECONDS = 60`, total `960s`) and uses `started_at` (with `created_at` fallback). Verified live beat reaping without manual API trigger.
+3. **Atomic Task-Start Claim & Worker-Lost Guard:** `analyzer_tasks.py`, `execution_tasks.py`, `generation_tasks.py`, `cicd_service.py`, `webhooks.py` execute atomic SQL `UPDATE ... WHERE status IN (...)` checking `rowcount`; redelivery against `RUNNING`/`PROCESSING` transitions to `FAILED` (`"worker lost..."`) and aborts. Fixed per-call `NullPool` async engines in `cicd_tasks.py`, `ml_tasks.py`, and `regression_tasks.py`.
+4. **Narrow Circuit Breaker & 503 Handling:** Scoped `TRANSIENT_QUEUE_ERRORS` & `_TRANSIENT_REDIS_ERRORS` in `celery_dispatch.py`, `security.py`, `permissions.py`, `webhook_crypto.py` strictly to connection/timeout errors; other exceptions re-raise as 500 with `request_id`.
+5. **Private-Repo Basic Auth & Dedicated Key:** `build_git_basic_auth_header()` in `engine/analyzer/repo_cloner.py` (`x-access-token`, `x-token-auth`, `oauth2` base64-encoded via `GIT_CONFIG_COUNT/KEY_0/VALUE_0`) with dedicated `REPO_TOKEN_ENCRYPTION_KEY` validator and startup warning in `config.py`. Verified against real local CGI `git-http-backend` Basic auth server & `/proc/<pid>/cmdline` check.
+6. **Self-Hosted Prod CSP & Loopback CORS Block:** Bundled `@fontsource/inter` & `@fontsource/jetbrains-mono`; removed Google Fonts & CDN entries; `nginx.prod.conf` uses `connect-src 'self' wss://$http_host`; `Settings.validate_production_secrets` rejects localhost/loopback `CORS_ORIGINS` outside dev/test/local. Verified live via Playwright against TLS `https://prod.astra.local:18443`.
+7. **Auth Diagnostics, `.gitignore` & `ruff.toml`:** Documented 3 Playwright `/auth/refresh` calls and `astra_user` schema; ignored host bind-mount stubs (`backend/benchmark_apps/`, `backend/docker-compose*.yml`) in `.gitignore`; added `ruff.toml` (`F401, F841, E712, S, B`) ignoring `E712` only for SQLAlchemy query/model/migration modules.
+
+**Verification:**
+- Failing-first `tests/security/test_ws6c_hardening.py`: `7 failed, 5 warnings in 2.71s`.
+- Passing security suite (`test_ws6c_hardening.py`, `test_ws6b_infra.py`, `test_ws1_config_hardening.py`): `22 passed, 8 warnings in 7.24s`.
+- Full Docker suite BEFORE commit `57cf11a`: `633 passed, 4 xfailed, 46 warnings in 417.65s (0:06:57)` (`0` failed, `0` skipped).
