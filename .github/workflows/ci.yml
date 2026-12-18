@@ -50,10 +50,14 @@ jobs:
           sys.exit(rc)
           "
 
-      - name: Run full ASTRA Docker test suite
+      - name: Run full ASTRA Docker test suite with per-package coverage floors
         run: >
           docker compose exec -T -e PYTHONPATH=/app backend
-          python -m pytest tests/ engine/tests/ --cov=app --cov=engine --cov-branch --cov-fail-under=70 -q --tb=short
+          sh -c "
+          python -m pytest tests/ engine/tests/ --cov=app --cov=engine --cov-branch --cov-report= -q --tb=short &&
+          coverage report --include='app/*' --fail-under=70 --precision=2 &&
+          coverage report --include='engine/*' --fail-under=75 --precision=2
+          "
 
       - name: Run sandbox_runner startup & socket-proxy tests
         run: docker compose exec -T sandbox_runner pytest /app/test_sandbox_startup.py -v

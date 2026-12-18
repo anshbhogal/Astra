@@ -240,55 +240,42 @@ def detect_unit_test_origin(
     return "GENERATED" if actual_sha == generated_sha256 else "USER"
 
 
-async def run_project_unit_tests(
-    db: AsyncSession, project_id: uuid.UUID, current_user: User
-) -> dict:
-    import hashlib as _hl
-    from app.models.domain import (
-        TestSuite, TestCase, TestRun, TestResult, TestRunStatus, TestOutcome, TestType, utc_now
-    )
-
-    project = await get_project_by_id(db, project_id, current_user)
-
-    repo_dir = None
+def _resolve_or_clone_unit_test_repo(project: Any) -> str:
+    """Resolve an existing local workspace for unit tests or clone the project repository."""
     candidates = [
         str(SCRATCH_BASE_DIR / str(project.id)),
         f"/app/workspaces/{project.id}/repository",
         str(SCRATCH_BASE_DIR / "lecturerag") if "lecturerag" in project.repository_url.lower() else None,
     ]
-    for c in candidates:
-        if c and os.path.exists(c):
-            repo_dir = c
-            break
+    for candidate in candidates:
+        if candidate and os.path.exists(candidate):
+            return candidate
 
-    if not repo_dir:
-        scratch_dir = str(SCRATCH_BASE_DIR / str(project.id))
-        from engine.analyzer.repo_cloner import GitRepoCloner
-        from app.core.webhook_crypto import decrypt_repo_access_token
-        cloner = GitRepoCloner()
-        repo_token = decrypt_repo_access_token(project.repo_access_token_encrypted)
-        clone_kwargs: Dict[str, Any] = {"branch": project.default_branch}
-        if repo_token:
-            clone_kwargs["access_token"] = repo_token
-        cloner.clone(
-            project.repository_url,
-            scratch_dir,
-            **clone_kwargs,
-        )
-        repo_dir = scratch_dir
+    scratch_dir = str(SCRATCH_BASE_DIR / str(project.id))
+    from engine.analyzer.repo_cloner import GitRepoCloner
+    from app.core.webhook_crypto import decrypt_repo_access_token
 
-    from engine.analyzer.function_extractor import FunctionExtractor
+    cloner = GitRepoCloner()
+    repo_token = decrypt_repo_access_token(project.repo_access_token_encrypted)
+    clone_kwargs: Dict[str, Any] = {"branch": project.default_branch}
+    if repo_token:
+        clone_kwargs["access_token"] = repo_token
+    cloner.clone(project.repository_url, scratch_dir, **clone_kwargs)
+    return scratch_dir
+
+
+async def _prepare_unit_test_suite(
+    db: AsyncSession,
+    project: Any,
+    analysis: Optional[ProjectAnalysis],
+    repo_dir: str,
+    contracts: list,
+):
+    """Synthesize or preserve edited unit tests and record the generated SHA-256 before execution."""
+    import hashlib as _hl
+    from app.models.domain import TestSuite
     from engine.execution.unit_test_executor import UnitTestExecutor
-    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
 
-    contracts = FunctionExtractor.extract_from_directory(repo_dir)
-    if not contracts:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No callable functions discovered in this repository for unit testing."
-        )
-
-    analysis = await get_latest_project_analysis(db, project_id, current_user)
     existing_suite = (
         await db.execute(
             select(TestSuite).where(
@@ -309,16 +296,12 @@ async def run_project_unit_tests(
         actual_sha = _hl.sha256(gen_path.read_bytes()).hexdigest()
         if stored_sha:
             if actual_sha != stored_sha:
-                # Developer modified the generated test file (e.g. via Code Studio); preserve & mark USER
                 reuse_existing = True
         else:
-            # File existed before ASTRA stored a generated hash
             preexisting_user_paths.add(gen_rel)
             reuse_existing = True
             generated_file_sha = None
 
-    # Generate tests and persist generated_test_sha256 BEFORE sandbox execution so an outage
-    # never leaves an untracked test_unit_astra.py attributed as USER on subsequent runs.
     gen_test_file, synth_skipped_count, synth_skipped_reasons = UnitTestExecutor.prepare_repo_tests(
         repo_dir,
         contracts,
@@ -342,84 +325,107 @@ async def run_project_unit_tests(
             existing_suite.generated_test_sha256 = generated_file_sha
         await db.commit()
 
-    try:
-        exec_result = UnitTestExecutor.run_prepared_tests(
-            repo_dir,
-            gen_test_file,
-            synth_skipped_count=synth_skipped_count,
-            synth_skipped_reasons=synth_skipped_reasons,
-        )
-        # Commit generated unit tests inside scratch git repo when freshly synthesized
-        repo_path_obj = Path(repo_dir)
-        dot_git_dir = repo_path_obj / ".git"
-        if not reuse_existing and dot_git_dir.is_dir():
-            import subprocess as _sub
-            clean_git_env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "LANG": os.environ.get("LANG", "C.UTF-8"),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": "/dev/null" if os.name != "nt" else os.devnull,
-                "GIT_TERMINAL_PROMPT": "0",
-            }
-            base_git = [
-                "git",
-                "-c", "core.fsmonitor=false",
-                "-c", "core.hooksPath=/dev/null",
-                "-c", "protocol.ext.allow=never",
-                f"--git-dir={dot_git_dir}",
-                f"--work-tree={repo_path_obj}",
-            ]
-            _sub.run(
-                [*base_git, "add", "--", "tests/generated/astra/conftest.py", "tests/generated/astra/test_unit_astra.py"],
-                capture_output=True, env=clean_git_env,
-            )
-            _sub.run(
-                [*base_git, "-c", "user.name=ASTRA Unit", "-c", "user.email=astra@local", "commit", "-m", "Add ASTRA generated unit test suite"],
-                capture_output=True, env=clean_git_env,
-            )
-    except (SandboxUnavailableError, SandboxRequestError) as exc:
-        from app.models.domain import TestSuite, TestRun, TestRunStatus, utc_now
+    return (
+        gen_test_file,
+        synth_skipped_count,
+        synth_skipped_reasons,
+        reuse_existing,
+        generated_file_sha,
+        preexisting_user_paths,
+    )
 
-        stmt_suite = select(TestSuite).where(
-            TestSuite.project_id == project.id,
-            TestSuite.name == "Multi-Layer Unit Test Suite",
-        )
-        suite = (await db.execute(stmt_suite)).scalar_one_or_none()
-        if not suite:
-            suite = TestSuite(
-                project_id=project.id,
-                analysis_id=analysis.id if analysis else None,
-                name="Multi-Layer Unit Test Suite",
-                description="Autonomous spec-grounded invariant and boundary unit test suite.",
-                total_cases=0,
-                version="1.0.0",
-                is_immutable=True,
-            )
-            db.add(suite)
-            await db.flush()
 
-        failed_run = TestRun(
+def _commit_generated_unit_tests(repo_dir: str) -> None:
+    """Commit newly generated unit tests inside the scratch git repo when present."""
+    import subprocess as _sub
+
+    repo_path_obj = Path(repo_dir)
+    dot_git_dir = repo_path_obj / ".git"
+    if not dot_git_dir.is_dir():
+        return
+    clean_git_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null" if os.name != "nt" else os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    base_git = [
+        "git",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "protocol.ext.allow=never",
+        f"--git-dir={dot_git_dir}",
+        f"--work-tree={repo_path_obj}",
+    ]
+    _sub.run(
+        [*base_git, "add", "--", "tests/generated/astra/conftest.py", "tests/generated/astra/test_unit_astra.py"],
+        capture_output=True, env=clean_git_env,
+    )
+    _sub.run(
+        [*base_git, "-c", "user.name=ASTRA Unit", "-c", "user.email=astra@local", "commit", "-m", "Add ASTRA generated unit test suite"],
+        capture_output=True, env=clean_git_env,
+    )
+
+
+async def _record_unit_test_sandbox_failure(
+    db: AsyncSession,
+    project: Any,
+    analysis: Optional[ProjectAnalysis],
+    current_user: User,
+    exc: Exception,
+) -> None:
+    """Persist a FAILED TestRun when the sandbox runner cannot execute unit tests."""
+    from app.models.domain import TestSuite, TestRun, TestRunStatus, utc_now
+
+    stmt_suite = select(TestSuite).where(
+        TestSuite.project_id == project.id,
+        TestSuite.name == "Multi-Layer Unit Test Suite",
+    )
+    suite = (await db.execute(stmt_suite)).scalar_one_or_none()
+    if not suite:
+        suite = TestSuite(
             project_id=project.id,
-            suite_id=suite.id,
-            status=TestRunStatus.FAILED,
-            total_tests=0,
-            passed_tests=0,
-            failed_tests=0,
-            error_tests=0,
-            duration_ms=0.0,
-            error_message=str(exc),
-            target_environment={"type": "SANDBOX_UNIT", "framework": "pytest", "isolation": "0_EGRESS"},
-            triggered_by=current_user.id,
-            completed_at=utc_now(),
+            analysis_id=analysis.id if analysis else None,
+            name="Multi-Layer Unit Test Suite",
+            description="Autonomous spec-grounded invariant and boundary unit test suite.",
+            total_cases=0,
+            version="1.0.0",
+            is_immutable=True,
         )
-        db.add(failed_run)
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE if isinstance(exc, SandboxUnavailableError) else status.HTTP_502_BAD_GATEWAY,
-            detail=f"Sandbox runner unavailable: {exc}",
-        ) from exc
+        db.add(suite)
+        await db.flush()
 
-    # 1. Cache latest unit run in ProjectAnalysis knowledge graph
+    failed_run = TestRun(
+        project_id=project.id,
+        suite_id=suite.id,
+        status=TestRunStatus.FAILED,
+        total_tests=0,
+        passed_tests=0,
+        failed_tests=0,
+        error_tests=0,
+        duration_ms=0.0,
+        error_message=str(exc),
+        target_environment={"type": "SANDBOX_UNIT", "framework": "pytest", "isolation": "0_EGRESS"},
+        triggered_by=current_user.id,
+        completed_at=utc_now(),
+    )
+    db.add(failed_run)
+    await db.commit()
+
+
+async def _persist_unit_test_execution(
+    db: AsyncSession,
+    project: Any,
+    analysis: Optional[ProjectAnalysis],
+    current_user: User,
+    repo_dir: str,
+    exec_result: Any,
+    reuse_existing: bool,
+    generated_file_sha: Optional[str],
+    preexisting_user_paths: set,
+) -> None:
+    """Persist unit test suite, cases, run outcomes, and failure analysis rows."""
     if analysis:
         kg = dict(analysis.knowledge_graph or {})
         kg["latest_unit_run"] = {
@@ -428,18 +434,17 @@ async def run_project_unit_tests(
             "failed_tests": exec_result.failed_tests,
             "duration_ms": exec_result.duration_ms,
             "exit_code": exec_result.exit_code,
-            "test_outcomes": exec_result.test_outcomes
+            "test_outcomes": exec_result.test_outcomes,
         }
         analysis.knowledge_graph = kg
 
-    # 2. Persist TestSuite & TestRun records for analytics & reports
     try:
         from app.models.domain import (
             TestSuite, TestCase, TestRun, TestResult, TestRunStatus, TestOutcome, TestType, utc_now
         )
         stmt_suite = select(TestSuite).where(
             TestSuite.project_id == project.id,
-            TestSuite.name == "Multi-Layer Unit Test Suite"
+            TestSuite.name == "Multi-Layer Unit Test Suite",
         )
         suite = (await db.execute(stmt_suite)).scalar_one_or_none()
         if not suite:
@@ -472,7 +477,7 @@ async def run_project_unit_tests(
             duration_ms=exec_result.duration_ms,
             target_environment={"type": "SANDBOX_UNIT", "framework": "pytest", "isolation": "0_EGRESS"},
             triggered_by=current_user.id,
-            completed_at=utc_now()
+            completed_at=utc_now(),
         )
         db.add(test_run)
         await db.flush()
@@ -492,7 +497,7 @@ async def run_project_unit_tests(
                 test_type=TestType.HAPPY_PATH,
                 execution_order=idx + 1,
                 specification={"nodeid": nodeid, "duration": t.get("duration", 0.0), "test_origin": test_origin},
-                depends_on=[]
+                depends_on=[],
             )
             db.add(test_case)
             await db.flush()
@@ -510,7 +515,7 @@ async def run_project_unit_tests(
                 response_data={"outcome": t.get("outcome")},
                 execution_time_ms=round(t.get("duration", 0.0) * 1000, 2),
                 assertion_failures=[t.get("crash_message")] if t.get("crash_message") else [],
-                error_message=t.get("crash_message")
+                error_message=t.get("crash_message"),
             )
             db.add(result_rec)
 
@@ -524,6 +529,62 @@ async def run_project_unit_tests(
     except Exception as e:
         import logging
         logging.getLogger("astra").warning(f"Could not persist unit test run to DB: {e}")
+
+
+async def run_project_unit_tests(
+    db: AsyncSession, project_id: uuid.UUID, current_user: User
+) -> dict:
+    from engine.analyzer.function_extractor import FunctionExtractor
+    from engine.execution.unit_test_executor import UnitTestExecutor
+    from engine.execution.sandbox_client import SandboxRequestError, SandboxUnavailableError
+
+    project = await get_project_by_id(db, project_id, current_user)
+    repo_dir = _resolve_or_clone_unit_test_repo(project)
+
+    contracts = FunctionExtractor.extract_from_directory(repo_dir)
+    if not contracts:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No callable functions discovered in this repository for unit testing.",
+        )
+
+    analysis = await get_latest_project_analysis(db, project_id, current_user)
+    (
+        gen_test_file,
+        synth_skipped_count,
+        synth_skipped_reasons,
+        reuse_existing,
+        generated_file_sha,
+        preexisting_user_paths,
+    ) = await _prepare_unit_test_suite(db, project, analysis, repo_dir, contracts)
+
+    try:
+        exec_result = UnitTestExecutor.run_prepared_tests(
+            repo_dir,
+            gen_test_file,
+            synth_skipped_count=synth_skipped_count,
+            synth_skipped_reasons=synth_skipped_reasons,
+        )
+        if not reuse_existing:
+            _commit_generated_unit_tests(repo_dir)
+    except (SandboxUnavailableError, SandboxRequestError) as exc:
+        await _record_unit_test_sandbox_failure(db, project, analysis, current_user, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE if isinstance(exc, SandboxUnavailableError) else status.HTTP_502_BAD_GATEWAY,
+            detail=f"Sandbox runner unavailable: {exc}",
+        ) from exc
+
+    await _persist_unit_test_execution(
+        db,
+        project,
+        analysis,
+        current_user,
+        repo_dir,
+        exec_result,
+        reuse_existing,
+        generated_file_sha,
+        preexisting_user_paths,
+    )
 
     return {
         "total_tests": exec_result.total_tests,
@@ -539,7 +600,7 @@ async def run_project_unit_tests(
         "using_edited_test_file": bool(reuse_existing),
         "test_outcomes": exec_result.test_outcomes,
         "raw_stdout": exec_result.raw_stdout,
-        "exit_code": exec_result.exit_code
+        "exit_code": exec_result.exit_code,
     }
 
 

@@ -11,7 +11,7 @@ import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
 from slowapi.util import get_remote_address
 from pydantic import BaseModel, ConfigDict
@@ -308,26 +308,8 @@ def _require_repair_defect(allowed_roles: Optional[List[UserRole]] = None):
     return Depends(_dep)
 
 
-@router.post("/defects/{defect_id}/trigger", response_model=RepairJobResponse, status_code=status.HTTP_201_CREATED)
-async def trigger_defect_repair(
-    defect_id: uuid.UUID,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    defect: G2Defect = _require_repair_defect(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
-):
-    """
-    Triggers an Automated Program Repair job for a defect.
-    Evaluates safety eligibility, freezes repair context, and records a repair job.
-    """
-    # 1. Resolved & authorized via _require_repair_defect dependency
-    proj = await get_project_or_403(
-        project_id=defect.project_id,
-        current_user=current_user,
-        db=db,
-        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER],
-    )
-
-    # 2. Check Eligibility & Target Location
+def _extract_defect_target_and_exception(defect: G2Defect) -> tuple[str, int, str, str]:
+    """Extract target file path, line number, exception type, and message from a defect."""
     target_file = "app/service.py"
     loc_line: Optional[int] = None
     if defect.description:
@@ -347,7 +329,6 @@ async def trigger_defect_repair(
         if line_match:
             line_number = int(line_match.group(1))
 
-    # Determine defect exception characteristics
     ex_type = "RuntimeError"
     ex_msg = defect.title or "Defect detected"
     if defect.description:
@@ -355,10 +336,7 @@ async def trigger_defect_repair(
         if ex_match:
             ex_type = ex_match.group(1)
             msg_match = re.search(r"[A-Za-z0-9_]+(?:Error|Exception):\s*(.*)", defect.description)
-            if msg_match:
-                ex_msg = msg_match.group(1).split("\n")[0]
-            else:
-                ex_msg = defect.title or ex_type
+            ex_msg = msg_match.group(1).split("\n")[0] if msg_match else (defect.title or ex_type)
 
     if (
         "zerodivision" in ex_type.lower()
@@ -368,103 +346,50 @@ async def trigger_defect_repair(
     ):
         ex_type = "ZeroDivisionError"
         ex_msg = "division by zero"
-    elif "null" in defect.title.lower() or "none" in defect.title.lower():
+    elif "null" in (defect.title or "").lower() or "none" in (defect.title or "").lower():
         ex_type = "AttributeError"
         ex_msg = "'NoneType' object has no attribute 'value'"
 
-    eligible, reason = RepairEligibilityPolicy.evaluate(
-        severity=defect.severity,
-        file_path=target_file,
-        exception_type=ex_type,
-    )
+    return target_file, line_number, ex_type, ex_msg
 
-    honest_commit_sha = (
-        defect.fingerprint
-        if (defect.fingerprint and len(defect.fingerprint) == 40)
-        else hashlib.sha1(f"defect:{defect.id}:{defect.defect_key}".encode(), usedforsecurity=False).hexdigest()
-    )
-    job = G2RepairJob(
-        id=uuid.uuid4(),
-        defect_id=defect.id,
-        project_id=defect.project_id,
-        source_commit_sha=honest_commit_sha,
-        base_branch="main",
-        status="LOCALIZING" if eligible else "FAILED",
-        trigger_type="MANUAL",
-        engine_version="2.0.0",
-        config_hash=compute_sha256_text(f"repair-config-{defect.id}"),
-        request_hash=compute_sha256_text(f"req-hash-{defect.defect_key}"),
-        failure_reason=reason if not eligible else None,
-        started_at=utc_now(),
-        created_at=utc_now(),
-    )
-    db.add(job)
-    await db.flush()
 
-    if not eligible:
-        await db.commit()
-        await db.refresh(job)
-        return job
+async def _mark_repair_job_failed(
+    db: AsyncSession, job: G2RepairJob, defect: G2Defect, reason: str
+) -> G2RepairJob:
+    """Persist a FAILED repair job state and return the refreshed ORM record."""
+    job.status = "FAILED"
+    job.failure_reason = reason
+    job.completed_at = utc_now()
+    defect.status = "REPAIR_FAILED"
+    await db.commit()
+    await db.refresh(job)
+    return job
 
-    # 3. Resolve Real Cloned Git Repository Workspace & Target Source File
-    repo_root = _resolve_project_repo_path(proj)
-    if repo_root is None:
-        job.status = "FAILED"
-        job.failure_reason = "No cloned git repository workspace found on disk for project; analyze or clone repository before triggering APR."
-        job.completed_at = utc_now()
-        defect.status = "REPAIR_FAILED"
-        await db.commit()
-        await db.refresh(job)
-        return job
 
-    target_rel = target_file.replace("\\", "/")
-    if target_rel.startswith("/workspace/"):
-        target_rel = target_rel[len("/workspace/"):]
-    target_rel = target_rel.lstrip("/")
-    target_path = (repo_root / target_rel).resolve()
-    if not target_path.is_relative_to(repo_root) or not target_path.is_file():
-        job.status = "FAILED"
-        job.failure_reason = f"Target source file '{target_rel}' not found inside cloned repository workspace."
-        job.completed_at = utc_now()
-        defect.status = "REPAIR_FAILED"
-        await db.commit()
-        await db.refresh(job)
-        return job
-
-    head_sha = _pinned_repo_git_rev_parse_head(repo_root)
-    if head_sha:
-        job.source_commit_sha = head_sha
-
-    failing_node_id = await _resolve_defect_test_node_id(defect, db)
-    if not failing_node_id:
-        job.status = "FAILED"
-        job.failure_reason = "Cannot trigger APR: no failing pytest node id found in linked test result or failure analysis records."
-        job.completed_at = utc_now()
-        defect.status = "REPAIR_FAILED"
-        await db.commit()
-        await db.refresh(job)
-        return job
-
-    with open(target_path, "r", encoding="utf-8") as f:
-        original_source = f.read()
-
+def _build_repair_context_for_defect(
+    defect: G2Defect,
+    job: G2RepairJob,
+    target_rel: str,
+    line_number: int,
+    original_source: str,
+    ex_type: str,
+    ex_msg: str,
+) -> tuple[RepairContext, str]:
+    """Pinpoint the fault AST node and freeze an immutable RepairContext snapshot."""
     pinpointed = ASTPinpointer().pinpoint(original_source, target_rel, target_line=line_number)
     func_name = pinpointed.enclosing_function_name if pinpointed and pinpointed.enclosing_function_name else "target_fn"
     source_snippet = pinpointed.statement_snippet if pinpointed and pinpointed.statement_snippet else ""
     ast_node_type = getattr(pinpointed, "ast_node_type", None) or ("Return" if "divide" in func_name else "Attribute")
-    target_file = target_rel
-    if pinpointed:
-        line_number = pinpointed.start_line
+    resolved_line = pinpointed.start_line if pinpointed else line_number
 
     fault_location = FaultLocationSnapshot(
-        file_path=target_file,
+        file_path=target_rel,
         function_name=func_name,
-        line_number=line_number,
+        line_number=resolved_line,
         ast_node_type=ast_node_type,
         source_snippet=source_snippet,
         confidence=0.95,
     )
-
     repair_context = RepairContext(
         defect_id=defect.id,
         project_id=defect.project_id,
@@ -476,7 +401,7 @@ async def trigger_defect_repair(
         test_definition_version_id=uuid.uuid4(),
         execution_attempt_id=uuid.uuid4(),
         test_result_id=uuid.uuid4(),
-        file_path=target_file,
+        file_path=target_rel,
         source_sha256=compute_sha256_text(original_source),
         fault_location=fault_location,
         failure_fingerprint=defect.fingerprint or compute_sha256_text(defect.defect_key),
@@ -487,31 +412,18 @@ async def trigger_defect_repair(
         assertion_snapshot={"invariant": "expected non-null attribute dereference"},
         environment_snapshot_hash=compute_sha256_text("env-snapshot-hash"),
     )
+    return repair_context, ast_node_type
 
-    # 4. Initialize Gemini Provider and Orchestrate Genuine Repair
-    gemini_provider: Optional[GeminiProvider] = None
-    if settings.GEMINI_API_KEY:
-        gemini_provider = GeminiProvider(
-            api_key=settings.GEMINI_API_KEY,
-            model=settings.GEMINI_MODEL,
-        )
 
-    synthesizer = LLMSynthesizer(provider=gemini_provider)
-    repair_service = RepairJobService(llm_synthesizer=synthesizer)
-
-    defect_test_cmd = f"python -m pytest {shlex.quote(failing_node_id)}"
-    regression_test_cmds = ["python -m pytest"]
-
-    exec_result = await repair_service.execute_repair(
-        repair_context=repair_context,
-        original_source=original_source,
-        repo_path=str(repo_root),
-        defect_test_cmd=defect_test_cmd,
-        regression_test_cmds=regression_test_cmds,
-        severity=defect.severity,
-    )
-
-    # 5. Persist Genuine Candidates & Verification Run Proofs
+async def _persist_repair_outcomes(
+    db: AsyncSession,
+    job: G2RepairJob,
+    defect: G2Defect,
+    repair_context: RepairContext,
+    ast_node_type: str,
+    exec_result: Any,
+) -> G2RepairJob:
+    """Persist repair candidates, verification rows, and final job/defect status."""
     for c in exec_result.all_candidates:
         cand_rec = G2RepairCandidate(
             id=c.candidate_id,
@@ -563,7 +475,6 @@ async def trigger_defect_repair(
             )
             db.add(verification)
 
-    # Update Job & Defect based on actual outcome
     if exec_result.selected_candidate:
         job.status = "COMPLETED"
         job.selected_candidate_id = exec_result.selected_candidate.candidate_id
@@ -579,6 +490,112 @@ async def trigger_defect_repair(
     await db.commit()
     await db.refresh(job)
     return job
+
+
+@router.post("/defects/{defect_id}/trigger", response_model=RepairJobResponse, status_code=status.HTTP_201_CREATED)
+async def trigger_defect_repair(
+    defect_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    defect: G2Defect = _require_repair_defect(allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER]),
+):
+    """
+    Triggers an Automated Program Repair job for a defect.
+    Evaluates safety eligibility, freezes repair context, and records a repair job.
+    """
+    proj = await get_project_or_403(
+        project_id=defect.project_id,
+        current_user=current_user,
+        db=db,
+        allowed_roles=[UserRole.ADMIN, UserRole.DEVELOPER],
+    )
+
+    target_file, line_number, ex_type, ex_msg = _extract_defect_target_and_exception(defect)
+    eligible, reason = RepairEligibilityPolicy.evaluate(
+        severity=defect.severity,
+        file_path=target_file,
+        exception_type=ex_type,
+    )
+
+    honest_commit_sha = (
+        defect.fingerprint
+        if (defect.fingerprint and len(defect.fingerprint) == 40)
+        else hashlib.sha1(f"defect:{defect.id}:{defect.defect_key}".encode(), usedforsecurity=False).hexdigest()
+    )
+    job = G2RepairJob(
+        id=uuid.uuid4(),
+        defect_id=defect.id,
+        project_id=defect.project_id,
+        source_commit_sha=honest_commit_sha,
+        base_branch="main",
+        status="LOCALIZING" if eligible else "FAILED",
+        trigger_type="MANUAL",
+        engine_version="2.0.0",
+        config_hash=compute_sha256_text(f"repair-config-{defect.id}"),
+        request_hash=compute_sha256_text(f"req-hash-{defect.defect_key}"),
+        failure_reason=reason if not eligible else None,
+        started_at=utc_now(),
+        created_at=utc_now(),
+    )
+    db.add(job)
+    await db.flush()
+
+    if not eligible:
+        await db.commit()
+        await db.refresh(job)
+        return job
+
+    repo_root = _resolve_project_repo_path(proj)
+    if repo_root is None:
+        return await _mark_repair_job_failed(
+            db, job, defect,
+            "No cloned git repository workspace found on disk for project; analyze or clone repository before triggering APR.",
+        )
+
+    target_rel = target_file.replace("\\", "/")
+    if target_rel.startswith("/workspace/"):
+        target_rel = target_rel[len("/workspace/"):]
+    target_rel = target_rel.lstrip("/")
+    target_path = (repo_root / target_rel).resolve()
+    if not target_path.is_relative_to(repo_root) or not target_path.is_file():
+        return await _mark_repair_job_failed(
+            db, job, defect,
+            f"Target source file '{target_rel}' not found inside cloned repository workspace.",
+        )
+
+    head_sha = _pinned_repo_git_rev_parse_head(repo_root)
+    if head_sha:
+        job.source_commit_sha = head_sha
+
+    failing_node_id = await _resolve_defect_test_node_id(defect, db)
+    if not failing_node_id:
+        return await _mark_repair_job_failed(
+            db, job, defect,
+            "Cannot trigger APR: no failing pytest node id found in linked test result or failure analysis records.",
+        )
+
+    with open(target_path, "r", encoding="utf-8") as f:
+        original_source = f.read()
+
+    repair_context, ast_node_type = _build_repair_context_for_defect(
+        defect, job, target_rel, line_number, original_source, ex_type, ex_msg
+    )
+
+    gemini_provider: Optional[GeminiProvider] = None
+    if settings.GEMINI_API_KEY:
+        gemini_provider = GeminiProvider(api_key=settings.GEMINI_API_KEY, model=settings.GEMINI_MODEL)
+
+    synthesizer = LLMSynthesizer(provider=gemini_provider)
+    repair_service = RepairJobService(llm_synthesizer=synthesizer)
+    exec_result = await repair_service.execute_repair(
+        repair_context=repair_context,
+        original_source=original_source,
+        repo_path=str(repo_root),
+        defect_test_cmd=f"python -m pytest {shlex.quote(failing_node_id)}",
+        regression_test_cmds=["python -m pytest"],
+        severity=defect.severity,
+    )
+    return await _persist_repair_outcomes(db, job, defect, repair_context, ast_node_type, exec_result)
 
 
 @router.get("/jobs/{job_id}", response_model=RepairJobResponse)
