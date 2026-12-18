@@ -496,3 +496,31 @@
 - Failing-first `tests/security/test_ws6c_hardening.py`: `7 failed, 5 warnings in 2.71s`.
 - Passing security suite (`test_ws6c_hardening.py`, `test_ws6b_infra.py`, `test_ws1_config_hardening.py`): `22 passed, 8 warnings in 7.24s`.
 - Full Docker suite BEFORE commit `57cf11a`: `633 passed, 4 xfailed, 46 warnings in 417.65s (0:06:57)` (`0` failed, `0` skipped).
+
+
+---
+
+## WS7 — Final Verification Gate & Deliverables A, B, C
+
+**Date:** 2026-12-18  
+**Commits:** `a42749d` (Deliverable B/C + WS6c log), `f41b4d3` (`NameError` bugfixes), `0147e21` (`requirements-dev.txt`, survivor-killer tests, 70% CI floor)
+
+### 1. Verification Gate Execution Summary (`0147e21`, Docker `astra_backend`)
+- **Run #1 (Branch Coverage + 70% CI floor):** `654 passed, 4 xfailed, 46 warnings in 450.82s (0:07:30)` — Overall combined coverage **`75.29%`** (`app/` `69.86%` [74.49% line, 512/1158 branches]; `engine/` non-test `76.82%` [80.76% line, 2056/3138 branches]; `ml/` `47.92%` [48.93% line, 135/308 branches]).
+- **Run #2 (Standard):** `654 passed, 4 xfailed, 46 warnings in 371.97s (0:06:11)`
+- **Run #3 (Standard):** `654 passed, 4 xfailed, 46 warnings in 384.38s (0:06:24)`
+- **Run #4 (Random Order global bucket):** `654 passed, 4 xfailed, 46 warnings in 353.71s (0:05:53)` (**0 failures, 0 skips, 0 flakes**).
+- **`astra_sandbox_runner` (`pytest /app/test_sandbox_startup.py`):** `9 passed, 1 warning in 0.70s`.
+- **CI Action (`ci/astra-action/test_astra_action.py`):** `2 passed in 0.13s`.
+- **PostgreSQL Parity (`astra_ws7_pgtest`):** `322 passed, 1 xfailed, 44 warnings, 1 expected-harness failure` (`test_conftest_blocks_direct_dev_database_session`, which intentionally checks that non-`test` DB names trigger the conftest guard).
+- **Static & Security Tools (`/tmp/ws7_tools`):**
+  - `bandit` (`app` + `engine` + `ml`, excluding `engine/tests`, 33,356 LOC): `2 High` (intentional `0o777` `junit_out_dir` chmod for uid-10001 sandbox writer), `6 Medium` (`0.0.0.0` string/port check, `ET.parse` on sandbox-isolated JUnit XML, `/tmp/pytest_cache` container CLI arg), `115 Low`.
+  - `mypy`: Uncovered 3 real latent `NameError` bugs (`analyzer_service.py` missing `Dict` + stale `exec_result`/`test_run`; `execution.py` missing `HTTPException`; `health_checker.py` missing `Optional`), all fixed in `f41b4d3` with permanent tests.
+  - `pip-audit`: `39 known vulnerabilities in 4 packages` (`cryptography 44.0.3`, `pip 24.0`, `setuptools 79.0.1`, `starlette 0.38.6`) — base image / dependency upgrades noted under Residual Risk.
+  - `ruff --select S,B,BLE` (incl. tests): `1400` findings; `ruff.toml` on `/app/app /app/engine /app/ml` (container path): `506` findings (`250 B008` FastAPI `Depends()`, `44 S110`, etc.).
+  - `vulture --min-confidence 80` & `radon cc -s -n C` ran cleanly and logged top complexity hotspots (`AnalyticsService.get_project_analytics` F-69, `trigger_defect_repair` F-57, `FailureAnalysisService.analyze_run_failures` F-46).
+- **Resource Limits & Recall:** `200 × 900 KB` (`919,147 B`/file) scanned in `0.202s` and extracted (`50` contracts cap) in `15.982s` (`peak_rss_mb=31.3 MiB`); `300 MB` blob clone aborted cleanly by size watchdog (`50 MB` limit) in `14.13s` (`dest_exists=False`); `benchmark_apps` recall `47/51 (92.2% overall)`, `47/47 (100% direct)`.
+- **Mutation Spot-Check (`/tmp/ws7_mut`, 18 targeted mutants across 6 modules):** Initial `12/18` (`66.7%`) killed; after adding survivor-killer tests (`test_ws7_kill_surviving_mutants_path_conftest_ssrf` in `0147e21`), **`15/18` (`83.3%`)** killed (remaining 3 are equivalent/redundant belt-and-suspenders guards).
+- **Live Failure Injection:** Verified `docker stop astra_redis` (`503` admin/analyze + circuit breaker `22ms` + DB `FAILED`, reads `200`), `docker stop astra_postgres` (`503` readiness, generic `500`), `docker stop astra_sandbox_runner` (`503` unit-tests, DB `FAILED`, `0` orphan containers), and `docker kill astra_celery` (`RUNNING` row reaped to `FAILED` automatically by `celery_beat`).
+- **Linux/WSL2 Mock-Network Probe (`astra_sandbox_net`):** Internal Compose DNS (`postgres`, `redis`, `backend`, `sandbox_runner`, `docker_socket_proxy`) failed with `gaierror`; direct RFC1918 bridge IPs (`172.28.0.2:5432`, `172.28.0.3:6379`), `host.docker.internal`, and external DNS (`1.1.1.1:53`) connected (`172.28.0.4:8000` timed out).
+- **Deliverables B & C:** Seeded PostgreSQL `0018_soft_deletes -> 0023_fk_indexes_and_repo_token` + `downgrade -1` + `upgrade head` + `alembic check` clean; `docs/UPGRADE_NOTES.md`, `.env.example`, `backend/requirements-dev.txt`, `.github/workflows/ci.yml`, and `backend/tests/security/test_ws7_upgrade_and_env.py` (`21 passed`).
