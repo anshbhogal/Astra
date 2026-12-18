@@ -62,11 +62,24 @@ def _collect_dep_names(dependant, out: list[str]) -> None:
         _collect_dep_names(dep, out)
 
 
+def _iter_routes(application):
+    """Yield flat route / route-context entries across Starlette/FastAPI versions."""
+    for route in application.routes:
+        if hasattr(route, "effective_route_contexts"):
+            for ctx in route.effective_route_contexts():
+                yield ctx
+        else:
+            yield route
+
+
 def test_all_routes_require_auth_unless_allowlisted():
     """Every non-allowlisted HTTP/WebSocket route in app.routes must carry an authentication dependency."""
     missing_auth = []
-    for route in app.routes:
-        if isinstance(route, APIRoute):
+    checked = 0
+    for route in _iter_routes(app):
+        orig = getattr(route, "original_route", route)
+        if isinstance(orig, APIRoute):
+            checked += 1
             dep_names: list[str] = []
             _collect_dep_names(route.dependant, dep_names)
             has_auth = any("get_current_user" in d or "OAuth2PasswordBearer" in d for d in dep_names)
@@ -77,12 +90,14 @@ def test_all_routes_require_auth_unless_allowlisted():
                     continue
                 if not has_auth:
                     missing_auth.append((method, route.path))
-        elif isinstance(route, APIWebSocketRoute):
+        elif isinstance(orig, APIWebSocketRoute):
+            checked += 1
             dep_names = []
             _collect_dep_names(route.dependant, dep_names)
             if not any("get_current_user" in d for d in dep_names):
                 missing_auth.append(("WS", route.path))
 
+    assert checked >= 80, f"Expected >= 80 API routes, only inspected {checked}"
     assert not missing_auth, f"Routes missing authentication dependency: {missing_auth}"
 
 
@@ -465,8 +480,9 @@ async def test_cross_tenant_matrix_blocks_every_path_param_route(
     tested = 0
 
     try:
-        for route in app.routes:
-            if not isinstance(route, APIRoute) or not route.param_convertors:
+        for route in _iter_routes(app):
+            orig = getattr(route, "original_route", route)
+            if not isinstance(orig, APIRoute) or not route.param_convertors:
                 continue
             for method in sorted(route.methods or []):
                 if method in {"HEAD", "OPTIONS"}:
@@ -547,10 +563,12 @@ async def test_project_viewer_blocked_from_all_mutating_routes(
     prev_enabled = limiter.enabled
     limiter.enabled = False
     failures = []
+    mutating_checked = 0
 
     try:
-        for route in app.routes:
-            if not isinstance(route, APIRoute):
+        for route in _iter_routes(app):
+            orig = getattr(route, "original_route", route)
+            if not isinstance(orig, APIRoute):
                 continue
             for method in sorted(route.methods or []):
                 if method not in {"POST", "PUT", "PATCH", "DELETE"}:
@@ -584,18 +602,21 @@ async def test_project_viewer_blocked_from_all_mutating_routes(
 
                 # Project/child routes tested with project VIEWER (whose global role is DEVELOPER!)
                 if route.param_convertors and not route.path.startswith("/api/v1/admin/"):
+                    mutating_checked += 1
                     resp = await client.request(method, resolved, headers=headers_v)
                     if resp.status_code != 403:
                         failures.append(("project_viewer", method, route.path, resp.status_code, resp.text[:120]))
 
                 # Global VIEWER tested on global/admin mutating routes
                 if not route.param_convertors or route.path.startswith("/api/v1/admin/"):
+                    mutating_checked += 1
                     resp_g = await client.request(method, resolved, headers=headers_gv)
                     if resp_g.status_code != 403:
                         failures.append(("global_viewer", method, route.path, resp_g.status_code, resp_g.text[:120]))
     finally:
         limiter.enabled = prev_enabled
 
+    assert mutating_checked >= 25
     assert not failures, f"VIEWER allowed or returned non-403 on mutating routes: {failures}"
 
 

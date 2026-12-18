@@ -1,0 +1,6 @@
+# Dated vulnerability allowlist for pip-audit CI enforcement.
+# Format (one entry per line, no blank allowlists without an expiration date):
+#   <VULN_ID> | expires=YYYY-MM-DD | reason
+#
+# Currently empty: upgraded cryptography>=51.0.1, fastapi>=0.168.3, pip>=26.3.1,
+# and setuptools>=84.2.1 resolve all previously reported CVEs (39 -> 0).

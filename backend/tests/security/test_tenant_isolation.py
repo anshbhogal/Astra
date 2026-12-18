@@ -11,11 +11,19 @@ from app.core.security import get_password_hash, create_access_token
 def get_project_routes():
     """Discover all GET endpoints in the FastAPI app containing {project_id}, including child-id routes."""
     routes = []
-    for route in app.routes:
+    flat = []
+    for r in app.routes:
+        if hasattr(r, "effective_route_contexts"):
+            flat.extend(r.effective_route_contexts())
+        else:
+            flat.append(r)
+    for route in flat:
         if hasattr(route, "path") and "{project_id}" in route.path and hasattr(route, "methods"):
             if "GET" in route.methods:
                 routes.append(route.path)
-    return sorted(list(set(routes)))
+    result = sorted(list(set(routes)))
+    assert result, "Expected non-empty {project_id} GET route list from app.routes"
+    return result
 
 
 def _resolve_project_route(route_template: str, project_id: uuid.UUID) -> str:

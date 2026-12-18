@@ -24,9 +24,34 @@ jobs:
       - name: Run database migrations cleanly
         run: docker compose exec -T backend alembic upgrade head
 
-      - name: Install dev coverage dependencies and run full ASTRA Docker test suite
+      - name: Install dev tooling and enforce pip-audit security check
+        run: |
+          docker compose exec -T backend pip install --quiet -r /app/requirements-dev.txt
+          docker compose exec -T backend python -c "
+          import datetime, pathlib, subprocess, sys
+          today = datetime.date.today()
+          ignores = []
+          allowlist = pathlib.Path('/app/.pip-audit-allowlist.txt')
+          if allowlist.exists():
+              for raw in allowlist.read_text(encoding='utf-8').splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith('#'):
+                      continue
+                  parts = [p.strip() for p in line.split('|')]
+                  vuln_id = parts[0]
+                  exp_part = [p for p in parts[1:] if p.startswith('expires=')]
+                  if not exp_part:
+                      raise SystemExit(f'pip-audit allowlist entry {vuln_id} missing expires=YYYY-MM-DD')
+                  exp_date = datetime.date.fromisoformat(exp_part[0].split('=', 1)[1])
+                  if exp_date < today:
+                      raise SystemExit(f'pip-audit allowlist entry {vuln_id} expired on {exp_date}')
+                  ignores.extend(['--ignore-vuln', vuln_id])
+          rc = subprocess.call(['pip-audit', '--vulnerability-service', 'osv', '--progress-spinner', 'off', *ignores])
+          sys.exit(rc)
+          "
+
+      - name: Run full ASTRA Docker test suite
         run: >
-          docker compose exec -T backend pip install --quiet -r /app/requirements-dev.txt &&
           docker compose exec -T -e PYTHONPATH=/app backend
           python -m pytest tests/ engine/tests/ --cov=app --cov=engine --cov-branch --cov-fail-under=70 -q --tb=short
 

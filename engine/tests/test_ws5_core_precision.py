@@ -437,10 +437,16 @@ def test_ws5_b_benchmark_apps_recall():
 
     for svc in ("auth_service", "banking_service", "ecommerce_service", "student_service"):
         mod = importlib.import_module(f"benchmark_apps.{svc}.app")
+        flat_routes = []
+        for r in mod.app.routes:
+            if hasattr(r, "effective_route_contexts"):
+                flat_routes.extend(r.effective_route_contexts())
+            else:
+                flat_routes.append(r)
         gt = {
             (m, r.path)
-            for r in mod.app.routes
-            if isinstance(r, APIRoute)
+            for r in flat_routes
+            if isinstance(getattr(r, "original_route", r), APIRoute)
             for m in (r.methods - {"HEAD", "OPTIONS"})
         }
         # base_app.py creates the shared ("GET", "/health") route outside {svc}/

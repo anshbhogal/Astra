@@ -284,6 +284,9 @@ async def enforce_failed_sig_limit(
     _enforce_failed_sig_limit(ip_key, canon_key, increment=increment)
 
 
+_HTTP_413 = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
+
+
 async def read_bounded_webhook_body(
     request: Request,
     max_bytes: int = WEBHOOK_MAX_BODY_BYTES,
@@ -294,7 +297,7 @@ async def read_bounded_webhook_body(
         try:
             if int(raw_len) > max_bytes:
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    status_code=_HTTP_413,
                     detail="Webhook payload exceeds 5 MB limit.",
                 )
         except ValueError:
@@ -308,7 +311,7 @@ async def read_bounded_webhook_body(
         total += len(chunk)
         if total > max_bytes:
             raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status_code=_HTTP_413,
                 detail="Webhook payload exceeds 5 MB limit.",
             )
         chunks.append(chunk)

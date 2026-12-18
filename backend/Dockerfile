@@ -19,7 +19,8 @@ RUN git config --system --add safe.directory "*"
 
 # Copy requirements and install python packages
 COPY requirements.txt .
-RUN pip install --no-cache-dir --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org -r requirements.txt
+RUN python -m pip install --no-cache-dir --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org --upgrade "pip>=26.3.1" "setuptools>=84.2.1" && \
+    pip install --no-cache-dir --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org -r requirements.txt
 
 # Create unprivileged application user and set permissions
 RUN groupadd -g 1000 appuser && \
