@@ -1,5 +1,5 @@
 import httpx
-from typing import Tuple
+from typing import Optional, Tuple
 from engine.models.target_env import TargetEnvironmentConfig
 from engine.security.ssrf_protector import SSRFProtector, SSRFValidationError
 

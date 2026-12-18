@@ -1,7 +1,7 @@
 import os
 import uuid
 from pathlib import Path
-from typing import Tuple, List, Optional
+from typing import Any, Dict, Tuple, List, Optional
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -168,9 +168,9 @@ async def get_analysis_functions(
     import os
     repo_dir = None
     candidates = [
-        f"/app/scratch/{project.id}",
+        str(SCRATCH_BASE_DIR / str(project.id)),
         f"/app/workspaces/{project.id}/repository",
-        "/app/scratch/lecturerag" if "lecturerag" in project.repository_url.lower() else None
+        str(SCRATCH_BASE_DIR / "lecturerag") if "lecturerag" in project.repository_url.lower() else None
     ]
     for c in candidates:
         if c and os.path.exists(c):
@@ -179,7 +179,7 @@ async def get_analysis_functions(
 
     if not repo_dir:
         # Clone repo to scratch if needed
-        scratch_dir = f"/app/scratch/{project.id}"
+        scratch_dir = str(SCRATCH_BASE_DIR / str(project.id))
         from engine.analyzer.repo_cloner import GitRepoCloner
         from app.core.webhook_crypto import decrypt_repo_access_token
         cloner = GitRepoCloner()
@@ -207,12 +207,6 @@ async def get_analysis_functions(
         kg["functions"] = func_dicts
         kg["function_count"] = len(func_dicts)
         analysis.knowledge_graph = kg
-        await db.flush()
-        if exec_result.failed_tests > 0 or exec_result.exit_code != 0:
-            from app.services.analysis_service import FailureAnalysisService
-            fa_service = FailureAnalysisService(db)
-            await fa_service.analyze_run_failures(project.id, test_run.id)
-
         await db.commit()
 
     return func_dicts

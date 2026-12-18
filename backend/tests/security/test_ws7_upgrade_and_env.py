@@ -283,3 +283,67 @@ async def test_upgrade_path_stale_or_prefixed_jwt_rejected_401(db_session, clien
     stale_token = create_access_token(user.id, token_version=1)
     resp = await client.get("/api/v1/projects/", headers={"Authorization": f"Bearer {stale_token}"})
     assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_ws7_get_analysis_functions_and_sandbox_start_errors_no_nameerror(
+    db_session, client, tmp_path, monkeypatch
+):
+    """Regression guard for NameError bugs caught by WS7 mypy scan."""
+    from engine.execution.sandbox_client import SandboxUnavailableError
+    from app.services import analyzer_service
+    from app.services.sandbox_server_service import SandboxServerService
+
+    user = User(
+        id=uuid.uuid4(),
+        email=f"mypy-{uuid.uuid4().hex[:6]}@astra.local",
+        full_name="Mypy User",
+        hashed_password=get_password_hash("StrongPass!123"),
+        role=UserRole.DEVELOPER,
+        is_active=True,
+        is_approved=True,
+    )
+    project = Project(
+        id=uuid.uuid4(),
+        name="MypyProj",
+        repository_url="https://github.com/org/mypy-app",
+        language_framework=LanguageFramework.PYTHON_FASTAPI,
+        owner_id=user.id,
+    )
+    repo_dir = tmp_path / str(project.id)
+    repo_dir.mkdir()
+    (repo_dir / "mod.py").write_text("def hello(x: int) -> int:\n    return x\n", encoding="utf-8")
+
+    analysis = ProjectAnalysis(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        repository_url="https://github.com/org/mypy-app",
+        status="COMPLETED",
+        knowledge_graph={"nodes": [], "edges": []},
+    )
+    db_session.add_all([user, project, analysis])
+    await db_session.commit()
+
+    monkeypatch.setattr(analyzer_service, "SCRATCH_BASE_DIR", tmp_path)
+    funcs = await analyzer_service.get_analysis_functions(db_session, project.id, user)
+    assert len(funcs) == 1 and funcs[0]["qualified_name"] == "hello"
+
+    from engine.executor.health_checker import HealthChecker
+    from engine.models.target_env import EnvironmentType, TargetEnvironmentConfig
+
+    ok, msg = await HealthChecker.check_health(
+        TargetEnvironmentConfig(base_url="http://169.254.169.254", environment_type=EnvironmentType.EXTERNAL)
+    )
+    assert ok is False and "SSRF" in msg
+
+    async def _fail_start(*_a, **_kw):
+        raise SandboxUnavailableError("runner down")
+
+    monkeypatch.setattr(SandboxServerService, "start_server", _fail_start)
+    token = create_access_token(user.id, token_version=user.token_version)
+    resp = await client.post(
+        f"/api/v1/projects/{project.id}/sandbox/start",
+        json={"mode": "HYBRID"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 503
