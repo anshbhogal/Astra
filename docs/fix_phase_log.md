@@ -375,3 +375,102 @@
 - Benchmark recall (`test_ws5_b_benchmark_apps_recall`): `47/51 = 0.922 >= 0.90` overall (`47/47 = 1.000 >= 0.98` direct).
 - Targeted WS5 tests (`engine/tests/test_ws5_core_precision.py`: `10 passed`; `backend/tests/test_ws5_api_precision.py`: `1 passed`; `tests/test_phase12_apr_api.py` + WS5: `19 passed`).
 - Full Docker suite BEFORE commit: `599 passed, 4 xfailed, 36 warnings in 399.13s (0:06:39)` (**0 failed, 0 skipped**).
+
+
+---
+
+## WS5b — Security, Provenance, Multi-Mount Precision & Synthesizer Hardening
+
+**Date:** 2026-12-17  
+**Implemented Items:**
+1. **Webhook Failed-Signature Limiter (`backend/app/core/webhook_crypto.py`):** Replaced unbounded IP dict with `OrderedDict` LRU buckets bounded to `_FAILED_SIG_BUCKET_MAX_ENTRIES = 10_000`; enforced `20/min` per `(client_ip, project_id)` and `200/min` global per `client_ip`. Failing Project A 30 times leaves Project B unaffected for the same client IP.
+2. **DB `generated_test_sha256` Attribution (`backend/app/models/domain.py`, `0022_test_suite_generated_sha256`, `analyzer_service.py`, `unit_test_executor.py`, `code_editor.py`, `schemas/analyzer.py`):** Added nullable `TestSuite.generated_test_sha256`, removed git-author fallback in `detect_unit_test_origin` so `GENERATED` requires matching current file SHA-256 against the DB hash, preserved developer edits to `tests/generated/astra/test_unit_astra.py` on re-run (`USER`), documented Code Studio commits (`current_user.full_name` / `current_user.email`), and surfaced `generation_scope = "contract_smoke"`.
+3. **Mock-Server Port Restrictions (`backend/app/services/sandbox_server_service.py`, `backend/app/schemas/execution.py`, `sandbox_runner/main.py`):** Restricted mock-server ports to `SANDBOX_MOCK_PORT_MIN=20000..SANDBOX_MOCK_PORT_MAX=29999` and explicitly rejected compose published ports (`5432, 5433, 6379, 8000, 8001, 3000, 2375`).
+4. **Multi-Mount Router Resolution (`engine/analyzer/endpoint_extractor.py`):** Updated `_build_router_resolution` / `_resolve_node` / `_parse_decorator` to resolve all parent mounts and emit one `APIEndpoint` per mount prefix instead of silently taking `parents[0]`. Verified multi-prefix `/v1/items`, `/v2/items` and same-file `create_app()` nested `@custom.get` extraction.
+5. **Synthesizer Fuzzing Hardening (`engine/generator/unit_test_synthesizer.py`):** Added `MAX_ANNOTATION_CHARS = 2048`, `MAX_AST_DEPTH = 32`, `MAX_LITERAL_CHOICES = 64`, recursion/memory exception guards in `_parse_annotation_ast`, and `_render_safe_literal` constant-only validation (eliminating `ast.unparse` execution of arbitrary `Literal[__import__('os')...]` nodes). Confirmed `REPO_ROOT = Path('/workspace')` inside container runs and `< 1.0s` execution under adversarial fuzzing.
+
+**Verification:**
+- Migration `0022_test_suite_generated_sha256` applied (`alembic upgrade head`).
+- `astra_sandbox_runner` rebuilt & verified: `9 passed, 1 warning in 0.38s`.
+- Runtime isolation suite: `12 passed, 1 xfailed, 2 warnings in 12.03s`.
+- Full Docker suite BEFORE commit: `605 passed, 4 xfailed, 35 warnings in 320.06s (0:05:20)`.
+
+
+---
+
+## WS6a — Frontend Honesty & Surfacing, In-Memory Auth & CSP, ML Hardening & Provenance, Docs Gating
+
+**Date:** 2026-12-17  
+**Implemented Items:**
+- **(A) Frontend Honesty & Surfacing:** Updated `backend/app/api/v1/repair.py` (`CandidateResponse` & `list_defect_candidates`) to expose `defect_test_origin`, `defect_test_passed`, `sanity_result`, `regressions_count`, `verified`, `plausible` strictly from `G2RepairVerification`/`G2Defect`; updated `RootCauseInspectorModal.tsx` to render only backend-provided verification fields, show `Not verified` when absent, remove `|| 0.92`, and use origin-aware test wording (`Passes the generated/user test`). Removed hardcoded fallback matrix & hardcoded `detectedBugIds` from `BenchmarkEvaluationPage.tsx` (`BenchmarkMatrixTable.tsx` now displays an explicit empty state + `Simulated` badge). Restored and wired `PriorityHeatmapCard.tsx` in `TestSuitesRunsPanel.tsx` displaying `modelType`, `isTrained`, and `trainingDataNature` from `/projects/{id}/ml/prioritize`. Removed stale `llama3.1` from `LLMConfigDrawer.tsx`. Fixed `ProjectDetail.tsx` endpoint/function catalog unwrapping (`res.data?.items`), passed `graph.stats` + `graph_schema_version` + `prefix_unresolved` through `backend/app/api/v1/analyzer.py`, and surfaced badges for `prefix_unresolved` (`DiscoveredEndpointsTable.tsx`), `ScanStats` + 50-contract cap (`AnalysisStageCard.tsx`, `DiscoveredFunctionsTable.tsx`), `ambiguous_calls`, and JS/TS call-edge notice (`KnowledgeGraphVisualizer.tsx`).
+- **(B) In-Memory Auth & Nginx CSP:** Removed all `localStorage` access-token storage from `authStore.ts` and `api.ts`; added startup `/auth/refresh` cookie bootstrap in `App.tsx`/`authStore.ts`; marked refresh cookies `Secure` on HTTPS (`X-Forwarded-Proto: https` or `https` scheme) as well as `production` in `backend/app/api/v1/auth.py`. Moved theme initialization script to `/theme-init.js` (`frontend/public/theme-init.js`), added `Content-Security-Policy` (without `script-src 'unsafe-inline'`, with `frame-ancestors 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `X-Frame-Options` across `frontend/nginx.conf` (including `/assets/`).
+- **(C) ML Path/Integrity Hardening & Flakiness Batching:** Enforced strict UUID `project_id`, `^[A-Za-z0-9._-]{1,32}$` `version`, resolved `model_dir` jail, and `.sha256` sidecar digest verification before `joblib.load` in `ml/prioritization/prioritizer.py`. Dropped dead constant `code_churn_score` from runtime `FEATURE_COLUMNS` and `DatasetBuilder`. Batched `MLService.evaluate_project_flakiness` into constant grouped SQL queries (`<= 4 SELECTs`). Exposed `model_type`, `is_trained`, `training_data_nature` on ML API responses and added `"provenance": "SIMULATED"` to `ml/benchmark_data/v2_validated/evaluation_results.json`.
+- **(D) Docs Gating:** Added `create_app(environment=...)` in `backend/app/main.py` disabling `/docs`, `/redoc`, and `/api/v1/openapi.json` whenever `ENVIRONMENT != "development"` while preserving module-level `unhandled_exception_handler`.
+
+**Verification:**
+- Targeted WS6a backend/ML/security tests (`test_ws6a_honesty_and_hardening.py` + `test_ws1_config_hardening.py`): `11 passed in 14.29s`.
+- Frontend `tsc && vite build` inside Docker: `✓ 1616 modules transformed`, `✓ built in 9.86s`.
+- Nginx live headers & browser verification on `http://127.0.0.1:3000/login`: `200 OK`, full CSP/security headers, `/theme-init.js` & `/assets/*` `200 OK`, zero CSP/console errors (`BROWSER_HOST_FACTS` confirmed `http://127.0.0.1:3000`).
+- Full Docker suite BEFORE commit: `610 passed, 4 xfailed, 44 warnings in 353.01s (0:05:53)`.
+
+---
+
+## WS6b-0 — ML HMAC Signing, Self-Hosted Monaco CSP, Single-Flight Refresh & Origin CSRF, Redis Webhook Limiter, Pre-Exec Unit Hash & Provenance Threshold
+
+**Date:** 2026-12-17  
+**Commit:** `326e77e`  
+**Implemented Items:**
+1. **ML HMAC-SHA256 Model Integrity (`backend/app/core/config.py`, `ml/prioritization/prioritizer.py`):** Added `MODEL_SIGNING_KEY` (flagged by `get_startup_security_warnings()` when default/unset, rejected by `validate_production_secrets()` outside development/test/local). Replaced plain `.sha256` sidecars with HMAC-SHA256 `.hmac` sidecars verified via `hmac.compare_digest` before `joblib.load`. Removed obsolete unsigned 7-feature `ml/models/v2_validated/prioritizer_benchmark_suite_validated_v2.0.joblib` (`HeuristicPrioritizerBaseline` / `HeuristicColdStart` fallback remains automatic when no signed project artifact exists). Production `model_dir` must not be writable by the web process.
+2. **Self-Hosted Monaco & Hardened CSP (`frontend/nginx.conf`, `frontend/Dockerfile`, `frontend/package.json`, `frontend/src/lib/monacoSetup.ts`, `frontend/src/pages/CodeStudio.tsx`):** Added direct `monaco-editor` (`^0.57.0`) dependency, copied `monaco-editor/min/vs` to `/monaco-vs`, configured `@monaco-editor/react` loader to use `/monaco-vs`, removed `https://cdn.jsdelivr.net` from `script-src` and `style-src`, and added `object-src 'none'`.
+3. **Refresh Bootstrap Single-Flight & Loop Guard (`frontend/src/store/authStore.ts`, `frontend/src/services/api.ts`):** Added in-client `inflightRefreshPromise` deduplication and `navigator.locks.request('astra-refresh', ...)` locking, marked retries cleanly via `originalRequest._retry`, guarded `/auth/logout`, and added single-fire `expireSessionOnce()`.
+4. **Origin CSRF Validation on Refresh & Logout (`backend/app/api/v1/auth.py`):** Enforced `_verify_csrf_origin` via `Depends` on `/auth/refresh` and `/auth/logout` rejecting disallowed/`"null"`/`""` `Origin` headers against `CORS_ORIGINS` with `403 Forbidden`.
+5. **Canonical Webhook Limiter & Redis Counters (`backend/app/core/webhook_crypto.py`):** Added `canonicalize_webhook_project_key` (canonical lowercase UUID or `"invalid"`, capped length) and async `enforce_failed_sig_limit` backed by Redis `INCR` + `EXPIRE` (60s) with bounded `OrderedDict` LRU fallback.
+6. **Pre-Exec Unit Hash Persistence & Reset (`engine/execution/unit_test_executor.py`, `backend/app/services/analyzer_service.py`, `backend/app/api/v1/analyzer.py`, `backend/app/schemas/analyzer.py`, `frontend/...`):** Split `prepare_repo_tests` / `run_prepared_tests` and committed `TestSuite.generated_test_sha256` before sandbox execution; added `POST /projects/{project_id}/unit-tests/reset-generated` (`ADMIN`/`DEVELOPER` only); exposed `using_edited_test_file` in `UnitTestRunResponse` and `TestSuitesRunsPanel.tsx`.
+7. **ML Real-Row Threshold (`backend/app/services/ml_service.py`):** Required `sample_count >= MIN_REAL_TRAINING_ROWS` (`N = 20`) real rows before `training_data_nature = "REAL"`, returning `"NONE"` or `"SIMULATED"` otherwise.
+
+**Verification:**
+- `tests/security/test_ws6b0_hardening.py`: `6 passed` (with failing-first output captured before edits).
+- Frontend client auth concurrency test (`frontend/tests/authRefresh.test.mjs` via Node 20): `ALL_AUTH_SINGLE_FLIGHT_TESTS_PASSED`.
+- Headless Playwright verification (`mcr.microsoft.com/playwright:v1.50.0-noble`): login, authenticated reload (`/auth/refresh`), `/projects/:id/ide` self-hosted `.monaco-editor` mount (`18` `/monaco-vs/*` assets loaded), `0` CDN requests, `0` CSP violations, `0` page errors, `0` token keys in `localStorage`/`sessionStorage`.
+- Full Docker suite BEFORE commit: `616 passed, 4 xfailed, 45 warnings in 370.07s (0:06:10)`.
+
+
+---
+
+## WS6b — Celery & Redis Resilience, MultiFernet Notifications, Private Repos, DB Indexes & Grouped Queries, Production TLS/Auth Profile, and Hygiene (J1–J4)
+
+**Date:** 2026-12-17  
+**Commits:**
+- `efc0b68` (`WS6b: Celery resilience & stuck-job reaper, Redis circuit breaker & requirepass, MultiFernet notifications, private repo tokens, migration 0023 & prod compose`)
+- `4265702` (`WS6b-J1: remove unused backend/benchmark_apps directory`)
+- `1127e66` (`WS6b-J2: remove empty backend/docker-compose.yml`)
+- `6b05167` (`WS6b-J3: return HTTP 503 on /health/ready when dependencies offline and fix test_health assertion`)
+- `4f01b0e` (`WS6b-J4: ruff F401/F841/E712 hygiene cleanup`)
+
+**Implemented Items:**
+- **(E) Celery Resilience, `dispatch_task`, Idempotency & Stuck-Job Reaper + Redis Circuit Breaker:**
+  - Configured `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_time_limit=900`, `task_soft_time_limit=840`, `task_publish_retry=False`, `broker_connection_timeout=2.0`, `broker_connection_retry=False`, `broker_connection_max_retries=0`, `broker_transport_options` (`visibility_timeout=1800`, `socket_timeout=2.0`, `socket_connect_timeout=2.0`, `retry_on_timeout=False`), and `worker_max_tasks_per_child=100` in `backend/app/core/celery_app.py`.
+  - Created `backend/app/core/celery_dispatch.py` (`dispatch_task`) running broker publish via `asyncio.wait_for(asyncio.to_thread(...), timeout=4.0)`, short-circuiting immediately when the Redis circuit breaker is open, tripping the circuit on broker failure, marking the DB record `FAILED` with `queue unavailable: ...`, and returning HTTP `503`. Wired across all `.delay(...)` dispatchers (`analyzer_service.py`, `execution_service.py`, `generator.py`, `ml.py`, `regression.py`, `failure_analysis.py`, `webhooks.py`).
+  - Added terminal-state idempotency early returns in `analyzer_tasks.py`, `execution_tasks.py`, and `generation_tasks.py`.
+  - Added `backend/app/tasks/reaper.py` (`reap_stuck_jobs_async`, `reap_stuck_jobs_task` every 120s in beat schedule, also invoked in `app.main.lifespan` startup).
+  - Added `_redis_circuit_open_until` + `trip_redis_circuit()` (8.0s cooldown) and event-loop ID tracking in `backend/app/core/security.py`, wired into `permissions.py`, `webhook_dedupe.py`, and `webhook_crypto.py`.
+- **(F) Notification Encryption, MultiFernet Key Rotation & SSRF Pinning:**
+  - Added `NOTIFICATION_ENCRYPTION_KEY`, `MultiFernet` comma-separated key parsing for `WEBHOOK_ENCRYPTION_KEY` and `NOTIFICATION_ENCRYPTION_KEY`, legacy `enc_v1:` decryption fallback + re-encryption helper (`reencrypt_notification_channel`), SSRF validation at creation & send time, and IP-pinned HTTPX delivery (`Host`, `sni_hostname`, `follow_redirects=False`) in `SlackNotificationDispatcher` and `TeamsNotificationDispatcher`.
+- **(G) Private Repositories (Env-Only Token, RBAC & Redaction):**
+  - Added `Project.repo_access_token_encrypted` + `repo_token_configured: bool`, owner/Admin-gated `PUT`/`DELETE /projects/{id}/repo-token` in `projects.py`/`project_service.py`, and env-only `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` (`http.<scheme>://<host>/.extraheader`) / `GIT_CONFIG_VALUE_0` injection in `GitRepoCloner` for allowlisted HTTPS hosts only, with log/exception redaction and empty-token backward compatibility at clone call sites.
+- **(H)/(M) Migration `0023_fk_indexes_and_repo_token` & Grouped Analytics Queries:**
+  - Added `index=True` across 46 FK/filter columns in `domain.py` & `canonical.py`; fixed `0001_initial_schema.py` `sa.Enum` -> `postgresql.ENUM(..., create_type=False)` for clean greenfield upgrades.
+  - Upgraded both live Postgres and fresh empty DB (`0001 -> 0023`) with clean `alembic check`.
+  - Batched `AnalyticsService`: `get_latest_benchmark_matrix` reduced `5 -> 1` SELECT; `get_project_analytics` reduced `11 -> 7` SELECTs.
+- **(I)/(K)/(L) Production Compose Profile, Redis Auth (`requirepass`), TLS/HSTS:**
+  - Added `--requirepass` + authenticated Redis URLs to `docker-compose.yml` and created `docker-compose.prod.yml`, `backend/Dockerfile.prod`, `.dockerignore`, and `frontend/nginx.prod.conf` (TLSv1.2/1.3, HSTS `max-age=31536000; includeSubDomains`, HTTP->HTTPS 301 redirect, strict production CSP, unpublished Postgres/Redis ports).
+- **(J) Hygiene (4 separate commits `J1`..`J4`):**
+  - Removed empty `backend/benchmark_apps/` and `.gitignore` entry (`4265702`); removed 0-byte `backend/docker-compose.yml` (`1127e66`); updated `/health/ready` to return HTTP `503` when DB/Redis offline and fixed `test_health.py` `[200, 53]` assertion (`6b05167`); ran `ruff check --fix --select F401,F841,E712 backend engine ml` (`415` safe fixes across 174 files, restoring re-exports in `rate_limit.py` with `# noqa: F401`) (`4f01b0e`).
+
+**Verification:**
+- `tests/security/test_ws6b_infra.py`: `9 passed in 3.24s` (after failing-first `8 failed`).
+- Live production profile build & startup (`astra_prod_test` on ports `18080`/`18443`): `backend` & `celery_worker` healthy, `postgres` & `redis` ports unpublished, unauth Redis `PING` -> `NOAUTH Authentication required.`, HTTP `301`, HTTPS `200 OK` with `Strict-Transport-Security` & CSP headers.
+- Live resilience probes: `docker stop astra_redis` -> `/admin/users` `503` (`1051.7ms` -> `9.8ms` circuit-breaker fast-fail) & `POST /projects/{id}/analyze` `503` (`161.8ms`, DB `ProjectAnalysis.status=FAILED`); `docker kill astra_celery` + `reap_stuck_jobs_async` -> stale `RUNNING` analysis marked `FAILED`; both recovered cleanly on restart.
+- Full Docker suite BEFORE `WS6b` commit (`efc0b68`): `625 passed, 4 xfailed, 48 warnings in 447.40s (0:07:27)`.
+- `tests/test_health.py`: `3 passed in 1.01s` (after failing-first `1 failed: assert 200 == 503`).
+- Full Docker suite AFTER J4 (`4f01b0e`): `626 passed, 4 xfailed, 43 warnings in 352.05s (0:05:52)` (**0 failed**).
